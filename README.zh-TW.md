@@ -2,7 +2,7 @@
 
 [English](README.md) · **繁體中文** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-**NativeRead（v2.9.0）** 是一款整合 Manifest V3 瀏覽器擴充功能、iOS/macOS 原生 App ＋ Safari 延伸功能、Android 原生 APK 與行動版 PWA 的翻譯工具，可翻譯網頁、PDF、程式碼註解與嵌入式資訊圖表，同時完整保留原始頁面字體與排版。它預設保持靜默，僅在使用者主動觸發時透過自備的 LLM API 金鑰運作，並逐段串流輸出譯文，不中斷閱讀節奏。
+**NativeRead（v2.9.1）** 是一款整合 Manifest V3 瀏覽器擴充功能、iOS/macOS 原生 App ＋ Safari 延伸功能、Android 原生 APK 與行動版 PWA 的翻譯工具，可翻譯網頁、PDF、程式碼註解與嵌入式資訊圖表，同時完整保留原始頁面字體與排版。它預設保持靜默，僅在使用者主動觸發時透過自備的 LLM API 金鑰運作，並逐段串流輸出譯文，不中斷閱讀節奏。
 
 ---
 

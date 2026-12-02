@@ -1930,6 +1930,27 @@
       let hasExternalNodes = false;
       for (const m of mutations) {
         if (m.target && m.target.closest && m.target.closest('[data-kct-ui]')) continue;
+        if (m.type === 'attributes') {
+          const target = m.target;
+          if (!target || target.nodeType !== Node.ELEMENT_NODE) continue;
+          if (target === document.documentElement || target === document.body) continue;
+          if (target.hasAttribute && target.hasAttribute('data-kct-has-trans')) continue;
+          if (m.attributeName === 'open') {
+            hasExternalNodes = true;
+          } else if (m.attributeName === 'hidden' || m.attributeName === 'aria-hidden') {
+            if (!target.hasAttribute('hidden') && target.getAttribute('aria-hidden') !== 'true' && isElementVisible(target)) {
+              hasExternalNodes = true;
+            }
+          } else if (
+            target.matches &&
+            target.matches('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], .ui.modal, .ui.popup, .introjs-tooltip, [class*="modal" i], [class*="popup" i], [class*="dialog" i], [class*="drawer" i]') &&
+            isElementVisible(target)
+          ) {
+            hasExternalNodes = true;
+          }
+          if (hasExternalNodes) break;
+          continue;
+        }
         if (m.addedNodes && m.addedNodes.length > 0) {
           for (const n of m.addedNodes) {
             if (n.nodeType === Node.ELEMENT_NODE && !n.matches('[data-kct-ui]')) {
@@ -1946,7 +1967,12 @@
     });
 
     if (document.body) {
-      observer.observe(document.body, { childList: true, subtree: true });
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['class', 'style', 'hidden', 'open', 'aria-hidden', 'aria-modal']
+      });
     }
 
     window.addEventListener('resize', () => {
@@ -1985,8 +2011,9 @@
         if (hasPdfOverlayLayer && typeof Renderer.refitAllPdfOverlayBlocks === 'function') {
           Renderer.refitAllPdfOverlayBlocks();
         }
-        // Trigger DOM rescan on scroll for virtualized code editors, virtualized PDF viewers, or when lazyViewport is off
-        if (!state.haltedByError && (pageInfo.hasCodeWidgets || hasPdfOverlayLayer || state.settings?.lazyViewport === false)) {
+        // Trigger DOM rescan on scroll for virtualized code editors, virtualized PDF viewers, virtualized data grids, or when lazyViewport is off
+        const hasDataGrid = Boolean(document.querySelector('[role="grid"], [role="table"], .ReactTable, .ReactVirtualized__Grid, .ag-root'));
+        if (!state.haltedByError && (pageInfo.hasCodeWidgets || hasPdfOverlayLayer || hasDataGrid || state.settings?.lazyViewport === false)) {
           scheduleScan(240);
         }
       }, 240);
