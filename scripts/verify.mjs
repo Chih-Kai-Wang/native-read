@@ -116,6 +116,7 @@ function runContractTests() {
     'tests/service-worker-transport.test.mjs',
     'tests/content-queue.test.mjs',
     'tests/worldquant-analyzer.test.mjs',
+    'tests/code-overlay.test.mjs',
     'tests/userscript-runtime.test.mjs',
     'tests/pwa-sw.test.mjs',
     'tests/pwa-sync.test.mjs',

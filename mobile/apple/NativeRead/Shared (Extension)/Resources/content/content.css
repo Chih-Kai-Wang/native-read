@@ -248,6 +248,42 @@ html .cm-editor.cm-focused .kct-cm-layer {
   display: none !important;
 }
 
+/* Monaco Editor (.monaco-editor) non-intrusive .lines-content overlay layer */
+.kct-monaco-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+  overflow: visible;
+}
+
+.kct-monaco-comment {
+  position: absolute;
+  pointer-events: none;
+  box-sizing: border-box;
+  font-family: var(--kct-font-mono);
+  overflow: hidden;
+  padding-right: 6px;
+}
+
+.kct-monaco-comment--block {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.kct-monaco-comment--line {
+  display: flex;
+  align-items: center;
+  white-space: pre;
+  text-overflow: ellipsis;
+}
+
+html.kct-mode-original .kct-monaco-layer,
+html:not(.kct-comments-on) .kct-monaco-layer {
+  display: none !important;
+}
+
 /* =========================================================
    Jupyter Code Cell Output Quick Translate Button & Result
    ========================================================= */

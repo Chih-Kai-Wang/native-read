@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NativeRead — 原版美感 AI 網頁翻譯 (Mobile & Desktop)
 // @namespace    https://chih-kai-wang.github.io/native-read/
-// @version      2.9.1
+// @version      2.9.2
 // @description  保留原網站 Serif / Sans 排版氣質的 AI 串流網頁與程式碼註解翻譯器（支援 iOS Safari Stay / Userscripts 與 Android Tampermonkey / 狐猴 / Kiwi）
 // @author       Chih-Kai Wang
 // @homepageURL  https://github.com/Chih-Kai-Wang/native-read
@@ -4329,6 +4329,8 @@
     if (!state.cmOverlayBySpan) state.cmOverlayBySpan = new WeakMap();
     if (!state.cmSpanByOverlay) state.cmSpanByOverlay = new WeakMap();
     if (!state.commentCacheByBody) state.commentCacheByBody = new Map();
+    if (!state.monacoOverlaysByEditor) state.monacoOverlaysByEditor = new WeakMap();
+    if (!state.monacoQueuedKeys) state.monacoQueuedKeys = new WeakMap();
     return state;
   }
 
@@ -4379,9 +4381,58 @@
     return quote === null;
   }
 
+  function findOutsideQuoteToken(lineText, tokens, startIndex = 0) {
+    const str = String(lineText || '');
+    let quote = null;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 1;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (i >= startIndex) {
+        for (const tok of tokens) {
+          if (str.startsWith(tok, i)) {
+            return { index: i, token: tok };
+          }
+        }
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+      }
+    }
+    return null;
+  }
+
+  function findSingleLineCommentStart(lineText) {
+    return findOutsideQuoteToken(lineText, ['//', '#'], 0);
+  }
+
   function parseTranslatableComment(rawText, targetLangId = 'zh-TW', allowSlash = false) {
-    const raw = String(rawText || '');
+    const raw = String(rawText || '').replace(/\u00a0/g, ' ');
     if (!raw || raw.includes('\n')) return null;
+
+    if (allowSlash) {
+      const blockMatch = raw.match(/^(\s*)(\/\*+)(\s*)(.*?)(\s*\*\/)(\s*)$/);
+      if (blockMatch) {
+        const [, leadWs, openDelim, midWs, body, closePart] = blockMatch;
+        const trimmedBody = body.trim();
+        if (trimmedBody.length < 3) return null;
+        if (PRAGMA_COMMENT_REGEX.test(trimmedBody)) return null;
+        if (!shouldTranslateText(trimmedBody, targetLangId)) return null;
+        return {
+          leadWs,
+          hashes: openDelim,
+          midWs: midWs || ' ',
+          body: trimmedBody,
+          suffix: closePart || ' */'
+        };
+      }
+    }
 
     const match = allowSlash
       ? raw.match(/^(\s*)(#+|\/\/+)(\s*)(.*)$/)
@@ -4398,7 +4449,8 @@
       leadWs,
       hashes: prefix,
       midWs: midWs || ' ',
-      body: trimmedBody
+      body: trimmedBody,
+      suffix: ''
     };
   }
 
@@ -4479,6 +4531,300 @@
     badge.style.backgroundColor = resolveOpaqueBackground(ed);
   }
 
+  function extractMonacoCommentBlocks(ed, targetLangId = 'zh-TW') {
+    const viewLines = ed.querySelector('.view-lines');
+    if (!viewLines) return [];
+    const linesContent = ed.querySelector('.lines-content') || viewLines;
+    const rawLines = Array.from(viewLines.querySelectorAll('.view-line'));
+    if (rawLines.length === 0) return [];
+
+    const parsedLines = rawLines
+      .map((line) => {
+        const topStyle = parseFloat(line.style?.top);
+        const heightStyle = parseFloat(line.style?.height);
+        const rect = typeof line.getBoundingClientRect === 'function' ? line.getBoundingClientRect() : null;
+        const top = Number.isFinite(topStyle) ? topStyle : (rect ? rect.top : 0);
+        const height = Number.isFinite(heightStyle) && heightStyle > 0
+          ? heightStyle
+          : (rect && rect.height > 0 ? rect.height : 20);
+        const rawText = String(line.textContent || '').replace(/\u00a0/g, ' ');
+        const leafSpans = Array.from(line.querySelectorAll('span')).filter(
+          (s) => s.children.length === 0 && String(s.textContent || '').length > 0
+        );
+        return {
+          line,
+          top,
+          height,
+          rawText,
+          leafSpans,
+          sampleSpan: leafSpans[0] || line
+        };
+      })
+      .sort((a, b) => a.top - b.top);
+
+    // Pre-scan: detect scrolled-in multi-line /* ... */ comment when opening /* is above viewport
+    let inBlockComment = false;
+    let firstOpenIdx = -1;
+    let firstCloseIdx = -1;
+    for (let i = 0; i < parsedLines.length; i++) {
+      const txt = parsedLines[i].rawText;
+      if (firstOpenIdx === -1 && findOutsideQuoteToken(txt, ['/*'], 0)) {
+        firstOpenIdx = i;
+      }
+      if (firstCloseIdx === -1 && txt.includes('*/')) {
+        firstCloseIdx = i;
+      }
+    }
+    if (firstCloseIdx !== -1 && (firstOpenIdx === -1 || firstCloseIdx < firstOpenIdx)) {
+      const closeSpan = parsedLines[firstCloseIdx].leafSpans.find((s) => (s.textContent || '').includes('*/'));
+      const closeCls = closeSpan?.className || '';
+      const prefixLines = parsedLines.slice(0, firstCloseIdx + 1).filter((l) => l.rawText.trim().length > 0);
+      if (closeCls && prefixLines.length > 0 && prefixLines.every((l) => l.leafSpans.every((s) => s.className === closeCls))) {
+        inBlockComment = true;
+      }
+    }
+
+    const blocks = [];
+    let currentPara = null;
+
+    const flushPara = () => {
+      if (!currentPara || currentPara.parts.length === 0) {
+        currentPara = null;
+        return;
+      }
+      const body = currentPara.parts.join(' ').replace(/\s+/g, ' ').trim();
+      if (body.length >= 3 && !PRAGMA_COMMENT_REGEX.test(body) && shouldTranslateText(body, targetLangId)) {
+        const totalHeight = Math.max(
+          currentPara.firstHeight,
+          (currentPara.lastTop + currentPara.lastHeight) - currentPara.firstTop
+        );
+        blocks.push({
+          kind: 'block',
+          blockKey: `${Math.round(currentPara.firstTop)}::${body}`,
+          firstLine: currentPara.firstLine,
+          lastLine: currentPara.lastLine,
+          top: currentPara.firstTop,
+          height: totalHeight,
+          left: currentPara.left || 0,
+          lineHeight: currentPara.firstHeight,
+          sampleSpan: currentPara.sampleSpan,
+          body,
+          prefix: '',
+          suffix: ''
+        });
+      }
+      currentPara = null;
+    };
+
+    const appendParaLine = (entry, cleanText, leftOffset = 0) => {
+      if (!cleanText) {
+        flushPara();
+        return;
+      }
+      const isSectionHeading = /^[A-Z][A-Z0-9 _-]{1,24}:\s/.test(cleanText);
+      const hasVerticalGap = currentPara && Math.abs(entry.top - (currentPara.lastTop + currentPara.lastHeight)) > 4;
+      if (currentPara && (isSectionHeading || hasVerticalGap)) {
+        flushPara();
+      }
+      if (!currentPara) {
+        currentPara = {
+          parts: [cleanText],
+          firstLine: entry.line,
+          lastLine: entry.line,
+          firstTop: entry.top,
+          lastTop: entry.top,
+          firstHeight: entry.height,
+          lastHeight: entry.height,
+          left: leftOffset,
+          sampleSpan: entry.sampleSpan
+        };
+      } else {
+        currentPara.parts.push(cleanText);
+        currentPara.lastLine = entry.line;
+        currentPara.lastTop = entry.top;
+        currentPara.lastHeight = entry.height;
+      }
+    };
+
+    const resolveSpanLeftOffset = (entry, charIdx) => {
+      if (charIdx <= 0) return 0;
+      let acc = 0;
+      let targetSpan = null;
+      for (const s of entry.leafSpans) {
+        const len = String(s.textContent || '').length;
+        if (charIdx >= acc && charIdx < acc + len) {
+          targetSpan = s;
+          break;
+        }
+        acc += len;
+      }
+      if (targetSpan && typeof targetSpan.getBoundingClientRect === 'function' && typeof linesContent.getBoundingClientRect === 'function') {
+        const lr = linesContent.getBoundingClientRect();
+        const sr = targetSpan.getBoundingClientRect();
+        if (sr && lr && sr.width > 0 && sr.left > lr.left) {
+          return Math.max(0, sr.left - lr.left);
+        }
+      }
+      return Math.max(0, charIdx * 7.2);
+    };
+
+    const cleanBlockLineText = (rawSegment) =>
+      String(rawSegment || '').replace(/^\s*\*+\s?/, '').trim();
+
+    for (const entry of parsedLines) {
+      const { rawText, top, height } = entry;
+
+      if (inBlockComment) {
+        const closeIdx = rawText.indexOf('*/');
+        if (closeIdx !== -1) {
+          const beforeClose = cleanBlockLineText(rawText.slice(0, closeIdx));
+          if (beforeClose) {
+            appendParaLine(entry, beforeClose, 0);
+          }
+          flushPara();
+          inBlockComment = false;
+        } else {
+          appendParaLine(entry, cleanBlockLineText(rawText), 0);
+        }
+        continue;
+      }
+
+      const openTok = findOutsideQuoteToken(rawText, ['/*'], 0);
+      const lineTok = findSingleLineCommentStart(rawText);
+
+      // Handle whichever comment delimiter appears first on this line
+      if (openTok && (!lineTok || openTok.index < lineTok.index)) {
+        const afterOpenStart = openTok.index + 2;
+        const closeIdx = rawText.indexOf('*/', afterOpenStart);
+        const leadCode = rawText.slice(0, openTok.index).trim();
+        const leftPx = leadCode ? resolveSpanLeftOffset(entry, openTok.index) : 0;
+
+        if (closeIdx !== -1) {
+          const innerBody = rawText.slice(afterOpenStart, closeIdx).trim();
+          if (innerBody.length >= 3 && !PRAGMA_COMMENT_REGEX.test(innerBody) && shouldTranslateText(innerBody, targetLangId)) {
+            blocks.push({
+              kind: 'line',
+              blockKey: `${Math.round(top)}::${innerBody}`,
+              firstLine: entry.line,
+              lastLine: entry.line,
+              top,
+              height,
+              left: leftPx,
+              lineHeight: height,
+              sampleSpan: entry.sampleSpan,
+              body: innerBody,
+              prefix: leadCode ? '/* ' : '/* ',
+              suffix: ' */'
+            });
+          }
+        } else {
+          inBlockComment = true;
+          const afterOpen = cleanBlockLineText(rawText.slice(afterOpenStart));
+          if (afterOpen) {
+            appendParaLine(entry, afterOpen, leftPx);
+          }
+        }
+        continue;
+      }
+
+      if (lineTok) {
+        const body = rawText.slice(lineTok.index + lineTok.token.length).trim();
+        if (body.length >= 3 && !PRAGMA_COMMENT_REGEX.test(body) && shouldTranslateText(body, targetLangId)) {
+          const hasLeadingCode = rawText.slice(0, lineTok.index).trim().length > 0;
+          const leftPx = hasLeadingCode ? resolveSpanLeftOffset(entry, lineTok.index) : 0;
+          let targetSpan = entry.sampleSpan;
+          let acc = 0;
+          for (const s of entry.leafSpans) {
+            const len = String(s.textContent || '').length;
+            if (lineTok.index >= acc && lineTok.index < acc + len) {
+              targetSpan = s;
+              break;
+            }
+            acc += len;
+          }
+          blocks.push({
+            kind: 'line',
+            blockKey: `${Math.round(top)}::${body}`,
+            firstLine: entry.line,
+            lastLine: entry.line,
+            top,
+            height,
+            left: leftPx,
+            lineHeight: height,
+            sampleSpan: targetSpan,
+            body,
+            prefix: `${lineTok.token} `,
+            suffix: ''
+          });
+        }
+      }
+    }
+
+    flushPara();
+    return blocks;
+  }
+
+  function renderMonacoCommentOverlay(ed, block, translatedText, state) {
+    if (!ed || !block || !ed.isConnected) return;
+    const linesContent = ed.querySelector('.lines-content') || ed.querySelector('.view-lines');
+    if (!linesContent) return;
+
+    const scrollable = ed.querySelector('.monaco-scrollable-element') || ed;
+    if (getComputedStyle(linesContent).position === 'static') {
+      linesContent.style.position = 'relative';
+    }
+
+    let layer = linesContent.querySelector(':scope > [data-kct-ui="monaco-layer"]');
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.className = 'kct-monaco-layer';
+      layer.setAttribute('data-kct-ui', 'monaco-layer');
+      layer.setAttribute('translate', 'no');
+      linesContent.appendChild(layer);
+    }
+
+    let overlayMap = state.monacoOverlaysByEditor.get(ed);
+    if (!overlayMap) {
+      overlayMap = new Map();
+      state.monacoOverlaysByEditor.set(ed, overlayMap);
+    }
+
+    let badge = overlayMap.get(block.blockKey);
+    if (!badge || !badge.isConnected || badge.parentElement !== layer) {
+      badge = document.createElement('div');
+      badge.setAttribute('data-kct-ui', 'monaco-comment');
+      badge.setAttribute('translate', 'no');
+      layer.appendChild(badge);
+      overlayMap.set(block.blockKey, badge);
+    }
+
+    badge.className = `kct-monaco-comment ${block.kind === 'line' ? 'kct-monaco-comment--line' : 'kct-monaco-comment--block'}`;
+    badge.dataset.kctBlockKey = block.blockKey;
+
+    const viewLines = ed.querySelector('.view-lines');
+    const scRect = typeof scrollable.getBoundingClientRect === 'function' ? scrollable.getBoundingClientRect() : null;
+    const vlRect = viewLines && typeof viewLines.getBoundingClientRect === 'function' ? viewLines.getBoundingClientRect() : null;
+    const viewportW = scrollable.clientWidth || (scRect && scRect.width) || 480;
+    const viewLinesW = (viewLines && viewLines.clientWidth) || (vlRect && vlRect.width) || 0;
+    const left = Math.max(0, Math.floor(block.left || 0));
+    const visibleAvailW = Math.max(120, Math.floor(viewportW - left - 14));
+    const coverW = Math.max(visibleAvailW, Math.ceil(viewLinesW - left));
+    const padRight = Math.max(6, coverW - visibleAvailW + 6);
+    const spanStyle = getComputedStyle(block.sampleSpan || linesContent);
+
+    badge.textContent = `${block.prefix || ''}${translatedText}${block.suffix || ''}`;
+    badge.style.top = `${Math.round(block.top)}px`;
+    badge.style.left = `${left}px`;
+    badge.style.width = `${coverW}px`;
+    badge.style.paddingRight = `${padRight}px`;
+    badge.style.height = `${Math.ceil(block.height)}px`;
+    badge.style.fontSize = spanStyle.fontSize || '12px';
+    badge.style.lineHeight = `${Math.max(16, Math.round(block.lineHeight || 20))}px`;
+    badge.style.fontStyle = spanStyle.fontStyle || 'normal';
+    badge.style.color = spanStyle.color;
+    badge.style.backgroundColor = resolveOpaqueBackground(linesContent || ed);
+  }
+
   function syncCmOverlays(state, settingsOverride) {
     if (!state) return;
     ensureAdapterState(state);
@@ -4519,6 +4865,30 @@
         }
       }
     }
+
+    // Sync Monaco Editor comment overlays on scroll / resize / viewport changes
+    const monacoEditors = document.querySelectorAll('.monaco-editor');
+    for (const ed of monacoEditors) {
+      if (!isElementVisible(ed)) continue;
+      const blocks = extractMonacoCommentBlocks(ed, targetLangId);
+      const activeKeys = new Set();
+      for (const block of blocks) {
+        const cached = state.commentCacheByBody.get(block.body);
+        if (cached) {
+          activeKeys.add(block.blockKey);
+          renderMonacoCommentOverlay(ed, block, cached, state);
+        }
+      }
+      const overlayMap = state.monacoOverlaysByEditor.get(ed);
+      if (overlayMap) {
+        for (const [k, badge] of overlayMap.entries()) {
+          if (!activeKeys.has(k) || !badge.isConnected) {
+            badge.remove();
+            overlayMap.delete(k);
+          }
+        }
+      }
+    }
   }
 
   function collectCodeComments(force, settings, state) {
@@ -4547,7 +4917,7 @@
         ensureCodeFontSizeVar(pre, span);
         const cachedTrans = state.commentCacheByBody.get(info.body);
         if (cachedTrans) {
-          span.setAttribute('data-kct-comment-trans', `${info.leadWs}${info.hashes}${info.midWs}${cachedTrans}`);
+          span.setAttribute('data-kct-comment-trans', `${info.leadWs}${info.hashes}${info.midWs}${cachedTrans}${info.suffix || ''}`);
           state.commentState.set(span, 'done');
           continue;
         }
@@ -4629,16 +4999,86 @@
       }
     }
 
+    // 3. Interactive Monaco Editor (.monaco-editor) comments (block /* ... */ and single-line // / #)
+    const monacoEditors = document.querySelectorAll('.monaco-editor');
+    for (const ed of monacoEditors) {
+      if (!isElementVisible(ed)) continue;
+      const blocks = extractMonacoCommentBlocks(ed, targetLangId);
+      const activeKeys = new Set(blocks.map((b) => b.blockKey));
+
+      const overlayMap = state.monacoOverlaysByEditor.get(ed);
+      if (overlayMap) {
+        for (const [k, badge] of overlayMap.entries()) {
+          if (!activeKeys.has(k) || !badge.isConnected) {
+            badge.remove();
+            overlayMap.delete(k);
+          }
+        }
+      }
+
+      let queuedSet = state.monacoQueuedKeys.get(ed);
+      if (!queuedSet) {
+        queuedSet = new Set();
+        state.monacoQueuedKeys.set(ed, queuedSet);
+      }
+      for (const k of Array.from(queuedSet)) {
+        if (!activeKeys.has(k)) queuedSet.delete(k);
+      }
+
+      for (const block of blocks) {
+        const cachedTrans = state.commentCacheByBody.get(block.body);
+        if (cachedTrans) {
+          renderMonacoCommentOverlay(ed, block, cachedTrans, state);
+          queuedSet.add(block.blockKey);
+          continue;
+        }
+        if (queuedSet.has(block.blockKey)) continue;
+
+        queuedSet.add(block.blockKey);
+        items.push({
+          kind: 'comment',
+          monacoEditor: ed,
+          monacoBlock: block,
+          el: block.firstLine,
+          key: hashText(`COMMENT::${block.body}`),
+          text: `# ${block.body}`,
+          commentInfo: {
+            leadWs: '',
+            hashes: '',
+            midWs: '',
+            body: block.body,
+            isBlock: block.kind === 'block',
+            prefix: block.prefix,
+            suffix: block.suffix
+          }
+        });
+      }
+    }
+
     return items;
   }
 
   function renderCommentTranslation(job, settings, state) {
     ensureAdapterState(state);
-    const { el, zh, commentInfo, cmEditor } = job;
-    const cleaned = String(zh || '').replace(/^\s*(?:#+|\/\/+)\s*/, '').trim();
+    const { el, zh, commentInfo, cmEditor, monacoEditor, monacoBlock } = job;
+    const cleaned = String(zh || '').replace(/^\s*(?:#+|\/\/+|\/\*+)\s*/, '').replace(/\s*\*\/\s*$/, '').trim();
     if (cleaned && commentInfo?.body) {
       state.commentCacheByBody.set(commentInfo.body, cleaned);
     }
+
+    if (monacoEditor && monacoBlock) {
+      if (!monacoEditor.isConnected) {
+        return 'disconnected';
+      }
+      if (!cleaned) {
+        const queuedSet = state.monacoQueuedKeys.get(monacoEditor);
+        if (queuedSet) queuedSet.delete(monacoBlock.blockKey);
+        return 'empty';
+      }
+      renderMonacoCommentOverlay(monacoEditor, monacoBlock, cleaned, state);
+      return 'rendered';
+    }
+
     if (!el || !el.isConnected) {
       return 'disconnected';
     }
@@ -4647,7 +5087,7 @@
       return 'empty';
     }
 
-    const fullComment = `${commentInfo.leadWs}${commentInfo.hashes}${commentInfo.midWs}${cleaned}`;
+    const fullComment = `${commentInfo.leadWs}${commentInfo.hashes}${commentInfo.midWs}${cleaned}${commentInfo.suffix || ''}`;
     if (cmEditor && cmEditor.isConnected) {
       renderCmCommentOverlay(cmEditor, el, fullComment, state);
     } else {
@@ -4727,7 +5167,7 @@
     for (const cel of commentedEls) {
       cel.removeAttribute('data-kct-comment-trans');
     }
-    const cmLayers = document.querySelectorAll('[data-kct-ui="cm-layer"]');
+    const cmLayers = document.querySelectorAll('[data-kct-ui="cm-layer"], [data-kct-ui="monaco-layer"]');
     for (const layer of cmLayers) {
       layer.remove();
     }
@@ -4740,16 +5180,19 @@
       host.classList.remove('kct-output-host');
       delete host.dataset.kctOutputBound;
     }
-    // Reset WeakMaps completely so CodeMirror 6 comments & queued spans can be re-translated
+    // Reset WeakMaps completely so CodeMirror 6 / Monaco comments & queued spans can be re-translated
     state.commentState = new WeakMap();
     state.cmOverlayBySpan = new WeakMap();
     state.cmSpanByOverlay = new WeakMap();
+    state.monacoOverlaysByEditor = new WeakMap();
+    state.monacoQueuedKeys = new WeakMap();
     state.commentCacheByBody.clear();
   }
 
   const codeOverlayApi = {
     STATIC_COMMENT_SELECTOR,
     parseTranslatableComment,
+    extractMonacoCommentBlocks,
     collectCodeComments,
     renderCommentTranslation,
     syncCmOverlays,
@@ -6114,7 +6557,7 @@
   const KCTRenderer = globalThis.KCTRenderer;
   const KCTCodeOverlay = globalThis.KCTCodeOverlay;
 
-  const PAGE_STYLE_CSS = "/* Universal AI Web & Notebook Translator v2.0 - Page Typography & Mode Rules */\n/* Note: Floating control pill & selection popover are encapsulated in Shadow DOM. */\n\n:root {\n  --kct-accent: #0284c7;\n  --kct-accent-soft: rgba(2, 132, 199, 0.08);\n  --kct-hairline: rgba(148, 163, 184, 0.45);\n  --kct-border: rgba(15, 23, 42, 0.12);\n  --kct-text: #1e293b;\n  --kct-bilingual-ink: #475569;\n  --kct-bg: rgba(255, 255, 255, 0.9);\n\n  /* Default target language: Traditional Chinese (zh-TW) */\n  --kct-font-serif: \"Noto Serif TC\", \"Songti TC\", \"PMingLiU\", \"Source Han Serif TC\", Georgia, serif;\n  --kct-font-sans: \"PingFang TC\", \"Noto Sans TC\", \"Microsoft JhengHei\", \"Heiti TC\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"PingFang TC\", \"Noto Sans TC\", \"Microsoft JhengHei\", monospace;\n}\n\nhtml.kct-lang-sc {\n  --kct-font-serif: \"Noto Serif SC\", \"Songti SC\", \"STSong\", \"SimSun\", \"Source Han Serif SC\", Georgia, serif;\n  --kct-font-sans: \"PingFang SC\", \"Noto Sans SC\", \"Hiragino Sans GB\", \"Microsoft YaHei\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"PingFang SC\", \"Noto Sans SC\", \"Microsoft YaHei\", monospace;\n}\n\nhtml.kct-lang-ja {\n  --kct-font-serif: \"Hiragino Mincho ProN\", \"Yu Mincho\", \"Noto Serif JP\", \"MS PMincho\", Georgia, serif;\n  --kct-font-sans: \"Hiragino Sans\", \"Hiragino Kaku Gothic ProN\", \"Noto Sans JP\", \"Yu Gothic\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"Hiragino Sans\", \"Noto Sans JP\", monospace;\n}\n\nhtml.kct-lang-ko {\n  --kct-font-serif: \"Noto Serif KR\", \"AppleMyungjo\", \"Batang\", Georgia, serif;\n  --kct-font-sans: \"Apple SD Gothic Neo\", \"Noto Sans KR\", \"Malgun Gothic\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"Apple SD Gothic Neo\", \"Noto Sans KR\", monospace;\n}\n\nhtml.kct-lang-latin {\n  --kct-font-serif: Georgia, \"Charter\", \"Times New Roman\", serif;\n  --kct-font-sans: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Inter\", sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, monospace;\n}\n\nhtml.kct-page-dark,\nbody[data-jp-theme-light=\"false\"],\nhtml[data-theme=\"dark\"],\nhtml.dark,\nbody.theme-dark {\n  --kct-accent: #38bdf8;\n  --kct-accent-soft: rgba(56, 189, 248, 0.12);\n  --kct-hairline: rgba(148, 163, 184, 0.34);\n  --kct-border: rgba(255, 255, 255, 0.16);\n  --kct-text: #f1f5f9;\n  --kct-bilingual-ink: #cbd5e1;\n  --kct-bg: rgba(15, 23, 42, 0.9);\n}\n\n/* Preserve table & Infobox column widths when CJK labels sit next to long unbroken URLs */\nhtml.kct-active:not(.kct-mode-original) table th[data-kct-has-trans=\"1\"] {\n  min-width: 4.5em;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n}\n\nhtml.kct-active:not(.kct-mode-original) table td[data-kct-has-trans=\"1\"],\nhtml.kct-active:not(.kct-mode-original) .infobox td {\n  overflow-wrap: anywhere;\n  word-break: break-word;\n}\n\n/* =========================================================\n   1. Replace Mode (Native-Feel Typography Matching)\n   ========================================================= */\nhtml.kct-mode-replace .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-mode-replace .kct-trans-wrap {\n  display: contents;\n}\n\n/* Bilingual mode shows the original too: hide media/box copies so they are not shown twice. */\nhtml.kct-mode-bilingual .kct-trans-wrap [data-kct-atomic=\"box\"] {\n  display: none !important;\n}\n\n/* Flex/grid hosts: each translated text run is ONE item (.kct-flex-run), atomic clones stay items. */\n.kct-flex-run {\n  min-width: 0;\n}\n\nhtml.kct-mode-replace [data-kct-has-trans=\"1\"] {\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n\n/* Native mode: keep original site Latin font first (when non-generic), fall back to matched Serif/Sans/Mono CJK */\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"serif\"] {\n  font-family: var(--kct-font-serif) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"sans\"] {\n  font-family: var(--kct-font-sans) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"mono\"] {\n  font-family: var(--kct-font-mono) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"serif\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-serif) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"sans\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-sans) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"mono\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-mono) !important;\n}\n\n/* System mode: uniform clean sans font */\nhtml.kct-typo-system.kct-mode-replace [data-kct-has-trans=\"1\"] {\n  font-family: var(--kct-font-sans) !important;\n}\n\n/* Preserve mode: do not override font-family or line-height */\n\n/* Selective line-height lift ONLY on dense multi-line reading prose */\nhtml.kct-mode-replace:not(.kct-typo-preserve) [data-kct-has-trans=\"1\"][data-kct-lh-lift=\"1\"] {\n  line-height: 1.72 !important;\n}\n\n/* =========================================================\n   2. Original Mode (Instant Zero-Cost Compare)\n   ========================================================= */\nhtml.kct-mode-original .kct-trans-wrap {\n  display: none !important;\n}\n\nhtml.kct-mode-original .kct-orig-wrap {\n  display: contents;\n}\n\n/* =========================================================\n   3. Bilingual Mode (Clean Hairline Contrast)\n   ========================================================= */\nhtml.kct-mode-bilingual .kct-orig-wrap {\n  display: contents;\n}\n\nhtml.kct-mode-bilingual .kct-trans-wrap {\n  display: block;\n  color: var(--kct-bilingual-ink);\n  margin-top: 0.35em;\n  padding-left: 10px;\n  border-left: 2px solid var(--kct-hairline);\n  font-size: 0.94em;\n  line-height: 1.7;\n  font-weight: 400;\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"serif\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-serif);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"sans\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-sans);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"mono\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-mono);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"serif\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-serif);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"sans\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-sans);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"mono\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-mono);\n}\n\nhtml.kct-typo-system.kct-mode-bilingual .kct-trans-wrap {\n  font-family: var(--kct-font-sans);\n}\n\nhtml.kct-mode-bilingual [data-kct-inline-layout=\"1\"] > .kct-trans-wrap {\n  display: inline;\n  margin-top: 0;\n  margin-left: 0.45em;\n  padding-left: 0.45em;\n  border-left: 1px solid var(--kct-hairline);\n}\n\n/* =========================================================\n   Non-destructive Code Comment Translation\n   - Static <pre>: CSS attr() + font-size:0 swap\n   - CodeMirror 6 (.cm-editor): non-intrusive .cm-scroller overlay layer\n   ========================================================= */\nhtml.kct-comments-on:not(.kct-mode-original) pre span[data-kct-comment-trans] {\n  font-size: 0 !important;\n  letter-spacing: 0 !important;\n}\n\nhtml.kct-comments-on:not(.kct-mode-original) pre span[data-kct-comment-trans]::after {\n  content: attr(data-kct-comment-trans);\n  font-size: var(--kct-code-font-size, 13px);\n  letter-spacing: normal;\n  font-family: var(--kct-font-mono);\n}\n\n.kct-cm-layer {\n  position: absolute;\n  inset: 0;\n  pointer-events: none;\n  z-index: 4;\n  overflow: visible;\n}\n\n.kct-cm-comment {\n  position: absolute;\n  display: flex;\n  align-items: center;\n  white-space: pre;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  font-family: var(--kct-font-mono);\n  pointer-events: none;\n  box-sizing: border-box;\n}\n\nhtml.kct-mode-original .kct-cm-layer,\nhtml:not(.kct-comments-on) .kct-cm-layer,\nhtml .cm-editor.cm-focused .kct-cm-layer {\n  display: none !important;\n}\n\n/* =========================================================\n   Jupyter Code Cell Output Quick Translate Button & Result\n   ========================================================= */\n.kct-output-host {\n  position: relative;\n}\n\n.kct-output-btn {\n  all: unset;\n  box-sizing: border-box;\n  position: absolute;\n  top: 6px;\n  right: 8px;\n  z-index: 10;\n  cursor: pointer;\n  font-family: var(--kct-font-sans);\n  font-size: 11px;\n  font-weight: 600;\n  padding: 2px 8px;\n  border-radius: 999px;\n  background: var(--kct-bg);\n  color: var(--kct-accent);\n  border: 1px solid var(--kct-border);\n  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);\n  opacity: 0.85;\n  transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;\n}\n\n.kct-output-btn:hover {\n  opacity: 1;\n  background: var(--kct-accent);\n  color: #ffffff;\n  border-color: transparent;\n}\n\n.kct-output-trans {\n  font-family: var(--kct-font-sans);\n  color: var(--kct-text);\n  background: var(--kct-accent-soft);\n  border-left: 2px solid var(--kct-accent);\n  border-radius: 0 6px 6px 0;\n  padding: 8px 12px;\n  margin-top: 8px;\n  font-size: 13px;\n  line-height: 1.65;\n  white-space: pre-wrap;\n  word-break: break-word;\n}\n\n/* =========================================================\n   5. Image/Canvas-Backed PDF Text Layer Overlay (Google Drive PDF Viewer)\n   ========================================================= */\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] {\n  z-index: 2 !important;\n  opacity: 1 !important;\n  pointer-events: none !important;\n  overflow: visible !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > :not([data-kct-has-trans=\"1\"]),\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > [data-kct-pdf-merged=\"absorbed\"] {\n  opacity: 0 !important;\n  pointer-events: none !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] {\n  opacity: 1 !important;\n  pointer-events: auto !important;\n  background-color: var(--kct-pdf-bg, #ffffff) !important;\n  box-shadow: 0 0 0 2px var(--kct-pdf-bg, #ffffff) !important;\n  color: var(--kct-pdf-fg, #1e293b) !important;\n  font-size: var(--kct-pdf-fs, 13px) !important;\n  line-height: var(--kct-pdf-lh, 1.42) !important;\n  font-weight: var(--kct-pdf-fw, 400) !important;\n  box-sizing: border-box !important;\n  margin: 0 !important;\n  padding: 1px 4px !important;\n  border-radius: 2px !important;\n  display: block !important;\n  white-space: normal !important;\n  word-break: break-word !important;\n  overflow: hidden !important;\n  transition: box-shadow 0.14s ease;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  z-index: 30 !important;\n  overflow: visible !important;\n  height: auto !important;\n}\n\n/* In fixed-coordinate PDF overlay layers, keep layout clean in Bilingual mode and expand full bilingual card on hover */\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] > .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] > .kct-trans-wrap {\n  display: contents !important;\n  color: var(--kct-pdf-fg, #1e293b) !important;\n  margin: 0 !important;\n  padding: 0 !important;\n  border: none !important;\n  font-size: inherit !important;\n  line-height: inherit !important;\n  font-weight: inherit !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  z-index: 30 !important;\n  height: auto !important;\n  padding: 8px 10px !important;\n  border-radius: 6px !important;\n  border: 1px solid var(--kct-accent) !important;\n  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.25) !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover > .kct-orig-wrap {\n  display: block !important;\n  font-size: 0.86em !important;\n  line-height: 1.4 !important;\n  opacity: 0.76 !important;\n  margin-bottom: 6px !important;\n  padding-bottom: 6px !important;\n  border-bottom: 1px dashed rgba(148, 163, 184, 0.45) !important;\n}\n\n/* =========================================================\n   Google Drive PDF: table-of-contents rows\n   (translated title + native dot leader + right-aligned page number).\n   Placed last so it overrides the generic overlay / bilingual hover rules above.\n   ========================================================= */\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] {\n  display: flex !important;\n  align-items: baseline !important;\n  white-space: nowrap !important;\n  overflow: hidden !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-orig-wrap,\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"]:hover > .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-trans-wrap {\n  display: block !important;\n  flex: 0 1 auto !important;\n  min-width: 0 !important;\n  overflow: hidden !important;\n  text-overflow: ellipsis !important;\n  white-space: nowrap !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  height: auto !important;\n  padding: 1px 4px !important;\n}\n\n[data-kct-pdf-layer=\"1\"] > p > .kct-pdf-toc-tail {\n  display: none;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-pdf-toc-tail {\n  display: flex !important;\n  flex: 1 1 auto !important;\n  align-items: baseline !important;\n  min-width: 2.2em !important;\n}\n\n[data-kct-pdf-layer=\"1\"] .kct-pdf-toc-leader {\n  flex: 1 1 auto;\n  height: 0;\n  margin: 0 0.5em;\n  border-bottom: 0.13em dotted currentColor;\n  opacity: 0.6;\n}\n\n[data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-toc-leader=\"none\"] .kct-pdf-toc-leader {\n  border-bottom-color: transparent;\n}\n\n[data-kct-pdf-layer=\"1\"] .kct-pdf-toc-num {\n  flex: none;\n  font-variant-numeric: tabular-nums;\n}\n\n/* =========================================================\n   6. R4: On-Demand Vision Image Overlay Translation\n   ========================================================= */\n.kct-img-overlay-host {\n  position: relative;\n  line-height: 0;\n}\n\n.kct-img-overlay-layer {\n  position: absolute;\n  pointer-events: none;\n  z-index: 6;\n  overflow: hidden;\n  box-sizing: border-box;\n}\n\nhtml.kct-mode-original .kct-img-overlay-layer,\n.kct-img-overlay-host > img[data-kct-img-mode=\"original\"] ~ .kct-img-overlay-layer {\n  display: none !important;\n}\n\n.kct-img-overlay-block {\n  position: absolute;\n  box-sizing: border-box;\n  background-color: var(--kct-img-bg, #ffffff);\n  box-shadow: 0 0 0 2px var(--kct-img-bg, #ffffff);\n  color: var(--kct-img-fg, #1e293b);\n  font-family: var(--kct-font-sans);\n  line-height: 1.28;\n  padding: 1px 3px;\n  border-radius: 3px;\n  display: flex;\n  align-items: center;\n  white-space: normal;\n  word-break: break-word;\n  overflow: hidden;\n  pointer-events: auto;\n}\n\n.kct-img-overlay-block.kct-img-role-title {\n  font-weight: 700;\n  line-height: 1.22;\n}\n\n.kct-img-overlay-block.kct-img-role-badge {\n  font-weight: 600;\n  justify-content: center;\n  text-align: center;\n  border-radius: 999px;\n}\n\n.kct-img-overlay-block:hover {\n  z-index: 20;\n  overflow: visible;\n  height: auto !important;\n  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18), 0 0 0 1px var(--kct-accent);\n}\n\n/* =========================================================\n   Structure guard: when a translation lost a link or protected node,\n   keep the clickable original visible next to the translation.\n   ========================================================= */\nhtml.kct-mode-replace [data-kct-structure-fallback=\"1\"] > .kct-orig-wrap {\n  display: contents !important;\n}\n\nhtml.kct-mode-replace [data-kct-structure-fallback=\"1\"] > .kct-trans-wrap {\n  display: block;\n  color: var(--kct-bilingual-ink);\n  margin-top: 0.35em;\n  padding-left: 10px;\n  border-left: 2px solid var(--kct-hairline);\n  font-size: 0.94em;\n  line-height: 1.7;\n  font-weight: 400;\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n";
+  const PAGE_STYLE_CSS = "/* Universal AI Web & Notebook Translator v2.0 - Page Typography & Mode Rules */\n/* Note: Floating control pill & selection popover are encapsulated in Shadow DOM. */\n\n:root {\n  --kct-accent: #0284c7;\n  --kct-accent-soft: rgba(2, 132, 199, 0.08);\n  --kct-hairline: rgba(148, 163, 184, 0.45);\n  --kct-border: rgba(15, 23, 42, 0.12);\n  --kct-text: #1e293b;\n  --kct-bilingual-ink: #475569;\n  --kct-bg: rgba(255, 255, 255, 0.9);\n\n  /* Default target language: Traditional Chinese (zh-TW) */\n  --kct-font-serif: \"Noto Serif TC\", \"Songti TC\", \"PMingLiU\", \"Source Han Serif TC\", Georgia, serif;\n  --kct-font-sans: \"PingFang TC\", \"Noto Sans TC\", \"Microsoft JhengHei\", \"Heiti TC\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"PingFang TC\", \"Noto Sans TC\", \"Microsoft JhengHei\", monospace;\n}\n\nhtml.kct-lang-sc {\n  --kct-font-serif: \"Noto Serif SC\", \"Songti SC\", \"STSong\", \"SimSun\", \"Source Han Serif SC\", Georgia, serif;\n  --kct-font-sans: \"PingFang SC\", \"Noto Sans SC\", \"Hiragino Sans GB\", \"Microsoft YaHei\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"PingFang SC\", \"Noto Sans SC\", \"Microsoft YaHei\", monospace;\n}\n\nhtml.kct-lang-ja {\n  --kct-font-serif: \"Hiragino Mincho ProN\", \"Yu Mincho\", \"Noto Serif JP\", \"MS PMincho\", Georgia, serif;\n  --kct-font-sans: \"Hiragino Sans\", \"Hiragino Kaku Gothic ProN\", \"Noto Sans JP\", \"Yu Gothic\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"Hiragino Sans\", \"Noto Sans JP\", monospace;\n}\n\nhtml.kct-lang-ko {\n  --kct-font-serif: \"Noto Serif KR\", \"AppleMyungjo\", \"Batang\", Georgia, serif;\n  --kct-font-sans: \"Apple SD Gothic Neo\", \"Noto Sans KR\", \"Malgun Gothic\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"Apple SD Gothic Neo\", \"Noto Sans KR\", monospace;\n}\n\nhtml.kct-lang-latin {\n  --kct-font-serif: Georgia, \"Charter\", \"Times New Roman\", serif;\n  --kct-font-sans: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Inter\", sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, monospace;\n}\n\nhtml.kct-page-dark,\nbody[data-jp-theme-light=\"false\"],\nhtml[data-theme=\"dark\"],\nhtml.dark,\nbody.theme-dark {\n  --kct-accent: #38bdf8;\n  --kct-accent-soft: rgba(56, 189, 248, 0.12);\n  --kct-hairline: rgba(148, 163, 184, 0.34);\n  --kct-border: rgba(255, 255, 255, 0.16);\n  --kct-text: #f1f5f9;\n  --kct-bilingual-ink: #cbd5e1;\n  --kct-bg: rgba(15, 23, 42, 0.9);\n}\n\n/* Preserve table & Infobox column widths when CJK labels sit next to long unbroken URLs */\nhtml.kct-active:not(.kct-mode-original) table th[data-kct-has-trans=\"1\"] {\n  min-width: 4.5em;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n}\n\nhtml.kct-active:not(.kct-mode-original) table td[data-kct-has-trans=\"1\"],\nhtml.kct-active:not(.kct-mode-original) .infobox td {\n  overflow-wrap: anywhere;\n  word-break: break-word;\n}\n\n/* =========================================================\n   1. Replace Mode (Native-Feel Typography Matching)\n   ========================================================= */\nhtml.kct-mode-replace .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-mode-replace .kct-trans-wrap {\n  display: contents;\n}\n\n/* Bilingual mode shows the original too: hide media/box copies so they are not shown twice. */\nhtml.kct-mode-bilingual .kct-trans-wrap [data-kct-atomic=\"box\"] {\n  display: none !important;\n}\n\n/* Flex/grid hosts: each translated text run is ONE item (.kct-flex-run), atomic clones stay items. */\n.kct-flex-run {\n  min-width: 0;\n}\n\nhtml.kct-mode-replace [data-kct-has-trans=\"1\"] {\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n\n/* Native mode: keep original site Latin font first (when non-generic), fall back to matched Serif/Sans/Mono CJK */\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"serif\"] {\n  font-family: var(--kct-font-serif) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"sans\"] {\n  font-family: var(--kct-font-sans) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"mono\"] {\n  font-family: var(--kct-font-mono) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"serif\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-serif) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"sans\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-sans) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"mono\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-mono) !important;\n}\n\n/* System mode: uniform clean sans font */\nhtml.kct-typo-system.kct-mode-replace [data-kct-has-trans=\"1\"] {\n  font-family: var(--kct-font-sans) !important;\n}\n\n/* Preserve mode: do not override font-family or line-height */\n\n/* Selective line-height lift ONLY on dense multi-line reading prose */\nhtml.kct-mode-replace:not(.kct-typo-preserve) [data-kct-has-trans=\"1\"][data-kct-lh-lift=\"1\"] {\n  line-height: 1.72 !important;\n}\n\n/* =========================================================\n   2. Original Mode (Instant Zero-Cost Compare)\n   ========================================================= */\nhtml.kct-mode-original .kct-trans-wrap {\n  display: none !important;\n}\n\nhtml.kct-mode-original .kct-orig-wrap {\n  display: contents;\n}\n\n/* =========================================================\n   3. Bilingual Mode (Clean Hairline Contrast)\n   ========================================================= */\nhtml.kct-mode-bilingual .kct-orig-wrap {\n  display: contents;\n}\n\nhtml.kct-mode-bilingual .kct-trans-wrap {\n  display: block;\n  color: var(--kct-bilingual-ink);\n  margin-top: 0.35em;\n  padding-left: 10px;\n  border-left: 2px solid var(--kct-hairline);\n  font-size: 0.94em;\n  line-height: 1.7;\n  font-weight: 400;\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"serif\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-serif);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"sans\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-sans);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"mono\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-mono);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"serif\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-serif);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"sans\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-sans);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"mono\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-mono);\n}\n\nhtml.kct-typo-system.kct-mode-bilingual .kct-trans-wrap {\n  font-family: var(--kct-font-sans);\n}\n\nhtml.kct-mode-bilingual [data-kct-inline-layout=\"1\"] > .kct-trans-wrap {\n  display: inline;\n  margin-top: 0;\n  margin-left: 0.45em;\n  padding-left: 0.45em;\n  border-left: 1px solid var(--kct-hairline);\n}\n\n/* =========================================================\n   Non-destructive Code Comment Translation\n   - Static <pre>: CSS attr() + font-size:0 swap\n   - CodeMirror 6 (.cm-editor): non-intrusive .cm-scroller overlay layer\n   ========================================================= */\nhtml.kct-comments-on:not(.kct-mode-original) pre span[data-kct-comment-trans] {\n  font-size: 0 !important;\n  letter-spacing: 0 !important;\n}\n\nhtml.kct-comments-on:not(.kct-mode-original) pre span[data-kct-comment-trans]::after {\n  content: attr(data-kct-comment-trans);\n  font-size: var(--kct-code-font-size, 13px);\n  letter-spacing: normal;\n  font-family: var(--kct-font-mono);\n}\n\n.kct-cm-layer {\n  position: absolute;\n  inset: 0;\n  pointer-events: none;\n  z-index: 4;\n  overflow: visible;\n}\n\n.kct-cm-comment {\n  position: absolute;\n  display: flex;\n  align-items: center;\n  white-space: pre;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  font-family: var(--kct-font-mono);\n  pointer-events: none;\n  box-sizing: border-box;\n}\n\nhtml.kct-mode-original .kct-cm-layer,\nhtml:not(.kct-comments-on) .kct-cm-layer,\nhtml .cm-editor.cm-focused .kct-cm-layer {\n  display: none !important;\n}\n\n/* Monaco Editor (.monaco-editor) non-intrusive .lines-content overlay layer */\n.kct-monaco-layer {\n  position: absolute;\n  inset: 0;\n  pointer-events: none;\n  z-index: 6;\n  overflow: visible;\n}\n\n.kct-monaco-comment {\n  position: absolute;\n  pointer-events: none;\n  box-sizing: border-box;\n  font-family: var(--kct-font-mono);\n  overflow: hidden;\n  padding-right: 6px;\n}\n\n.kct-monaco-comment--block {\n  white-space: pre-wrap;\n  word-break: break-word;\n  overflow-wrap: anywhere;\n}\n\n.kct-monaco-comment--line {\n  display: flex;\n  align-items: center;\n  white-space: pre;\n  text-overflow: ellipsis;\n}\n\nhtml.kct-mode-original .kct-monaco-layer,\nhtml:not(.kct-comments-on) .kct-monaco-layer {\n  display: none !important;\n}\n\n/* =========================================================\n   Jupyter Code Cell Output Quick Translate Button & Result\n   ========================================================= */\n.kct-output-host {\n  position: relative;\n}\n\n.kct-output-btn {\n  all: unset;\n  box-sizing: border-box;\n  position: absolute;\n  top: 6px;\n  right: 8px;\n  z-index: 10;\n  cursor: pointer;\n  font-family: var(--kct-font-sans);\n  font-size: 11px;\n  font-weight: 600;\n  padding: 2px 8px;\n  border-radius: 999px;\n  background: var(--kct-bg);\n  color: var(--kct-accent);\n  border: 1px solid var(--kct-border);\n  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);\n  opacity: 0.85;\n  transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;\n}\n\n.kct-output-btn:hover {\n  opacity: 1;\n  background: var(--kct-accent);\n  color: #ffffff;\n  border-color: transparent;\n}\n\n.kct-output-trans {\n  font-family: var(--kct-font-sans);\n  color: var(--kct-text);\n  background: var(--kct-accent-soft);\n  border-left: 2px solid var(--kct-accent);\n  border-radius: 0 6px 6px 0;\n  padding: 8px 12px;\n  margin-top: 8px;\n  font-size: 13px;\n  line-height: 1.65;\n  white-space: pre-wrap;\n  word-break: break-word;\n}\n\n/* =========================================================\n   5. Image/Canvas-Backed PDF Text Layer Overlay (Google Drive PDF Viewer)\n   ========================================================= */\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] {\n  z-index: 2 !important;\n  opacity: 1 !important;\n  pointer-events: none !important;\n  overflow: visible !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > :not([data-kct-has-trans=\"1\"]),\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > [data-kct-pdf-merged=\"absorbed\"] {\n  opacity: 0 !important;\n  pointer-events: none !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] {\n  opacity: 1 !important;\n  pointer-events: auto !important;\n  background-color: var(--kct-pdf-bg, #ffffff) !important;\n  box-shadow: 0 0 0 2px var(--kct-pdf-bg, #ffffff) !important;\n  color: var(--kct-pdf-fg, #1e293b) !important;\n  font-size: var(--kct-pdf-fs, 13px) !important;\n  line-height: var(--kct-pdf-lh, 1.42) !important;\n  font-weight: var(--kct-pdf-fw, 400) !important;\n  box-sizing: border-box !important;\n  margin: 0 !important;\n  padding: 1px 4px !important;\n  border-radius: 2px !important;\n  display: block !important;\n  white-space: normal !important;\n  word-break: break-word !important;\n  overflow: hidden !important;\n  transition: box-shadow 0.14s ease;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  z-index: 30 !important;\n  overflow: visible !important;\n  height: auto !important;\n}\n\n/* In fixed-coordinate PDF overlay layers, keep layout clean in Bilingual mode and expand full bilingual card on hover */\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] > .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] > .kct-trans-wrap {\n  display: contents !important;\n  color: var(--kct-pdf-fg, #1e293b) !important;\n  margin: 0 !important;\n  padding: 0 !important;\n  border: none !important;\n  font-size: inherit !important;\n  line-height: inherit !important;\n  font-weight: inherit !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  z-index: 30 !important;\n  height: auto !important;\n  padding: 8px 10px !important;\n  border-radius: 6px !important;\n  border: 1px solid var(--kct-accent) !important;\n  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.25) !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover > .kct-orig-wrap {\n  display: block !important;\n  font-size: 0.86em !important;\n  line-height: 1.4 !important;\n  opacity: 0.76 !important;\n  margin-bottom: 6px !important;\n  padding-bottom: 6px !important;\n  border-bottom: 1px dashed rgba(148, 163, 184, 0.45) !important;\n}\n\n/* =========================================================\n   Google Drive PDF: table-of-contents rows\n   (translated title + native dot leader + right-aligned page number).\n   Placed last so it overrides the generic overlay / bilingual hover rules above.\n   ========================================================= */\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] {\n  display: flex !important;\n  align-items: baseline !important;\n  white-space: nowrap !important;\n  overflow: hidden !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-orig-wrap,\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"]:hover > .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-trans-wrap {\n  display: block !important;\n  flex: 0 1 auto !important;\n  min-width: 0 !important;\n  overflow: hidden !important;\n  text-overflow: ellipsis !important;\n  white-space: nowrap !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  height: auto !important;\n  padding: 1px 4px !important;\n}\n\n[data-kct-pdf-layer=\"1\"] > p > .kct-pdf-toc-tail {\n  display: none;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-pdf-toc-tail {\n  display: flex !important;\n  flex: 1 1 auto !important;\n  align-items: baseline !important;\n  min-width: 2.2em !important;\n}\n\n[data-kct-pdf-layer=\"1\"] .kct-pdf-toc-leader {\n  flex: 1 1 auto;\n  height: 0;\n  margin: 0 0.5em;\n  border-bottom: 0.13em dotted currentColor;\n  opacity: 0.6;\n}\n\n[data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-toc-leader=\"none\"] .kct-pdf-toc-leader {\n  border-bottom-color: transparent;\n}\n\n[data-kct-pdf-layer=\"1\"] .kct-pdf-toc-num {\n  flex: none;\n  font-variant-numeric: tabular-nums;\n}\n\n/* =========================================================\n   6. R4: On-Demand Vision Image Overlay Translation\n   ========================================================= */\n.kct-img-overlay-host {\n  position: relative;\n  line-height: 0;\n}\n\n.kct-img-overlay-layer {\n  position: absolute;\n  pointer-events: none;\n  z-index: 6;\n  overflow: hidden;\n  box-sizing: border-box;\n}\n\nhtml.kct-mode-original .kct-img-overlay-layer,\n.kct-img-overlay-host > img[data-kct-img-mode=\"original\"] ~ .kct-img-overlay-layer {\n  display: none !important;\n}\n\n.kct-img-overlay-block {\n  position: absolute;\n  box-sizing: border-box;\n  background-color: var(--kct-img-bg, #ffffff);\n  box-shadow: 0 0 0 2px var(--kct-img-bg, #ffffff);\n  color: var(--kct-img-fg, #1e293b);\n  font-family: var(--kct-font-sans);\n  line-height: 1.28;\n  padding: 1px 3px;\n  border-radius: 3px;\n  display: flex;\n  align-items: center;\n  white-space: normal;\n  word-break: break-word;\n  overflow: hidden;\n  pointer-events: auto;\n}\n\n.kct-img-overlay-block.kct-img-role-title {\n  font-weight: 700;\n  line-height: 1.22;\n}\n\n.kct-img-overlay-block.kct-img-role-badge {\n  font-weight: 600;\n  justify-content: center;\n  text-align: center;\n  border-radius: 999px;\n}\n\n.kct-img-overlay-block:hover {\n  z-index: 20;\n  overflow: visible;\n  height: auto !important;\n  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18), 0 0 0 1px var(--kct-accent);\n}\n\n/* =========================================================\n   Structure guard: when a translation lost a link or protected node,\n   keep the clickable original visible next to the translation.\n   ========================================================= */\nhtml.kct-mode-replace [data-kct-structure-fallback=\"1\"] > .kct-orig-wrap {\n  display: contents !important;\n}\n\nhtml.kct-mode-replace [data-kct-structure-fallback=\"1\"] > .kct-trans-wrap {\n  display: block;\n  color: var(--kct-bilingual-ink);\n  margin-top: 0.35em;\n  padding-left: 10px;\n  border-left: 2px solid var(--kct-hairline);\n  font-size: 0.94em;\n  line-height: 1.7;\n  font-weight: 400;\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n";
 
   // ============================================================
   // 1. Storage Adapter (GM_getValue / GM.getValue ONLY on untrusted origins;

@@ -244,7 +244,7 @@
   // Streaming Micro-Batch RAF Flusher & Port Management
   // =========================================================
   function scheduleCmSync() {
-    if (cmSyncScheduled || !document.querySelector('.cm-editor')) return;
+    if (cmSyncScheduled || !document.querySelector('.cm-editor, .monaco-editor')) return;
     cmSyncScheduled = true;
     requestAnimationFrame(() => {
       cmSyncScheduled = false;
