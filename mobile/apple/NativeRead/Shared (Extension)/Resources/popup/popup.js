@@ -9,7 +9,7 @@ const {
   isInjectableUrl,
   isPdfUrl,
   resolveAssociatedPdfUrl,
-  isLocalEndpoint,
+  allowsEmptyApiKey,
   validateApiKey,
   resolveFallbackSettings,
   listSavedProviders,
@@ -276,7 +276,7 @@ async function switchProviderFromPopup(targetProviderId) {
   if (!didSwitch || !next) return;
   clearErrorBanner();
   setStatusText(`已改用 ${shortProviderLabel(next.providerId)}`);
-  const hasReadyCreds = Boolean(next.apiKey) || Boolean(window.KCTConfig?.isLocalEndpoint?.(next.baseUrl));
+  const hasReadyCreds = Boolean(next.apiKey) || allowsEmptyApiKey(next.providerId, next.baseUrl);
   if (hadErrorBanner && activeTabInjectable && !activeTabIsPdf && hasReadyCreds) {
     setTimeout(() => {
       void queryActiveTabStatus();
@@ -383,10 +383,7 @@ function renderUI(settings) {
     customInput.classList.toggle('hidden', langSel?.value !== 'custom');
   }
 
-  const isLocal = typeof isLocalEndpoint === 'function'
-    ? isLocalEndpoint(settings.baseUrl)
-    : false;
-  const hasKey = Boolean(settings.apiKey?.trim()) || isLocal;
+  const hasKey = Boolean(settings.apiKey?.trim()) || allowsEmptyApiKey(settings.providerId, settings.baseUrl);
   document.getElementById('api-alert')?.classList.toggle('hidden', hasKey);
   const modelBadge = document.getElementById('model-badge');
   if (modelBadge) {
@@ -693,7 +690,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     return initial;
   });
-  if (!settings?.apiKey && !isLocalEndpoint(settings?.baseUrl)) {
+  if (!settings?.apiKey && !allowsEmptyApiKey(settings?.providerId, settings?.baseUrl)) {
     try {
       const nativeSync = await chrome.runtime.sendMessage({ type: 'SYNC_FROM_NATIVE_HOST' });
       if (nativeSync?.ok && nativeSync?.synced && nativeSync?.settings) {
@@ -884,6 +881,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('btn-open-options')?.addEventListener('click', openOptionsPageSafe);
   document.getElementById('btn-go-config')?.addEventListener('click', openOptionsPageSafe);
+  document.getElementById('btn-review-sync')?.addEventListener('click', openOptionsPageSafe);
+  void chrome.runtime.sendMessage({ type: 'GET_PENDING_SYNC' })
+    .then((res) => document.getElementById('pending-sync-note')?.classList.toggle('hidden', !res?.pending))
+    .catch(() => {});
 
   // Fire-and-forget: at most one GitHub Pages check per day, only while the popup is open
   checkForExtensionUpdate(settings).catch(() => {});

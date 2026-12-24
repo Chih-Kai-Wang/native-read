@@ -1608,7 +1608,7 @@
     if (code === 'NO_API_KEY' || /尚未設定.*API Key/i.test(rawMsg)) {
       return {
         shortMsg: '尚未設定 API Key',
-        detailMsg: '尚未設定 API Key，請先填寫金鑰或切換其他已設定的供應商',
+        detailMsg: '尚未設定 API Key，請先填寫金鑰或切換其他已設定的服務商',
         rawMsg,
         retryable: false,
         suggestSwitch: true
@@ -1670,7 +1670,7 @@
       ) {
         return {
           shortMsg: '每日額度已用盡 (429)',
-          detailMsg: '已達此供應商配額上限（HTTP 429），建議切換其他供應商或模型',
+          detailMsg: '已達此服務商配額上限（HTTP 429），建議切換其他服務商或模型',
           rawMsg,
           retryable: false,
           suggestSwitch: true
@@ -1678,7 +1678,7 @@
       }
       return {
         shortMsg: '請求過頻 (429)',
-        detailMsg: 'API 請求頻率達上限（HTTP 429），請稍候重試或切換供應商',
+        detailMsg: 'API 請求頻率達上限（HTTP 429），請稍候重試或切換服務商',
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1695,7 +1695,7 @@
       const displayStatus = status === 529 ? 529 : 503;
       return {
         shortMsg: `模型尖峰過載 (${displayStatus})`,
-        detailMsg: `目前模型流量過載（HTTP ${displayStatus}），可重試或立即切換其他供應商`,
+        detailMsg: `目前模型流量過載（HTTP ${displayStatus}），可重試或立即切換其他服務商`,
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1706,7 +1706,7 @@
       const displayStatus = status || 500;
       return {
         shortMsg: `服務暫時異常 (${displayStatus})`,
-        detailMsg: `AI 服務端暫時異常（HTTP ${displayStatus}），可重試或切換供應商`,
+        detailMsg: `AI 服務端暫時異常（HTTP ${displayStatus}），可重試或切換服務商`,
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1716,7 +1716,7 @@
     if (code === 'TIMEOUT' || code === 'NETWORK_ERROR' || /timeout|timed out|逾時|failed to fetch|networkerror|load failed/i.test(rawMsg)) {
       return {
         shortMsg: '連線逾時或網路異常',
-        detailMsg: rawMsg || '請求逾時或網路連線失敗，可重試或切換其他供應商',
+        detailMsg: rawMsg || '請求逾時或網路連線失敗，可重試或切換其他服務商',
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1728,7 +1728,7 @@
       : '翻譯失敗';
     const fallbackDetail = rawMsg
       ? (rawMsg.length > 90 ? `${rawMsg.slice(0, 89)}…` : rawMsg)
-      : '翻譯失敗，請稍後重試或切換供應商';
+      : '翻譯失敗，請稍後重試或切換服務商';
     return {
       shortMsg: fallbackShort,
       detailMsg: fallbackDetail,

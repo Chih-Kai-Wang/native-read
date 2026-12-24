@@ -8,6 +8,7 @@ const {
   resolveEndpoint,
   resolveStreamEndpoint,
   isLocalEndpoint,
+  allowsEmptyApiKey,
   sanitizeApiKey,
   validateApiKey,
   normalizeProviderProfiles,
@@ -986,7 +987,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         return keyCheck.error;
       }
     }
-    if (requireCredentials && !form.apiKey && !checkLocalEndpoint(form.baseUrl)) {
+    if (requireCredentials && !form.apiKey && !allowsEmptyApiKey(form.providerId, form.baseUrl)) {
       return '請先填寫 API Key';
     }
     if (requireModel && !form.model) {

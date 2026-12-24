@@ -195,6 +195,11 @@ function isLocalEndpoint(baseUrl) {
   );
 }
 
+// Self-hosted servers often need no key, including ones elsewhere on the local network.
+function allowsEmptyApiKey(providerId, baseUrl) {
+  return ['custom', 'ollama', 'lmstudio'].includes(String(providerId || '').trim()) || isLocalEndpoint(baseUrl);
+}
+
 function isProfileSaved(providerId, profile) {
   if (!profile || typeof profile !== 'object') return false;
   if (sanitizeApiKey(profile.apiKey)) return true;
@@ -212,7 +217,7 @@ function isProfileReady(providerId, profile) {
   const model = String(profile.model || '').trim();
   const baseUrl = String(profile.baseUrl || '').trim();
   if (!model || !baseUrl) return false;
-  return Boolean(sanitizeApiKey(profile.apiKey)) || isLocalEndpoint(baseUrl);
+  return Boolean(sanitizeApiKey(profile.apiKey)) || allowsEmptyApiKey(providerId, baseUrl);
 }
 
 function normalizeProviderProfiles(rawProfiles, activeSettings = null) {
@@ -404,8 +409,8 @@ function formatApiError(errOrMsg, httpStatus = 0, errorCode = '') {
     /high demand|overloaded|service unavailable|currently unavailable|capacity|try again later/i.test(lower)
   ) {
     return {
-      shortMsg: `模型忙碌 (${status || 503})，請重試或切換供應商`,
-      detailMsg: `供應商暫時過載 (${status || 503})：${trimmed}`,
+      shortMsg: `模型忙碌 (${status || 503})，請重試或切換服務商`,
+      detailMsg: `服務商暫時過載 (${status || 503})：${trimmed}`,
       rawMsg: trimmed,
       retryable: true,
       suggestSwitch: true
@@ -414,7 +419,7 @@ function formatApiError(errOrMsg, httpStatus = 0, errorCode = '') {
   if (status >= 500 || code === 'SERVER_ERROR' || status === 502 || status === 504) {
     return {
       shortMsg: `伺服器錯誤 (${status || 500})，可重試或切換`,
-      detailMsg: `供應商端暫時錯誤 (${status || 500})：${trimmed}`,
+      detailMsg: `服務商端暫時錯誤 (${status || 500})：${trimmed}`,
       rawMsg: trimmed,
       retryable: true,
       suggestSwitch: true
@@ -422,8 +427,8 @@ function formatApiError(errOrMsg, httpStatus = 0, errorCode = '') {
   }
   if (code === 'TIMEOUT' || /timeout|timed out|abort/i.test(lower)) {
     return {
-      shortMsg: '連線逾時，請重試或切換供應商',
-      detailMsg: trimmed || '模型回應逾時，請重試或改用備援供應商。',
+      shortMsg: '連線逾時，請重試或切換服務商',
+      detailMsg: trimmed || '模型回應逾時，請重試或改用備援服務商。',
       rawMsg: trimmed,
       retryable: true,
       suggestSwitch: true
@@ -483,6 +488,8 @@ function normalizeOpenAIEndpoint(baseUrl) {
   if (!cleanPath.endsWith('/chat/completions')) {
     if (/\/(v\d+|openai|compatible-mode\/v1|api\/paas\/v\d+|openai\/deployments\/[^/]+)$/i.test(cleanPath) || (isAzureOpenAIEndpoint(raw) && cleanPath && cleanPath !== '/')) {
       parsed.pathname = `${cleanPath}/chat/completions`;
+    } else if (isAzureOpenAIEndpoint(raw)) {
+      parsed.pathname = '/openai/v1/chat/completions';
     } else {
       parsed.pathname = `${cleanPath}/v1/chat/completions`;
     }
@@ -1778,8 +1785,8 @@ async function streamTranslateBatchWithCache(
   if (!items || items.length === 0) return { fallbackUsed: null, missing: [] };
 
   const cleanKey = sanitizeApiKey(settings.apiKey);
-  if (!cleanKey && !isLocalEndpoint(settings.baseUrl || '')) {
-    const err = new Error('請先在「⚙ 模型與 API 設定」填入 API Key（或從電腦端掃描 QR Code 同步）');
+  if (!cleanKey && !allowsEmptyApiKey(settings.providerId, settings.baseUrl)) {
+    const err = new Error('請先到「設定」填寫 API Key，或匯入電腦的同步連結');
     err.errorCode = 'NO_API_KEY';
     throw err;
   }
@@ -3186,7 +3193,21 @@ async function openPdfFromArrayBuffer(arrayBuffer, { title, sourceUrl = '' }) {
     }
 
     const loadingTask = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
-    const pdfDoc = await loadingTask.promise;
+    let passwordCancelled = false;
+    loadingTask.onPassword = (submit, reason) => {
+      const wrong = reason === pdfjsLib.PasswordResponses?.INCORRECT_PASSWORD;
+      const password = window.prompt(wrong ? '密碼不正確，請再輸入一次' : '這份 PDF 有密碼保護，請輸入密碼');
+      if (password === null) {
+        passwordCancelled = true;
+        void loadingTask.destroy();
+      } else {
+        submit(password);
+      }
+    };
+    const pdfDoc = await loadingTask.promise.catch((err) => {
+      if (passwordCancelled) throw Object.assign(new Error('需要密碼'), { name: 'PasswordException' });
+      throw err;
+    });
     if (loadToken !== state.docLoadToken) {
       pdfDoc.destroy().catch(() => {});
       return;
@@ -3216,7 +3237,10 @@ async function openPdfFromArrayBuffer(arrayBuffer, { title, sourceUrl = '' }) {
     setupPdfObservers();
   } catch (err) {
     if (loadToken !== state.docLoadToken) return;
-    showPdfError('無法解析此 PDF 文件', err?.message || 'PDF 檔案可能已損毀或受密碼保護。', Boolean(sourceUrl));
+    const detail = err?.name === 'PasswordException'
+      ? '這份 PDF 有密碼保護，需要正確的密碼才能開啟。'
+      : '檔案可能已損毀、不完整，或不是有效的 PDF。';
+    showPdfError('無法開啟這份 PDF', detail, Boolean(sourceUrl));
   }
 }
 
@@ -4013,7 +4037,7 @@ async function renderAndStreamWebArticle({ title, titleTokens = null, sourceLabe
     renderInlineTokensIntoElement(origSpan, blk.text, blk.tokens || null);
 
     const transSpan = document.createElement('div');
-    transSpan.className = 'nr-web-trans';
+    transSpan.className = 'nr-web-trans is-untranslated';
     renderInlineTokensIntoElement(transSpan, blk.text, blk.tokens || null);
 
     wrap.append(origSpan, transSpan);
@@ -4042,6 +4066,7 @@ async function renderAndStreamWebArticle({ title, titleTokens = null, sourceLabe
     const targets = transNodesByKey.get(key) || [];
     for (const target of targets) {
       renderInlineTokensIntoElement(target.node, zh, target.tokens);
+      target.node.classList.remove('is-untranslated');
     }
     doneCount += 1;
     dom.webArticleProgress.textContent = doneCount >= translatableItems.length
@@ -4312,7 +4337,7 @@ function renderGlobalProviderSelect() {
 
   const manageOpt = document.createElement('option');
   manageOpt.value = '__manage__';
-  manageOpt.textContent = '⚙ 管理供應商與金鑰...';
+  manageOpt.textContent = '⚙ 管理服務商與金鑰...';
   dom.globalProviderSelect.appendChild(manageOpt);
 
   dom.globalProviderSelect.value = activeId;
@@ -5015,7 +5040,7 @@ function bindEvents() {
     if (!url) {
       if (statusEl) {
         statusEl.hidden = false;
-        statusEl.textContent = '請先設定非 localhost 的有效供應商、API Key 與模型名稱，再複製同步連結。';
+        statusEl.textContent = '請先設定非 localhost 的有效服務商、API Key 與模型名稱，再複製同步連結。';
       } else {
         showSyncBanner('請先在「設定」填寫 API Key 與模型名稱。', 'error');
       }
@@ -5088,7 +5113,7 @@ function bindEvents() {
       if (hint) { hint.hidden = false; hint.textContent = keyCheck.error; }
       return;
     }
-    if (!cleanKey && !isLocalEndpoint(candidate.baseUrl) && !preset?.publicModelList) {
+    if (!cleanKey && !allowsEmptyApiKey(candidate.providerId, candidate.baseUrl) && !preset?.publicModelList) {
       if (hint) { hint.hidden = false; hint.textContent = '請先填寫 API Key 再取得模型清單'; }
       return;
     }
@@ -5122,7 +5147,7 @@ function bindEvents() {
       if (hint) {
         hint.textContent = ids.length
           ? `已取得 ${ids.length} 個可用模型，點選模型欄位即可挑選`
-          : '供應商未回傳任何可用模型';
+          : '服務商未回傳任何可用模型';
       }
     } catch (err) {
       const fmt = formatApiError(err, err?.httpStatus, err?.errorCode);

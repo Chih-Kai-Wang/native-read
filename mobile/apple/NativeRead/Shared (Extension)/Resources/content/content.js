@@ -114,6 +114,8 @@
   }
 
   function isDarkPageHint() {
+    // Set by the renderer from the page's real background color.
+    if (document.documentElement?.classList.contains('kct-page-dark')) return true;
     if (document.body?.dataset?.jpThemeLight === 'false') return true;
     const html = document.documentElement;
     if (html?.getAttribute('data-theme') === 'dark' || html?.classList.contains('dark')) return true;

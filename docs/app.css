@@ -907,6 +907,11 @@ body {
   margin-bottom: 6px;
 }
 
+/* Until its translation arrives a block shows the original once, not twice. */
+.nr-article-reader[data-webmode="bilingual"] .nr-web-trans.is-untranslated {
+  display: none !important;
+}
+
 .nr-article-reader[data-webmode="bilingual"] .nr-web-trans {
   display: block;
   color: var(--nr-accent);

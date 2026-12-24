@@ -15,6 +15,7 @@
 // @grant        GM.setValue
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
+// @grant        unsafeWindow
 // @connect      *
 // @run-at       document-idle
 // ==/UserScript==
@@ -1631,7 +1632,7 @@
     if (code === 'NO_API_KEY' || /尚未設定.*API Key/i.test(rawMsg)) {
       return {
         shortMsg: '尚未設定 API Key',
-        detailMsg: '尚未設定 API Key，請先填寫金鑰或切換其他已設定的供應商',
+        detailMsg: '尚未設定 API Key，請先填寫金鑰或切換其他已設定的服務商',
         rawMsg,
         retryable: false,
         suggestSwitch: true
@@ -1693,7 +1694,7 @@
       ) {
         return {
           shortMsg: '每日額度已用盡 (429)',
-          detailMsg: '已達此供應商配額上限（HTTP 429），建議切換其他供應商或模型',
+          detailMsg: '已達此服務商配額上限（HTTP 429），建議切換其他服務商或模型',
           rawMsg,
           retryable: false,
           suggestSwitch: true
@@ -1701,7 +1702,7 @@
       }
       return {
         shortMsg: '請求過頻 (429)',
-        detailMsg: 'API 請求頻率達上限（HTTP 429），請稍候重試或切換供應商',
+        detailMsg: 'API 請求頻率達上限（HTTP 429），請稍候重試或切換服務商',
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1718,7 +1719,7 @@
       const displayStatus = status === 529 ? 529 : 503;
       return {
         shortMsg: `模型尖峰過載 (${displayStatus})`,
-        detailMsg: `目前模型流量過載（HTTP ${displayStatus}），可重試或立即切換其他供應商`,
+        detailMsg: `目前模型流量過載（HTTP ${displayStatus}），可重試或立即切換其他服務商`,
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1729,7 +1730,7 @@
       const displayStatus = status || 500;
       return {
         shortMsg: `服務暫時異常 (${displayStatus})`,
-        detailMsg: `AI 服務端暫時異常（HTTP ${displayStatus}），可重試或切換供應商`,
+        detailMsg: `AI 服務端暫時異常（HTTP ${displayStatus}），可重試或切換服務商`,
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1739,7 +1740,7 @@
     if (code === 'TIMEOUT' || code === 'NETWORK_ERROR' || /timeout|timed out|逾時|failed to fetch|networkerror|load failed/i.test(rawMsg)) {
       return {
         shortMsg: '連線逾時或網路異常',
-        detailMsg: rawMsg || '請求逾時或網路連線失敗，可重試或切換其他供應商',
+        detailMsg: rawMsg || '請求逾時或網路連線失敗，可重試或切換其他服務商',
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1751,7 +1752,7 @@
       : '翻譯失敗';
     const fallbackDetail = rawMsg
       ? (rawMsg.length > 90 ? `${rawMsg.slice(0, 89)}…` : rawMsg)
-      : '翻譯失敗，請稍後重試或切換供應商';
+      : '翻譯失敗，請稍後重試或切換服務商';
     return {
       shortMsg: fallbackShort,
       detailMsg: fallbackDetail,
@@ -7096,6 +7097,7 @@
     normalizeHostname,
     isHostWhitelisted,
     isLocalEndpoint,
+    allowsEmptyApiKey,
     sanitizeApiKey,
     validateApiKey,
     normalizeProviderProfiles,
@@ -8101,7 +8103,7 @@
   async function translateBatchItems(settings, items, pageContext, onItem, signal = null, { allowFallback = true } = {}) {
     if (!items || items.length === 0) return;
     const cleanKey = sanitizeApiKey(settings.apiKey);
-    if (!cleanKey && !isLocalEndpoint(settings.baseUrl || '')) {
+    if (!cleanKey && !allowsEmptyApiKey(settings.providerId, settings.baseUrl)) {
       const err = new Error('請先到設定填寫 API Key');
       err.errorCode = 'NO_API_KEY';
       throw err;
@@ -8405,7 +8407,8 @@
           if (item.kind === 'comment') {
             KCTCodeOverlay.renderCommentTranslation({ ...item, zh }, state.settings, state);
           } else {
-            KCTRenderer.applyBlockTranslation({ ...item, zh }, state.settings, state);
+            const outcome = KCTRenderer.applyBlockTranslation({ ...item, zh }, state.settings, state);
+            if (outcome === 'stale') return;
           }
           state.totalTranslated += 1;
           updatePillStatus();
@@ -8433,8 +8436,8 @@
   }
 
   function prepareBlockItem(el) {
-    const { text, placeholders, nestedListEl } = KCTSiteAnalyzer.extractBlockContent(el);
-    if (!KCTSiteAnalyzer.shouldTranslateText(text, state.settings.targetLang)) {
+    const { text, placeholders, nestedListEl } = KCTSiteAnalyzer.extractBlockContent(el, state.settings.targetLang);
+    if (!KCTSiteAnalyzer.shouldTranslateText(text, state.settings.targetLang, KCTSiteAnalyzer.getSourceLang(el))) {
       state.elementState.set(el, 'skip');
       return null;
     }
@@ -8482,8 +8485,35 @@
     window.addEventListener('popstate', () => setTimeout(handleUrlChange, 0));
   }
 
+  // The page rewrote a block while it was being translated: read it again, but not forever.
+  const sourceChangeCounts = new WeakMap();
+  state.onSourceChanged = (el) => {
+    const count = (sourceChangeCounts.get(el) || 0) + 1;
+    sourceChangeCounts.set(el, count);
+    if (count > 3) return;
+    state.elementState.delete(el);
+    setTimeout(() => {
+      if (state.isPageActive && !state.haltedByError) startPageTranslation();
+    }, 500 * count);
+  };
+
+  // Sites that rewrite <html class> (theme switches, routers) would drop the display-mode classes.
+  function keepDisplayModeClass() {
+    if (state.rootClassObserver) return;
+    state.rootClassObserver = new MutationObserver(() => {
+      if (state.isPageActive && !document.documentElement.classList.contains('kct-active')) {
+        KCTRenderer.applyDisplayModeClass({ ...state.settings, enabled: true });
+      }
+    });
+    state.rootClassObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+  }
+
   function startPageTranslation() {
     ensurePageStyleInjected();
+    try {
+      KCTRenderer.installFrameworkCompat(typeof unsafeWindow === 'undefined' ? window : unsafeWindow);
+    } catch (_) {}
+    keepDisplayModeClass();
     hookSpaNavigation();
     state.isPageActive = true;
     state.haltedByError = false;
@@ -8512,7 +8542,7 @@
     }
 
     const roots = KCTSiteAnalyzer.findContentRoots('course');
-    const candidates = KCTSiteAnalyzer.collectUniversalCandidateElements(roots, 'course', state.elementState);
+    const candidates = KCTSiteAnalyzer.collectUniversalCandidateElements(roots, 'course', state.elementState, state.settings.targetLang);
     const vh = window.innerHeight || 800;
 
     for (const el of candidates) {
@@ -9161,7 +9191,7 @@
       state.settings = await refreshStoredSettings();
       updatePillStatus();
       return {
-        hasKey: Boolean(sanitizeApiKey(state.settings?.apiKey)) || isLocalEndpoint(state.settings?.baseUrl || ''),
+        hasKey: Boolean(sanitizeApiKey(state.settings?.apiKey)) || allowsEmptyApiKey(state.settings?.providerId, state.settings?.baseUrl),
         mode: state.settings?.displayMode || 'replace',
         targetLang: state.settings?.targetLang || 'zh-TW'
       };
@@ -9172,7 +9202,7 @@
       totalTranslated: Number(state.totalTranslated || 0),
       totalDetected: Number(state.totalDetected || 0),
       mode: state.settings?.displayMode || 'replace',
-      hasKey: Boolean(sanitizeApiKey(state.settings?.apiKey)) || isLocalEndpoint(state.settings?.baseUrl || ''),
+      hasKey: Boolean(sanitizeApiKey(state.settings?.apiKey)) || allowsEmptyApiKey(state.settings?.providerId, state.settings?.baseUrl),
       lastErrorMsg: String(state.lastErrorMsg || '')
     });
 

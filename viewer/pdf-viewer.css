@@ -138,6 +138,8 @@
   align-items: center;
   gap: 7px;
   min-width: 0;
+  flex: 0 0 auto;
+  max-width: 240px;
   color: var(--nr-text-secondary);
   font-variant-numeric: tabular-nums;
 }

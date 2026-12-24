@@ -598,7 +598,7 @@ function handleRateLimitResponse(errBody, response, attempt, maxAttempts, apiKey
   }
   const waitSec = retryDelayMs > 0 ? Math.ceil(retryDelayMs / 1000) : null;
   const rateHint = isDailyOrZeroQuota
-    ? 'HTTP 429：已達每日免費額度上限（或模型配額為 0），建議切換 Tier 1 Key、更換模型或切換備援供應商'
+    ? 'HTTP 429：已達每日免費額度上限（或模型配額為 0），建議切換 Tier 1 Key、更換模型或切換備援服務商'
     : waitSec
       ? `HTTP 429：請求頻率達上限，需等待約 ${waitSec}s（免費版限 5–15 RPM）`
       : `HTTP 429：請求頻率達上限 (${safeBody.slice(0, 160) || response.statusText})`;
@@ -2549,6 +2549,14 @@ async function ensureInjected(tabId, preferredFrameId = null) {
     }
   }
 
+  // Page frameworks keep calling removeChild/insertBefore with the parents they know. Loaded in the
+  // page's own world, renderer.js only installs the layer that makes those calls survive translation.
+  try {
+    await chrome.scripting.executeScript({ target, world: 'MAIN', files: ['content/renderer.js'] });
+  } catch (_) {
+    // Translation still works without it (for example in a restricted subframe).
+  }
+
   // Inject content scripts in strict dependency order
   let injectedAny = false;
   try {
@@ -3102,7 +3110,16 @@ async function importSyncPatch(rawPatch, { respectDismissed = false } = {}) {
   await chrome.storage.local.set({
     [PENDING_SYNC_KEY]: { patch, host: Array.from(hosts).filter(Boolean).join('、'), at: Date.now() }
   });
+  await showPendingSyncBadge(true);
   return 'pending';
+}
+
+// The confirmation lives in the options page; the badge tells the user something is waiting.
+async function showPendingSyncBadge(waiting) {
+  try {
+    await chrome.action.setBadgeBackgroundColor({ color: '#a92f2b' });
+    await chrome.action.setBadgeText({ text: waiting ? '!' : '' });
+  } catch (_) {}
 }
 
 async function readPendingSync() {
@@ -3117,6 +3134,7 @@ async function confirmPendingSync() {
   await saveSettings(pending.patch, { mergeProfiles: true });
   await chrome.storage.local.remove(PENDING_SYNC_KEY);
   await chrome.storage.local.remove(DISMISSED_SYNC_KEY);
+  await showPendingSyncBadge(false);
   return { ok: true };
 }
 
@@ -3127,6 +3145,7 @@ async function dismissPendingSync() {
     await chrome.storage.local.set({ [DISMISSED_SYNC_KEY]: digest });
   }
   await chrome.storage.local.remove(PENDING_SYNC_KEY);
+  await showPendingSyncBadge(false);
   return { ok: true };
 }
 
