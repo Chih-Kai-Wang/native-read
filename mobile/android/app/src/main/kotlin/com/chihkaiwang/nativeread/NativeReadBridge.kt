@@ -20,7 +20,7 @@ import java.util.concurrent.Executors
 class NativeReadBridge(
     private val syncStore: SyncStore,
     private val webViewProvider: () -> WebView?,
-    private val onSettingsSaved: () -> Unit,
+    private val onSettingsSaved: (connectionAccepted: Boolean) -> Unit,
 ) {
     companion object {
         private const val TAG = "NativeReadBridge"
@@ -76,9 +76,7 @@ class NativeReadBridge(
     fun saveSettings(nonce: String?, json: String?): Boolean {
         if (!isValidNonce(nonce) || json.isNullOrBlank()) return false
         val ok = syncStore.saveFromPage(json)
-        if (ok) {
-            webViewProvider()?.post { onSettingsSaved() }
-        }
+        webViewProvider()?.post { onSettingsSaved(ok) }
         return ok
     }
 
@@ -132,7 +130,7 @@ class NativeReadBridge(
 
             val parsedUrl = runCatching { URL(urlStr) }.getOrNull()
             val protocol = parsedUrl?.protocol?.lowercase().orEmpty()
-            if (parsedUrl == null || (protocol != "http" && protocol != "https") || !syncStore.isProviderUrl(urlStr)) {
+            if (parsedUrl == null || (protocol != "http" && protocol != "https") || method != "POST" || !syncStore.isProviderUrl(urlStr)) {
                 dispatchXhrEvent(nonce, reqId, JSONObject().apply { put("kind", "error") })
                 return@execute
             }

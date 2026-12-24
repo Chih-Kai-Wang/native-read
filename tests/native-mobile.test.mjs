@@ -80,6 +80,12 @@ test('Android native Compose project declares Share/DeepLink intents, nonce brid
   assert.ok(syncStoreKt.includes('nr_sync='), 'SyncStore.kt must decode #nr_sync tokens');
   assert.ok(bridgeKt.includes('@JavascriptInterface'), 'NativeReadBridge.kt must expose JS bridge methods');
   assert.ok(bridgeKt.includes('currentNonce'), 'NativeReadBridge.kt must gate bridge calls with per-page nonce');
+  // The bridge is reachable from every page the app opens: the page gets a stand-in for the key, may
+  // only POST to a saved provider, and cannot change where text is sent.
+  assert.ok(/fun getSettings[\s\S]{0,160}loadJsonForPage\(\)/.test(bridgeKt));
+  assert.ok(/fun saveSettings[\s\S]{0,240}saveFromPage\(/.test(bridgeKt));
+  assert.ok(bridgeKt.includes('method != "POST" || !syncStore.isProviderUrl(urlStr)'));
+  assert.ok(bridgeKt.includes('instanceFollowRedirects = false'));
   assert.ok(mainActivityKt.includes('WebViewAssetLoader'), 'MainActivity.kt must serve bundled offline PDF PWA via WebViewAssetLoader');
   assert.ok(mainActivityKt.includes('NRAndroidBridge'), 'MainActivity.kt must attach NRAndroidBridge to WebView');
 

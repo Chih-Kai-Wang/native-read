@@ -1147,6 +1147,29 @@ test('a per-minute limit is waited out; a daily one, or a configured fallback, i
   assert.equal(answer('GenerateRequestsPerDay', {}).error.errorCode, 'QUOTA_EXCEEDED');
 });
 
+test('a refused thinking switch is dropped for Claude too, and only asked once', async () => {
+  const sent = [];
+  const env = loadServiceWorker({
+    initialSettings: savedSettings('anthropic', { anthropic: 'sk-ant-0001' }),
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      sent.push('thinking' in body);
+      if (body.thinking) {
+        return new Response('{"error":{"message":"thinking: this model does not support disabled"}}', { status: 422 });
+      }
+      return sseResponse(
+        { type: 'content_block_delta', delta: { type: 'text_delta', text: '{"i":0,"t":"你好世界"}\n' } },
+        { type: 'message_stop' }
+      );
+    }
+  });
+  for (const key of ['a', 'b']) {
+    const events = await runStream(env, [{ key, text: `Hello world ${key}` }]);
+    assert.ok(events.some((event) => event.type === 'ITEM' && event.zh === '你好世界'), JSON.stringify(last(events)));
+  }
+  assert.deepEqual(sent, [true, false, false]);
+});
+
 test('<think> reasoning never reaches the user or replaces the final translation', async () => {
   const items = [{ key: 'a', text: 'Hello world' }];
   const settings = savedSettings('custom', { custom: 'k-000001' });

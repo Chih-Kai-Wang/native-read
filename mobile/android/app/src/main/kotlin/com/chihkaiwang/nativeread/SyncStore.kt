@@ -150,7 +150,7 @@ class SyncStore(context: Context) {
     // each API key. The real key is put into the request here, and only for the provider it belongs to.
     private fun standIn(providerId: String) = KEY_STAND_IN + providerId.replace(Regex("[^A-Za-z0-9_-]"), "_")
 
-    private data class StoredKey(val standIn: String, val apiKey: String, val origin: String, val baseUrl: String)
+    private data class StoredKey(val standIn: String, val apiKey: String, val origin: String)
 
     private fun storedKeys(): List<StoredKey> {
         val current = loadSettingsJson()
@@ -159,7 +159,7 @@ class SyncStore(context: Context) {
             val key = entry.optString("apiKey", "").trim()
             val base = entry.optString("baseUrl", "").ifBlank { PRESETS.firstOrNull { it.id == pid }?.baseUrl.orEmpty() }
             val origin = originOf(base)
-            if (key.isNotEmpty() && origin.isNotEmpty()) out.add(StoredKey(standIn(pid), key, origin, base))
+            if (key.isNotEmpty() && origin.isNotEmpty()) out.add(StoredKey(standIn(pid), key, origin))
         }
         add(current.optString("providerId", ""), current)
         current.optJSONObject("providerProfiles")?.let { profiles ->
@@ -180,15 +180,25 @@ class SyncStore(context: Context) {
         return copy.toString()
     }
 
-    // Requests from a page may only go to a provider: a preset or one the user has saved.
-    fun isProviderUrl(url: String): Boolean {
-        val origin = originOf(url)
-        if (origin.isEmpty()) return false
-        if (PRESETS.any { originOf(it.baseUrl) == origin }) return true
+    private fun profileOf(providerId: String): JSONObject? {
         val current = loadSettingsJson()
-        if (originOf(current.optString("baseUrl", "")) == origin) return true
-        val profiles = current.optJSONObject("providerProfiles") ?: return false
-        return profiles.keys().asSequence().any { originOf(profiles.optJSONObject(it)?.optString("baseUrl", "").orEmpty()) == origin }
+        return current.optJSONObject("providerProfiles")?.optJSONObject(providerId)
+            ?: current.takeIf { it.optString("providerId") == providerId }
+    }
+
+    // Requests from a page may only go to the translation address of a provider the user has saved.
+    fun isProviderUrl(url: String): Boolean {
+        val current = loadSettingsJson()
+        val bases = mutableListOf(current.optString("baseUrl", ""))
+        current.optJSONObject("providerProfiles")?.let { profiles ->
+            profiles.keys().forEach { bases.add(profiles.optJSONObject(it)?.optString("baseUrl", "").orEmpty()) }
+        }
+        if (url.contains("..") || url.contains('\\')) return false
+        return bases.any { base ->
+            val prefix = base.trim().trimEnd('/')
+            originOf(prefix).isNotEmpty() && originOf(prefix) == originOf(url) &&
+                (url == prefix || url.startsWith("$prefix/") || url.startsWith("$prefix?"))
+        }
     }
 
     fun insertKey(headerValue: String, url: String): String {
@@ -199,24 +209,30 @@ class SyncStore(context: Context) {
         }
     }
 
-    // Settings saved from inside a page. A stand-in turns back into the stored key only while the entry
-    // still points at the same server; otherwise a page could redirect the key to one of its own.
+    // Settings saved from inside a page. The page's own scripts could call this too, so it can switch
+    // between saved providers and change how translations look, but never where text or keys are sent.
+    // Returns false when it asked for more than that.
     fun saveFromPage(rawJson: String): Boolean {
         val parsed = runCatching { JSONObject(rawJson) }.getOrNull() ?: return false
-        val stored = storedKeys()
-        fun restore(pid: String, entry: JSONObject) {
-            val key = entry.optString("apiKey", "").trim()
-            if (!key.startsWith(KEY_STAND_IN)) return
-            val base = entry.optString("baseUrl", "").ifBlank { PRESETS.firstOrNull { it.id == pid }?.baseUrl.orEmpty() }
-            val match = stored.firstOrNull { it.standIn == key && it.origin == originOf(base) }
-            entry.put("apiKey", match?.apiKey.orEmpty())
-            if (match != null) entry.put("baseUrl", match.baseUrl)
+        val pid = parsed.optString("providerId", "")
+        val saved = profileOf(pid)
+        val savedKey = saved?.optString("apiKey", "").orEmpty()
+        val sameConnection = saved != null &&
+            parsed.optString("baseUrl", "").trim().trimEnd('/') == saved.optString("baseUrl", "").trim().trimEnd('/') &&
+            parsed.optString("apiKey", "").trim() == (if (savedKey.isBlank()) "" else standIn(pid))
+        val next = loadSettingsJson()
+        for (key in listOf("displayMode", "targetLang", "customTargetLang", "typographyMatch", "thinkingEffort")) {
+            val value = parsed.optString(key, "").trim()
+            if (value.isNotEmpty() && value.length <= 60) next.put(key, value)
         }
-        restore(parsed.optString("providerId", ""), parsed)
-        parsed.optJSONObject("providerProfiles")?.let { profiles ->
-            profiles.keys().forEach { pid -> profiles.optJSONObject(pid)?.let { restore(pid, it) } }
+        parsed.optJSONArray("autoTranslateHosts")?.let { next.put("autoTranslateHosts", it) }
+        if (sameConnection) {
+            next.put("providerId", pid)
+            for (key in listOf("protocol", "baseUrl", "apiKey")) next.put(key, saved!!.optString(key, ""))
+            next.put("model", parsed.optString("model", "").trim().ifBlank { saved!!.optString("model", "") })
         }
-        return applyPayload(parsed)
+        prefs.edit().putString(SETTINGS_KEY, next.toString()).apply()
+        return sameConnection
     }
 
     fun saveManual(

@@ -1109,6 +1109,25 @@
     return (requestTimes.get(baseUrl) || []).filter((time) => now - time < 60000).length >= 4;
   }
 
+  // How long the provider asks to wait: the Retry-After header, or the text of the error.
+  function parseRetryDelayMs(headerValue, bodyText) {
+    const found = String(headerValue || '').match(/^\s*([0-9.]+)\s*$/) ||
+      String(bodyText || '').match(/"retryDelay"\s*:\s*"([0-9.]+)s"/i) ||
+      String(bodyText || '').match(/(?:retry|try again) in\s+([0-9.]+)\s*s/i);
+    if (found) return Math.ceil(Number(found[1]) * 1000) || 0;
+    const date = Date.parse(headerValue || '');
+    return date > Date.now() ? date - Date.now() : 0;
+  }
+
+  // A per-minute limit clears within a minute, so waiting for it beats stopping the page; without a hint
+  // the three waits add up to that. With a fallback provider a long wait is pointless.
+  // Returns 0 when it is not worth waiting.
+  function getRateLimitWaitMs(attempt, delayMs, hasFallback) {
+    if (delayMs > (hasFallback ? 28000 : 65000)) return 0;
+    if (delayMs > 0) return delayMs + 400;
+    return hasFallback ? 4500 * attempt : [6000, 18000, 42000][attempt - 1] || 42000;
+  }
+
   // How many of the waiting items the next request should take. `slowed`: the provider is limiting
   // the number of requests, so use few large ones instead.
   function planBatchCount(items, { baseUrl = '', freeSlots = 1, maxCount = 20, maxChars = 5500, slowed = false } = {}) {
@@ -2003,6 +2022,8 @@
     getMaxParallelRequests,
     noteRequest,
     noteRateLimit,
+    parseRetryDelayMs,
+    getRateLimitWaitMs,
     importRateLimits,
     loadRateLimits,
     rememberRateLimit,

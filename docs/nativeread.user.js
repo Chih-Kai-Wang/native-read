@@ -1133,6 +1133,25 @@
     return (requestTimes.get(baseUrl) || []).filter((time) => now - time < 60000).length >= 4;
   }
 
+  // How long the provider asks to wait: the Retry-After header, or the text of the error.
+  function parseRetryDelayMs(headerValue, bodyText) {
+    const found = String(headerValue || '').match(/^\s*([0-9.]+)\s*$/) ||
+      String(bodyText || '').match(/"retryDelay"\s*:\s*"([0-9.]+)s"/i) ||
+      String(bodyText || '').match(/(?:retry|try again) in\s+([0-9.]+)\s*s/i);
+    if (found) return Math.ceil(Number(found[1]) * 1000) || 0;
+    const date = Date.parse(headerValue || '');
+    return date > Date.now() ? date - Date.now() : 0;
+  }
+
+  // A per-minute limit clears within a minute, so waiting for it beats stopping the page; without a hint
+  // the three waits add up to that. With a fallback provider a long wait is pointless.
+  // Returns 0 when it is not worth waiting.
+  function getRateLimitWaitMs(attempt, delayMs, hasFallback) {
+    if (delayMs > (hasFallback ? 28000 : 65000)) return 0;
+    if (delayMs > 0) return delayMs + 400;
+    return hasFallback ? 4500 * attempt : [6000, 18000, 42000][attempt - 1] || 42000;
+  }
+
   // How many of the waiting items the next request should take. `slowed`: the provider is limiting
   // the number of requests, so use few large ones instead.
   function planBatchCount(items, { baseUrl = '', freeSlots = 1, maxCount = 20, maxChars = 5500, slowed = false } = {}) {
@@ -2027,6 +2046,8 @@
     getMaxParallelRequests,
     noteRequest,
     noteRateLimit,
+    parseRetryDelayMs,
+    getRateLimitWaitMs,
     importRateLimits,
     loadRateLimits,
     rememberRateLimit,
@@ -8361,9 +8382,6 @@
     if (retryAfterMs > 0) {
       return Math.min(30000, retryAfterMs + Math.round(Math.random() * 400));
     }
-    if (status === 429) {
-      return Math.round(Math.min(12000, 3000 * (2 ** Math.max(0, attempt - 1))) * (0.85 + Math.random() * 0.3));
-    }
     if (status === 503 || status === 529) {
       return Math.round(Math.min(8000, 1500 * (2 ** Math.max(0, attempt - 1))) * (0.85 + Math.random() * 0.3));
     }
@@ -8385,15 +8403,6 @@
       };
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
     });
-  }
-
-  function parseUserscriptRetryAfterMs(val) {
-    if (!val) return 0;
-    const n = Number(val);
-    if (Number.isFinite(n) && n > 0) return Math.min(30000, Math.round(n * 1000));
-    const ts = Date.parse(val);
-    if (Number.isFinite(ts) && ts > Date.now()) return Math.min(30000, ts - Date.now());
-    return 0;
   }
 
   function isUserscriptEcho(orig, trans, targetLangId) {
@@ -8510,8 +8519,9 @@
             resolve(res.responseText || '');
           } else {
             const httpErr = buildUserscriptHttpError(res.status, res.statusText || '', res.responseText || '', settings);
-            httpErr.retryAfterMs = parseUserscriptRetryAfterMs(
-              String(res.responseHeaders || '').match(/^retry-after:[ \t]*(.+?)\s*$/im)?.[1]
+            httpErr.retryAfterMs = KCTConfig.parseRetryDelayMs(
+              String(res.responseHeaders || '').match(/^retry-after:[ \t]*(.+?)\s*$/im)?.[1],
+              res.responseText
             );
             reject(httpErr);
           }
@@ -8749,8 +8759,8 @@
           connectTimer = null;
 
           if (!response.ok) {
-            retryAfterMs = parseUserscriptRetryAfterMs(response.headers?.get?.('retry-after'));
             const errText = await response.text().catch(() => '');
+            retryAfterMs = KCTConfig.parseRetryDelayMs(response.headers?.get?.('retry-after'), errText);
             throw buildUserscriptHttpError(response.status, response.statusText || '', errText, settings);
           }
 
@@ -8794,7 +8804,7 @@
           lastAttemptErr = attemptErr;
           const status = Number(attemptErr?.httpStatus || 0);
           if (
-            status === 400 && relaxTries < 4 &&
+            (status === 400 || status === 422) && relaxTries < 4 &&
             KCTConfig.relaxRequestBody(settings, attemptErr?.message, JSON.parse(reqConfig.body))
           ) {
             relaxTries += 1;
@@ -8809,7 +8819,13 @@
           if (!canRetry) {
             break;
           }
-          const waitMs = computeUserscriptBackoffMs(status, attempt, attemptErr?.retryAfterMs || retryAfterMs);
+          const askedMs = attemptErr?.retryAfterMs || retryAfterMs;
+          const waitMs = status === 429
+            ? KCTConfig.getRateLimitWaitMs(attempt, askedMs, allowFallback && Boolean(settings.fallbackProviderId))
+            : computeUserscriptBackoffMs(status, attempt, askedMs);
+          if (!waitMs) break;
+          if (status === 429) state.resumesAt = Date.now() + waitMs;
+          updatePillStatus();
           await sleepUserscriptWithAbort(waitMs, signal);
         } finally {
           if (connectTimer) clearTimeout(connectTimer);
@@ -8844,6 +8860,7 @@
     isTranslating: false,
     activeRequests: 0,
     haltedByError: false,
+    resumesAt: 0, // when the request waiting for a rate limit goes out again
     slowedUntil: 0, // one request at a time until then, after the provider asked to slow down
     translationEpoch: 0,
     elementState: new WeakMap(),
@@ -9990,7 +10007,10 @@
       return;
     }
     if (state.isTranslating) {
-      uiRefs.statusSpan.textContent = `翻譯中 ${state.totalTranslated}/${state.totalDetected}`;
+      const waitSec = Math.ceil((state.resumesAt - Date.now()) / 1000);
+      uiRefs.statusSpan.textContent = waitSec > 1
+        ? `已達請求上限，約 ${waitSec} 秒後繼續`
+        : `翻譯中 ${state.totalTranslated}/${state.totalDetected}`;
     } else if (state.totalTranslated > 0) {
       uiRefs.statusSpan.textContent = `已譯 ${state.totalTranslated} 段`;
     } else {

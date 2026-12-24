@@ -406,6 +406,8 @@
     }
 
     if (msg.type === 'ERROR') {
+      // A daily quota never reaches the back-off above, and is saved by larger requests as well
+      if (/^(?:QUOTA_EXCEEDED|RATE_LIMITED)$/.test(msg.errorCode || '')) rememberRateLimit(state.settings?.baseUrl);
       if (req.timer) clearTimeout(req.timer);
       activeStreamRequests.delete(msg.requestId);
       req.reject({

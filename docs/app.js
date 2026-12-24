@@ -1,7 +1,7 @@
 import * as pdfjsLib from './vendor/pdfjs/pdf.min.mjs';
 import { PROVIDER_PRESETS } from './providers.js';
 import {
-  getMaxParallelRequests, noteRateLimit, importRateLimits, translateInParallel, tuneRequestBody, relaxRequestBody
+  getMaxParallelRequests, noteRateLimit, importRateLimits, parseRetryDelayMs, getRateLimitWaitMs, translateInParallel, tuneRequestBody, relaxRequestBody
 } from './tuning.js';
 import {
   shouldTranslatePdfText,
@@ -1700,27 +1700,9 @@ function isHardQuota429(status, bodyText) {
 const CONNECT_TIMEOUT_MS = 25000;
 const CHUNK_IDLE_TIMEOUT_MS = 28000;
 
-function parseRetryAfterMs(headerVal) {
-  if (!headerVal) return 0;
-  const num = Number(headerVal);
-  if (Number.isFinite(num) && num > 0) {
-    return Math.min(30000, Math.round(num * 1000));
-  }
-  const ts = Date.parse(headerVal);
-  if (Number.isFinite(ts)) {
-    const delta = ts - Date.now();
-    if (delta > 0) return Math.min(30000, delta);
-  }
-  return 0;
-}
-
 function computeMobileBackoffMs(status, attempt, retryAfterMs = 0) {
   if (retryAfterMs > 0) {
     return Math.min(30000, retryAfterMs + Math.round(Math.random() * 400));
-  }
-  if (status === 429) {
-    const base = Math.min(12000, 3000 * (2 ** Math.max(0, attempt - 1)));
-    return Math.round(base * (0.85 + Math.random() * 0.3));
   }
   if (status === 503 || status === 529) {
     const base = Math.min(8000, 1500 * (2 ** Math.max(0, attempt - 1)));
@@ -1919,7 +1901,7 @@ async function streamTranslateBatchWithCache(
         }
         linked.cleanup();
         const errText = await resp.text().catch(() => '');
-        if (resp.status === 400 && relaxTries < 4 && relaxRequestBody(settings, errText, bodyObj)) {
+        if ((resp.status === 400 || resp.status === 422) && relaxTries < 4 && relaxRequestBody(settings, errText, bodyObj)) {
           relaxTries += 1;
           bodyJson = JSON.stringify(bodyObj);
           attempt -= 1;
@@ -1933,8 +1915,14 @@ async function streamTranslateBatchWithCache(
         if (!httpErr.retryable || attempt >= maxAttempts) {
           break;
         }
-        const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'));
-        const waitMs = computeMobileBackoffMs(resp.status, attempt, retryAfterMs);
+        const retryAfterMs = parseRetryDelayMs(resp.headers.get('retry-after'), errText);
+        const waitMs = resp.status === 429
+          ? getRateLimitWaitMs(attempt, retryAfterMs, allowFallback && Boolean(settings.fallbackProviderId))
+          : computeMobileBackoffMs(resp.status, attempt, retryAfterMs);
+        if (!waitMs) break;
+        if (resp.status === 429 && waitMs > 2000) {
+          setGlobalStatus('streaming', `已達請求上限，約 ${Math.round(waitMs / 1000)} 秒後繼續`);
+        }
         await sleepWithAbort(waitMs, signal);
       } catch (fetchErr) {
         linked.cleanup();

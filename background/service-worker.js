@@ -27,6 +27,8 @@ const {
   isLocalEndpoint,
   allowsEmptyApiKey,
   getMaxParallelRequests,
+  parseRetryDelayMs,
+  getRateLimitWaitMs,
   tuneRequestBody,
   relaxRequestBody,
   describeLocalForbidden,
@@ -565,38 +567,13 @@ function releaseRequestSlot(pacingKey = 'default') {
   }
 }
 
-function parseRetryDelayMs(errBody, response) {
-  const retryAfter = response?.headers?.get?.('Retry-After');
-  if (retryAfter) {
-    const secs = Number(retryAfter);
-    if (Number.isFinite(secs) && secs >= 0) {
-      return Math.ceil(secs * 1000);
-    }
-  }
-  const text = String(errBody || '');
-  const jsonMatch = text.match(/"retryDelay"\s*:\s*"([0-9.]+)s"/i);
-  if (jsonMatch) {
-    const secs = Number(jsonMatch[1]);
-    if (Number.isFinite(secs) && secs >= 0) return Math.ceil(secs * 1000);
-  }
-  const proseMatch = text.match(/retry in\s+([0-9.]+)s/i);
-  if (proseMatch) {
-    const secs = Number(proseMatch[1]);
-    if (Number.isFinite(secs) && secs >= 0) return Math.ceil(secs * 1000);
-  }
-  return 0;
-}
-
-// A per-minute limit clears within a minute, so waiting for it beats stopping the page. With a fallback
-// provider configured a long wait is pointless.
 function handleRateLimitResponse(errBody, response, attempt, maxAttempts, settings, pacingKey = 'default') {
   const apiKey = settings?.apiKey || '';
-  const maxWaitMs = settings?.fallbackProviderId ? 28000 : 65000;
   const safeBody = redactApiKey(errBody, apiKey);
   const isDailyOrZeroQuota = /PerDay|RequestsPerDay|GenerateRequestsPerDay|"quotaValue"\s*:\s*"0"|limit:\s*0/i.test(safeBody);
-  const retryDelayMs = parseRetryDelayMs(safeBody, response);
-  if (!isDailyOrZeroQuota && attempt < maxAttempts && retryDelayMs <= maxWaitMs) {
-    const waitMs = retryDelayMs > 0 ? retryDelayMs + 400 : 4500 * attempt;
+  const retryDelayMs = parseRetryDelayMs(response?.headers?.get?.('Retry-After'), safeBody);
+  const waitMs = getRateLimitWaitMs(attempt, retryDelayMs, Boolean(settings?.fallbackProviderId));
+  if (!isDailyOrZeroQuota && attempt < maxAttempts && waitMs > 0) {
     const now = Date.now();
     const st = getPacingState(pacingKey);
     st.adaptiveGapMs = 4300;
@@ -619,7 +596,7 @@ function handleRateLimitResponse(errBody, response, attempt, maxAttempts, settin
 }
 
 function computeOverloadBackoffMs(status, attempt, safeBody, response, pacingKey = 'default') {
-  const retryDelayMs = parseRetryDelayMs(safeBody, response);
+  const retryDelayMs = parseRetryDelayMs(response?.headers?.get?.('Retry-After'), safeBody);
   const jitter = Math.floor(Math.random() * 450);
   const st = getPacingState(pacingKey);
   if (retryDelayMs > 0 && retryDelayMs <= 12000) {
@@ -840,6 +817,19 @@ function buildOpenAIRequestBody(settings, endpoint, messages, { expectJson = fal
   return tuneRequestBody(settings, body);
 }
 
+// Sends a request with the optional speed settings. When the model refuses one of them (400, or 422 from
+// some compatible servers) it is dropped or replaced, and remembered for later requests.
+async function postTuned(endpoint, headers, body, signal, settings, isFinal = () => false) {
+  for (let tries = 0; ; tries++) {
+    const response = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal });
+    if (response.status !== 400 && response.status !== 422) return response;
+    const errText = await response.text();
+    if (tries < 4 && !isFinal(errText) && relaxRequestBody(settings, errText, body)) continue;
+    const { status, statusText, headers: responseHeaders } = response;
+    return { ok: false, status, statusText, headers: responseHeaders, text: async () => errText };
+  }
+}
+
 // The whole answer is generated before a non-streaming response arrives, so slow local or reasoning models
 // need far longer than a stream's first token.
 const NON_STREAM_TIMEOUT_MS = 100000;
@@ -903,42 +893,20 @@ async function callLLMChat(
         // Claude Messages API: JSON output is requested in the prompt (no prefill, no response_format)
         const headers = buildProviderAuthHeaders(settings, sanitizeApiKey(settings.apiKey));
         const body = buildAnthropicMessagesBody(settings, messages, { stream: false, maxTokens: 16000 });
-        response = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(body),
-          signal: controller.signal
-        });
+        response = await postTuned(endpoint, headers, body, controller.signal, settings);
       } else {
         // OpenAI-compatible (Azure OpenAI endpoints get the `api-key` header)
         const headers = buildProviderAuthHeaders(settings, sanitizeApiKey(settings.apiKey));
         const body = buildOpenAIRequestBody(settings, endpoint, messages, { expectJson, stream: false });
-        response = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(body),
-          signal: controller.signal
-        });
-
-        // Learn which optional fields this model refuses; the answer is remembered for later requests
-        for (let tries = 0; tries < 4 && !response.ok && response.status === 400; tries++) {
-          const errText = await response.text();
-          if (relaxRequestBody(settings, errText, body)) {
-            response = await fetch(endpoint, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify(body),
-              signal: controller.signal
-            });
-          } else {
-            const safeErrText = redactApiKey(errText, settings.apiKey);
-            const badReq = new Error(withModelHint(`HTTP 400: ${safeErrText.slice(0, 260)}`, 400));
-            badReq.httpStatus = 400;
-            badReq.errorCode = 'HTTP_400';
-            badReq.noSplit = !isContextLengthError(safeErrText);
-            badReq.noRetry = true;
-            throw badReq;
-          }
+        response = await postTuned(endpoint, headers, body, controller.signal, settings);
+        if (response.status === 400) {
+          const safeErrText = redactApiKey(await response.text(), settings.apiKey);
+          const badReq = new Error(withModelHint(`HTTP 400: ${safeErrText.slice(0, 260)}`, 400));
+          badReq.httpStatus = 400;
+          badReq.errorCode = 'HTTP_400';
+          badReq.noSplit = !isContextLengthError(safeErrText);
+          badReq.noRetry = true;
+          throw badReq;
         }
       }
 
@@ -1357,41 +1325,19 @@ async function streamTranslateItems(settings, items, pageContext, onItem, extern
       } else if (settings.protocol === 'anthropic') {
         const headers = buildProviderAuthHeaders(settings, cleanKey);
         const body = buildAnthropicMessagesBody(settings, messages, { stream: true, maxTokens: 32000 });
-        response = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(body),
-          signal: controller.signal
-        });
+        response = await postTuned(endpoint, headers, body, controller.signal, settings);
       } else {
         const headers = buildProviderAuthHeaders(settings, cleanKey);
         const body = buildOpenAIRequestBody(settings, endpoint, messages, { expectJson: false, stream: true });
-        response = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(body),
-          signal: controller.signal
-        });
-
-        // Learn which optional fields this model refuses; the answer is remembered for later requests
-        for (let tries = 0; tries < 4 && !response.ok && response.status === 400; tries++) {
-          const errText = await response.text();
-          if (relaxRequestBody(settings, errText, body)) {
-            response = await fetch(endpoint, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify(body),
-              signal: controller.signal
-            });
-          } else {
-            const safeErrText = redactApiKey(errText, settings.apiKey);
-            const badReq = new Error(withModelHint(`HTTP 400: ${safeErrText.slice(0, 260)}`, 400));
-            badReq.httpStatus = 400;
-            badReq.errorCode = 'HTTP_400';
-            badReq.noSplit = !isContextLengthError(safeErrText);
-            badReq.noRetry = true;
-            throw badReq;
-          }
+        response = await postTuned(endpoint, headers, body, controller.signal, settings);
+        if (response.status === 400) {
+          const safeErrText = redactApiKey(await response.text(), settings.apiKey);
+          const badReq = new Error(withModelHint(`HTTP 400: ${safeErrText.slice(0, 260)}`, 400));
+          badReq.httpStatus = 400;
+          badReq.errorCode = 'HTTP_400';
+          badReq.noSplit = !isContextLengthError(safeErrText);
+          badReq.noRetry = true;
+          throw badReq;
         }
       }
 
@@ -5071,7 +5017,7 @@ async function callVisionImageLLM(settings, systemPrompt, userPrompt, mimeType, 
 
     try {
       let resp;
-      let preReadErrText = null;
+      const isImageRefusal = (errText) => isVisionUnsupportedError(errText, 400);
 
       if (settings.protocol === 'gemini') {
         const normModel = normalizeGeminiModelId(settings.model);
@@ -5106,20 +5052,16 @@ async function callVisionImageLLM(settings, systemPrompt, userPrompt, mimeType, 
         });
       } else if (settings.protocol === 'anthropic') {
         const headers = buildProviderAuthHeaders(settings, cleanKey);
+        const visionSettings = { ...settings, thinkingEffort: visionEffort };
         const bodyObj = buildAnthropicMessagesBody(
-          { ...settings, thinkingEffort: visionEffort },
+          visionSettings,
           [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt }
           ],
           { stream: false, maxTokens: 16000, image: { mimeType, base64: base64Data } }
         );
-        resp = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify(bodyObj)
-        });
+        resp = await postTuned(endpoint, headers, bodyObj, controller.signal, visionSettings, isImageRefusal);
       } else {
         const model = String(settings.model || '').trim();
         const headers = buildProviderAuthHeaders(settings, cleanKey);
@@ -5139,35 +5081,11 @@ async function callVisionImageLLM(settings, systemPrompt, userPrompt, mimeType, 
           temperature: 0.15
         };
         tuneRequestBody(settings, bodyObj);
-
-        resp = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify(bodyObj)
-        });
-
-        // Pre-inference HTTP 400 optional-param fallback (only when NOT a Vision-unsupported error)
-        if (!resp.ok && resp.status === 400) {
-          const errText = await resp.text();
-          if (
-            !isVisionUnsupportedError(errText, 400) &&
-            relaxRequestBody(settings, errText, bodyObj)
-          ) {
-            resp = await fetch(endpoint, {
-              method: 'POST',
-              headers,
-              signal: controller.signal,
-              body: JSON.stringify(bodyObj)
-            });
-          } else {
-            preReadErrText = errText;
-          }
-        }
+        resp = await postTuned(endpoint, headers, bodyObj, controller.signal, settings, isImageRefusal);
       }
 
       if (!resp.ok) {
-        const rawErrText = preReadErrText !== null ? preReadErrText : await resp.text();
+        const rawErrText = await resp.text();
         const safeRawText = redactAllKeys(rawErrText, settings);
 
         const localForbidden = resp.status === 403 ? describeLocalForbidden(settings) : '';
@@ -5177,7 +5095,7 @@ async function callVisionImageLLM(settings, systemPrompt, userPrompt, mimeType, 
 
         if (resp.status === 429) {
           const isDailyOrZeroQuota = /PerDay|RequestsPerDay|GenerateRequestsPerDay|"quotaValue"\s*:\s*"0"|limit:\s*0/i.test(safeRawText);
-          const retryDelayMs = parseRetryDelayMs(safeRawText, resp);
+          const retryDelayMs = parseRetryDelayMs(resp.headers?.get?.('Retry-After'), safeRawText);
           if (!isDailyOrZeroQuota) {
             const waitMs = Math.min(26000, retryDelayMs > 0 ? retryDelayMs + 400 : 4500);
             const now = Date.now();

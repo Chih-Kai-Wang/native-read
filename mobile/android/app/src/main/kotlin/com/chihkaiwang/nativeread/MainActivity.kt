@@ -34,6 +34,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -418,7 +419,10 @@ private fun NativeReadMobileShell(
                             isTranslating = translating
                             webStatusText = status
                         },
-                        onSettingsUpdated = { onSettingsUpdated(null) },
+                        onSettingsUpdated = { accepted ->
+                            onSettingsUpdated(null)
+                            if (!accepted) onErrorBanner("服務商、API 網址和 API Key 請到 App 的「設定」修改")
+                        },
                     )
 
                 }
@@ -502,7 +506,7 @@ private fun WebTranslatorTab(
     webStatusText: String,
     isTranslating: Boolean,
     onStatusChanged: (Boolean, String) -> Unit,
-    onSettingsUpdated: () -> Unit,
+    onSettingsUpdated: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val userscriptBody = remember {
@@ -651,7 +655,8 @@ private fun WebTranslatorTab(
         }
 
         AndroidView(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
+            // Until its first page is drawn a web view paints white over everything around it
+            modifier = Modifier.weight(1f).fillMaxWidth().clipToBounds(),
             factory = { ctx ->
                 WebView(ctx).apply {
                     layoutParams = ViewGroup.LayoutParams(
@@ -833,7 +838,7 @@ private fun PdfReaderTab(
     var pdfWebView by remember { mutableStateOf<WebView?>(null) }
 
     AndroidView(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().clipToBounds(),
         factory = { ctx ->
             WebView(ctx).apply {
                 settings.javaScriptEnabled = true
