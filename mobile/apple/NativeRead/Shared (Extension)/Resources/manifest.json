@@ -29,7 +29,8 @@
     "tabs",
     "scripting",
     "contextMenus",
-    "activeTab"
+    "activeTab",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "https://*/*",

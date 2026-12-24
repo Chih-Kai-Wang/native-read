@@ -61,6 +61,21 @@ final class NativeReadAppModel: ObservableObject {
         isConfigured = NativeReadStore.isConfigured(dict)
     }
 
+    func chooseProvider(_ newId: String) {
+        let info = NativeReadStore.preset(for: newId)
+        let profiles = NativeReadStore.loadSettingsDict()["providerProfiles"] as? [String: Any]
+        let saved = profiles?[newId] as? [String: Any]
+        func savedText(_ key: String, _ fallback: String) -> String {
+            let text = (saved?[key] as? String) ?? ""
+            return text.isEmpty ? fallback : text
+        }
+        providerId = newId
+        protocolType = savedText("protocol", info.defaultProtocol)
+        baseUrl = savedText("baseUrl", info.defaultBaseUrl)
+        modelName = savedText("model", info.defaultModel)
+        apiKey = savedText("apiKey", "") // never the previous provider's key
+    }
+
     func navigateToInput(autoTranslate: Bool = false) {
         var raw = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
@@ -82,7 +97,7 @@ final class NativeReadAppModel: ObservableObject {
 
     func triggerOneTapTranslate() {
         if !isConfigured {
-            showBanner("請先掃描電腦 QR Code 或貼上設定連結，即可一鍵翻譯。", isError: true)
+            showBanner("還沒有翻譯設定，請先從電腦匯入，或自己填 API Key。", isError: true)
             selectedTab = 2
             return
         }
@@ -91,6 +106,7 @@ final class NativeReadAppModel: ObservableObject {
 
     func updateMode(_ mode: String) {
         displayMode = mode
+        NativeReadStore.setDisplayMode(mode) // the page may still be loading and reads it from here
         modeTrigger += 1
     }
 
@@ -98,9 +114,9 @@ final class NativeReadAppModel: ObservableObject {
         if NativeReadStore.importSyncInput(raw) {
             syncInput = ""
             reloadFromStore()
-            showBanner("✅ 設定已同步！內建瀏覽器與 Safari 延伸功能皆已就緒。", isError: false)
+            showBanner("已從電腦匯入設定，Safari 延伸功能也可以用了。", isError: false)
         } else {
-            showBanner("⚠️ 同步連結格式無效或金鑰不合法。", isError: true)
+            showBanner("這不是有效的同步連結，請在電腦上重新複製。", isError: true)
         }
     }
 
@@ -115,9 +131,9 @@ final class NativeReadAppModel: ObservableObject {
         ) {
         case .success:
             reloadFromStore()
-            showBanner("✅ 已儲存設定並同步給 Safari 延伸功能。", isError: false)
+            showBanner("設定已儲存，Safari 延伸功能也會使用。", isError: false)
         case .failure(let err):
-            showBanner("⚠️ " + err.localizedDescription, isError: true)
+            showBanner("" + err.localizedDescription, isError: true)
         }
     }
 
@@ -126,7 +142,7 @@ final class NativeReadAppModel: ObservableObject {
         if abs.contains("nr_sync=") {
             if NativeReadStore.importSyncInput(abs) {
                 reloadFromStore()
-                showBanner("✅ 已一鍵同步電腦端 NativeRead 設定！", isError: false)
+                showBanner("已從電腦匯入設定", isError: false)
             }
         }
         if url.scheme?.lowercased() == "nativeread",
@@ -147,6 +163,17 @@ final class NativeReadAppModel: ObservableObject {
         bannerText = text
         bannerIsError = isError
     }
+}
+
+// Same values as shared/ui.css
+enum NRColor {
+    static let cobalt = Color(red: 0x1F / 255, green: 0x3F / 255, blue: 0xAE / 255)
+    static let warn = Color(red: 0x7D / 255, green: 0x51 / 255, blue: 0)
+    static let accent = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0xAD / 255, green: 0xC1 / 255, blue: 1, alpha: 1)
+            : UIColor(red: 0x1F / 255, green: 0x3F / 255, blue: 0xAE / 255, alpha: 1)
+    })
 }
 
 struct NativeReadRootView: View {
@@ -170,29 +197,35 @@ struct NativeReadRootView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(model.bannerIsError ? Color.orange.opacity(0.95) : Color.blue)
+                .background(model.bannerIsError ? NRColor.warn : NRColor.cobalt)
+                .task(id: msg) {
+                    guard !model.bannerIsError else { return }
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    if model.bannerText == msg { model.bannerText = nil }
+                }
             }
 
             TabView(selection: $model.selectedTab) {
                 BrowserTabView(model: model)
                     .tabItem {
-                        Label("原版直譯", systemImage: "globe")
+                        Label("網頁", systemImage: "globe")
                     }
                     .tag(0)
 
                 SafariStatusTabView(model: model)
                     .tabItem {
-                        Label("Safari 外掛", systemImage: "safari")
+                        Label("Safari", systemImage: "safari")
                     }
                     .tag(1)
 
                 SyncSettingsTabView(model: model)
                     .tabItem {
-                        Label("設定同步", systemImage: "qrcode.viewfinder")
+                        Label("設定", systemImage: "slider.horizontal.3")
                     }
                     .tag(2)
             }
         }
+        .tint(NRColor.accent)
     }
 }
 
@@ -223,34 +256,32 @@ private struct BrowserTabView: View {
                             model.navigateToInput(autoTranslate: false)
                         }
 
-                    Button("前往") {
-                        urlFocused = false
-                        model.navigateToInput(autoTranslate: false)
-                    }
-                    .buttonStyle(.bordered)
+                }
 
+                HStack(spacing: 10) {
                     Button {
                         urlFocused = false
                         model.triggerOneTapTranslate()
                     } label: {
-                        Label(model.isTranslating ? "翻譯中" : "一鍵翻譯", systemImage: "sparkles")
+                        Text(model.isTranslating ? "翻譯中" : "翻譯")
                             .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .systemBackground))
                     }
                     .buttonStyle(.borderedProminent)
-                }
 
-                HStack(spacing: 10) {
                     Picker("顯示模式", selection: Binding(
                         get: { model.displayMode },
                         set: { model.updateMode($0) }
                     )) {
                         Text("譯文").tag("replace")
-                        Text("雙語").tag("bilingual")
+                        Text("對照").tag("bilingual")
                         Text("原文").tag("original")
                     }
                     .pickerStyle(.segmented)
+                    .frame(maxWidth: 190)
 
                     Text(model.webStatusText)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -258,18 +289,18 @@ private struct BrowserTabView: View {
 
                 if !model.isConfigured {
                     HStack {
-                        Text("尚未同步 API 金鑰，點右方按鈕一秒同步：")
+                        Text("還沒有翻譯設定")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("去同步") {
+                        Button("前往匯入") {
                             model.selectedTab = 2
                         }
                         .font(.caption.weight(.semibold))
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                    .background(NRColor.warn.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                 }
             }
             .padding(.horizontal, 12)
@@ -290,15 +321,15 @@ private struct SafariStatusTabView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Safari 原生延伸功能（免裝 Stay／Userscripts）") {
+                Section {
                     HStack {
                         Image(systemName: model.isConfigured ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                             .foregroundStyle(model.isConfigured ? .green : .orange)
                             .font(.title2)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(model.isConfigured ? "API 設定已同步就緒" : "尚未匯入 API 設定")
+                            Text(model.isConfigured ? "翻譯設定已就緒" : "還沒有翻譯設定")
                                 .font(.headline)
-                            Text("在 iOS Safari 中直接開啟 NativeRead 延伸功能，即可於任何網頁原位翻譯。")
+                            Text("在 Safari 開啟 NativeRead 延伸功能後，任何網頁都能在原位翻譯。")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -310,12 +341,12 @@ private struct SafariStatusTabView: View {
                             UIApplication.shared.open(url)
                         }
                     } label: {
-                        Label("開啟 iOS 設定啟用 Safari 延伸功能", systemImage: "gearshape.arrow.trianglehead.2.clockwise.rotate.90")
+                        Label("打開 iOS 設定", systemImage: "gearshape")
                     }
                 }
 
-                Section("第一次啟用只需 3 步驟") {
-                    Text("1. 先在右側「設定同步」掃描電腦 QR Code 或貼上同步連結。")
+                Section("第一次使用") {
+                    Text("1. 先在右側「設定」掃描電腦 QR Code 或貼上同步連結。")
                     Text("2. 打開手機「設定 → App → Safari → 延伸功能 → NativeRead」。")
                     Text("3. 開啟 NativeRead，並將權限設為「允許所有網站」，之後瀏覽 Safari 點一下網址列拼圖圖示即可直接翻譯。")
                 }
@@ -332,11 +363,11 @@ private struct SyncSettingsTabView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("一秒同步電腦端設定（免打字）") {
+                Section("從電腦匯入") {
                     Button {
                         showScanner = true
                     } label: {
-                        Label("掃描電腦「📱 手機同步」QR Code", systemImage: "qrcode.viewfinder")
+                        Label("掃描電腦上的 QR Code", systemImage: "qrcode.viewfinder")
                             .font(.headline)
                     }
 
@@ -347,11 +378,11 @@ private struct SyncSettingsTabView: View {
                             model.showBanner("剪貼簿是空的，請先從電腦複製同步連結。", isError: true)
                         }
                     } label: {
-                        Label("從剪貼簿一鍵匯入", systemImage: "doc.on.clipboard")
+                        Label("從剪貼簿匯入", systemImage: "doc.on.clipboard")
                     }
 
                     HStack {
-                        TextField("或貼上 https://...#nr_sync=...", text: $model.syncInput)
+                        TextField("或貼上同步連結", text: $model.syncInput)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         Button("匯入") {
@@ -361,24 +392,18 @@ private struct SyncSettingsTabView: View {
                     }
                 }
 
-                Section("AI 模型與偏好設定") {
-                    Picker("供應商", selection: $model.providerId) {
+                Section("自己填寫") {
+                    // Only a choice made here fills in the other fields; loading saved settings must not.
+                    Picker("服務商", selection: Binding(
+                        get: { model.providerId },
+                        set: { model.chooseProvider($0) }
+                    )) {
                         ForEach(NativeReadStore.presets, id: \.id) { p in
                             Text(p.label).tag(p.id)
                         }
                     }
-                    .onChange(of: model.providerId) { _, newId in
-                        let info = NativeReadStore.preset(for: newId)
-                        model.protocolType = info.defaultProtocol
-                        if !info.defaultBaseUrl.isEmpty {
-                            model.baseUrl = info.defaultBaseUrl
-                        }
-                        if !info.defaultModel.isEmpty {
-                            model.modelName = info.defaultModel
-                        }
-                    }
 
-                    TextField("API Base URL", text: $model.baseUrl)
+                    TextField("API 網址", text: $model.baseUrl)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -391,19 +416,21 @@ private struct SyncSettingsTabView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    Picker("目標語言", selection: $model.targetLang) {
+                    Picker("翻譯成", selection: $model.targetLang) {
                         ForEach(NativeReadStore.targetLanguages, id: \.id) { lang in
                             Text(lang.label).tag(lang.id)
                         }
                     }
 
-                    Button("儲存設定") {
+                    Button {
                         model.saveManualForm()
+                    } label: {
+                        Text("儲存設定").foregroundStyle(Color(uiColor: .systemBackground))
                     }
                     .buttonStyle(.borderedProminent)
                 }
             }
-            .navigationTitle("同步與設定")
+            .navigationTitle("設定")
             .sheet(isPresented: $showScanner) {
                 QRScannerSheet { code in
                     model.importSyncToken(code)
@@ -458,6 +485,7 @@ private struct NativeReadUserscriptWebView: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         static let handlerName = "nrBridge"
+        static let rateLimitsKey = "kct_rate_limits_v1"
 
         let model: NativeReadAppModel
         weak var webView: WKWebView?
@@ -467,6 +495,7 @@ private struct NativeReadUserscriptWebView: UIViewRepresentable {
         var lastBackTrigger: Int = 0
         private var pollTimer: Timer?
         private var cachedUserscript: String?
+        private var activeXhrs: [String: Task<Void, Never>] = [:]
 
         init(model: NativeReadAppModel) {
             self.model = model
@@ -507,7 +536,7 @@ private struct NativeReadUserscriptWebView: UIViewRepresentable {
             }
             let rawSettings = NativeReadStore.loadRawJson() ?? ""
             let encodedSettings = String(
-                data: (try? JSONSerialization.data(withJSONObject: [rawSettings])) ?? Data("[\"\"]".utf8),
+                data: (try? JSONSerialization.data(withJSONObject: [rawSettings, UserDefaults.standard.string(forKey: Self.rateLimitsKey) ?? ""])) ?? Data("[\"\"]".utf8),
                 encoding: .utf8
             ) ?? "[\"\"]"
 
@@ -522,12 +551,18 @@ private struct NativeReadUserscriptWebView: UIViewRepresentable {
                 globalThis.__NR_NATIVE_RESOLVE_XHR__ = (reqId, payload) => {
                   const entry = xhrCallbacks.get(reqId);
                   if (!entry) return;
+                  if (payload && payload.kind === 'progress') {
+                    entry.text = (entry.text || '') + (payload.part || '');
+                    entry.onprogress && entry.onprogress({ status: payload.status || 0, responseText: entry.text });
+                    return;
+                  }
                   xhrCallbacks.delete(reqId);
                   if (payload && payload.kind === 'load') {
                     entry.onload && entry.onload({
                       status: payload.status || 0,
                       statusText: payload.statusText || '',
-                      responseText: payload.responseText || ''
+                      responseText: payload.responseText || '',
+                      responseHeaders: payload.retryAfter ? 'retry-after: ' + payload.retryAfter : ''
                     });
                   } else if (payload && payload.kind === 'timeout') {
                     entry.ontimeout && entry.ontimeout();
@@ -535,14 +570,21 @@ private struct NativeReadUserscriptWebView: UIViewRepresentable {
                     entry.onerror && entry.onerror();
                   }
                 };
-                globalThis.GM_getValue = (_k, def) => (cachedRaw ? cachedRaw : def);
-                globalThis.GM_setValue = (_k, v) => {
-                  cachedRaw = typeof v === 'string' ? v : JSON.stringify(v);
+                let rateLimits = initialArr[1] || '';
+                globalThis.GM_getValue = (k, def) => (k === 'kct_settings_v1' ? cachedRaw : k === 'kct_rate_limits_v1' ? rateLimits : '') || def;
+                globalThis.GM_setValue = (k, v) => {
+                  const raw = typeof v === 'string' ? v : JSON.stringify(v);
+                  if (k === 'kct_rate_limits_v1') {
+                    rateLimits = raw;
+                    window.webkit?.messageHandlers?.nrBridge?.postMessage({ type: 'saveRateLimits', value: raw });
+                  }
+                  if (k !== 'kct_settings_v1') return;
+                  cachedRaw = raw;
                   window.webkit?.messageHandlers?.nrBridge?.postMessage({ type: 'saveSettings', value: cachedRaw });
                 };
                 globalThis.GM_xmlhttpRequest = (opts) => {
                   const id = 'nr_' + (nextReqSeq++);
-                  xhrCallbacks.set(id, opts || {});
+                  xhrCallbacks.set(id, { ...opts });
                   window.webkit?.messageHandlers?.nrBridge?.postMessage({
                     type: 'xhr',
                     reqId: id,
@@ -555,11 +597,12 @@ private struct NativeReadUserscriptWebView: UIViewRepresentable {
                   return {
                     abort() {
                       xhrCallbacks.delete(id);
+                      window.webkit?.messageHandlers?.nrBridge?.postMessage({ type: 'abortXhr', reqId: id });
                     }
                   };
                 };
               }
-              globalThis.__NATIVEREAD_PREFER_GM_XHR__ = true;
+              globalThis.__NATIVEREAD_PREFER_GM_XHR__ = false;
               globalThis.__NATIVEREAD_AUTO_START__ = \(autoStart ? "true" : "false");
             })();
             """
@@ -647,6 +690,14 @@ private struct NativeReadUserscriptWebView: UIViewRepresentable {
                 model.reloadFromStore()
                 return
             }
+            if msgType == "saveRateLimits", let val = body["value"] as? String, val.utf8.count < 8192 {
+                UserDefaults.standard.set(val, forKey: Self.rateLimitsKey)
+                return
+            }
+            if msgType == "abortXhr", let id = body["reqId"] as? String {
+                activeXhrs.removeValue(forKey: id)?.cancel()
+                return
+            }
             if msgType == "xhr" {
                 handleNativeXhr(body)
             }
@@ -677,29 +728,36 @@ private struct NativeReadUserscriptWebView: UIViewRepresentable {
                 req.httpBody = dataStr.data(using: .utf8)
             }
 
-            Task.detached {
+            // Hands text over while the answer is still being written, a few times a second.
+            activeXhrs[reqId] = Task { [weak self] in
+                defer { self?.activeXhrs.removeValue(forKey: reqId) }
                 do {
-                    let (data, response) = try await URLSession.shared.data(for: req)
+                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
                     let http = response as? HTTPURLResponse
                     let status = http?.statusCode ?? 200
-                    let statusText = HTTPURLResponse.localizedString(forStatusCode: status)
-                    let text = String(data: data, encoding: .utf8) ?? ""
-                    await MainActor.run {
-                        self.emitXhrCallback(reqId: reqId, payload: [
-                            "kind": "load",
-                            "status": status,
-                            "statusText": statusText,
-                            "responseText": text
-                        ])
+                    var text = ""
+                    var waiting = ""
+                    var lastSent = Date.distantPast
+                    for try await line in bytes.lines {
+                        text += line + "\n"
+                        waiting += line + "\n"
+                        if (200..<300).contains(status), Date().timeIntervalSince(lastSent) >= 0.12 {
+                            lastSent = Date()
+                            self?.emitXhrCallback(reqId: reqId, payload: ["kind": "progress", "status": status, "part": waiting])
+                            waiting = ""
+                        }
                     }
+                    self?.emitXhrCallback(reqId: reqId, payload: [
+                        "kind": "load",
+                        "status": status,
+                        "statusText": HTTPURLResponse.localizedString(forStatusCode: status),
+                        "responseText": text,
+                        "retryAfter": http?.value(forHTTPHeaderField: "Retry-After") ?? ""
+                    ])
                 } catch let urlErr as URLError where urlErr.code == .timedOut {
-                    await MainActor.run {
-                        self.emitXhrCallback(reqId: reqId, payload: ["kind": "timeout"])
-                    }
+                    self?.emitXhrCallback(reqId: reqId, payload: ["kind": "timeout"])
                 } catch {
-                    await MainActor.run {
-                        self.emitXhrCallback(reqId: reqId, payload: ["kind": "error"])
-                    }
+                    self?.emitXhrCallback(reqId: reqId, payload: ["kind": "error"])
                 }
             }
         }

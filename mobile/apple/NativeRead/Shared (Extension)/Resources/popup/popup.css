@@ -133,6 +133,12 @@ body {
   opacity: 0.78;
 }
 
+@media (hover: none) and (pointer: coarse) {
+  .primary kbd {
+    display: none; /* no keyboard to press it on */
+  }
+}
+
 .page-foot {
   display: flex;
   align-items: center;

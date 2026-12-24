@@ -7,7 +7,6 @@
   --kct-hairline: rgba(110, 126, 170, 0.5);
   --kct-border: rgba(15, 23, 42, 0.12);
   --kct-text: #1e293b;
-  --kct-bilingual-ink: #475569;
   --kct-bg: rgba(255, 255, 255, 0.9);
 
   /* Default target language: Traditional Chinese (zh-TW) */
@@ -50,7 +49,6 @@ body.theme-dark {
   --kct-hairline: rgba(173, 193, 255, 0.36);
   --kct-border: rgba(255, 255, 255, 0.16);
   --kct-text: #f1f5f9;
-  --kct-bilingual-ink: #cbd5e1;
   --kct-bg: rgba(15, 23, 42, 0.9);
 }
 
@@ -91,7 +89,6 @@ html.kct-mode-bilingual .kct-trans-wrap [data-kct-atomic="box"] {
 html.kct-mode-replace [data-kct-has-trans="1"] {
   line-break: strict;
   font-kerning: normal;
-  text-wrap: pretty;
   text-autospace: normal;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -154,7 +151,9 @@ html.kct-mode-bilingual .kct-orig-wrap {
 
 html.kct-mode-bilingual .kct-trans-wrap {
   display: block;
-  color: var(--kct-bilingual-ink);
+  /* A softer version of the text's own colour, so it stays readable on dark or coloured sections too */
+  color: inherit;
+  color: color-mix(in srgb, currentcolor 80%, transparent);
   margin-top: 0.35em;
   padding-left: 10px;
   border-left: 2px solid var(--kct-hairline);
@@ -163,7 +162,6 @@ html.kct-mode-bilingual .kct-trans-wrap {
   font-weight: 400;
   line-break: strict;
   font-kerning: normal;
-  text-wrap: pretty;
   text-autospace: normal;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -572,7 +570,8 @@ html.kct-mode-replace [data-kct-structure-fallback="1"] > .kct-orig-wrap {
 
 html.kct-mode-replace [data-kct-structure-fallback="1"] > .kct-trans-wrap {
   display: block;
-  color: var(--kct-bilingual-ink);
+  color: inherit;
+  color: color-mix(in srgb, currentcolor 80%, transparent);
   margin-top: 0.35em;
   padding-left: 10px;
   border-left: 2px solid var(--kct-hairline);
@@ -581,7 +580,6 @@ html.kct-mode-replace [data-kct-structure-fallback="1"] > .kct-trans-wrap {
   font-weight: 400;
   line-break: strict;
   font-kerning: normal;
-  text-wrap: pretty;
   text-autospace: normal;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;

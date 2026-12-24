@@ -530,6 +530,9 @@ function createStreamEnv(respond) {
   const requests = [];
   const ctx = {
     AbortController, DOMException, TextDecoder, setTimeout, clearTimeout,
+    getMaxParallelRequests: () => 6,
+    relaxRequestBody: () => false,
+    tuneRequestBody: (_s, body) => body,
     PROVIDER_PRESETS: {}, CONNECT_TIMEOUT_MS: 1000, CHUNK_IDLE_TIMEOUT_MS: 1000,
     sanitizeApiKey: String,
     isLocalEndpoint: () => false,
@@ -543,7 +546,7 @@ function createStreamEnv(respond) {
     resolveStreamEndpoint: () => 'https://api.test/',
     buildStreamSystemPrompt: () => '',
     buildProviderAuthHeaders: () => ({}),
-    buildOpenAIRequestBody: (_s, _e, messages) => ({ messages }),
+    buildOpenAIRequestBody: (_s, messages) => ({ messages }),
     extractStreamTextDelta: (_p, data) => data.text,
     fetch: async (_url, init) => {
       const items = JSON.parse(JSON.parse(init.body).messages[1].content);
@@ -554,7 +557,7 @@ function createStreamEnv(respond) {
   };
   const code = [
     extractAppCode(/function extractNdjsonEntriesFromObject[\s\S]*?(?=\nfunction extractStreamTextDelta)/, 'NDJSON parser'),
-    extractAppCode(/const MAX_CONCURRENT_PER_PROVIDER[\s\S]*?(?=\nfunction isHardQuota429)/, 'slot and scanner'),
+    extractAppCode(/const providerConcurrencyState[\s\S]*?(?=\nfunction isHardQuota429)/, 'slot and scanner'),
     extractAppCode(/async function streamTranslateBatchWithCache[\s\S]*?\n\}(?=\n)/, 'batch streaming')
   ].join('\n');
   vm.runInNewContext(code, ctx);
@@ -691,7 +694,8 @@ function createPdfOpenEnv(getDocument) {
     tabScroll: { pdf: 10 }, currentPage: 9, docTitle: 'Old', lastError: ''
   };
   const ctx = {
-    state, console, Uint8Array,
+    state, console, Uint8Array, URL,
+    document: { baseURI: 'https://pwa.test/native-read/?url=x' },
     pdfjsLib: { getDocument: () => getDocument(makeDoc) },
     window: { innerWidth: 390 },
     dom: {

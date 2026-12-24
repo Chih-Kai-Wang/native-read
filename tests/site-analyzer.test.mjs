@@ -309,9 +309,45 @@ test('paragraphs placed directly in <body> are not lost to a small boxed note', 
   const page = loadPage(`<h1>Plain page title here</h1>${`<p>${LONG} ${LONG}</p>`.repeat(4)}<div class="note"><p>NOTE: ${LONG}</p></div>`);
   assert.equal(page.texts().length, 6);
 
-  // The other way round: one legal line in <body> must not widen the article to the whole page.
+  // The other way round: one line in <body> is content of its own and must not pull in the whole page.
   const article = loadPage(`<div class="menu"><div>Products and other links here</div></div><h1>Article headline here</h1><div class="story">${`<p>${LONG} ${LONG}</p>`.repeat(6)}</div><p>${LONG} ${LONG}</p>`);
-  assert.deepEqual([...article.SA.findContentRoots('course')].map((r) => r.tagName + r.className), ['H1', 'DIVstory']);
+  assert.deepEqual([...article.SA.findContentRoots('course')].map((r) => r.tagName + r.className), ['H1', 'DIVstory', 'P']);
+});
+
+test('sentences outside the main article are translated, page chrome is not', () => {
+  const article = `<h1>Main story headline here</h1><main><article>${`<p>${LONG} ${LONG}</p>`.repeat(6)}</article></main>`;
+  const page = loadPage(`${article}
+    <div class="abstract"><p>An abstract that sits beside the article body.</p></div>
+    <ul class="cards"><li><h3><a href="/b"><span>Another headline from the list of news</span></a></h3></li><li>Sports</li></ul>
+    <div class="site-nav"><div>Products and other links for our visitors</div></div>
+    <div class="sidebar"><p>Sidebar text about labels and other things.</p></div>
+    <nav><p>Navigation text that nobody wants translated.</p></nav>
+    <footer><p>Copyright text of the company that runs this.</p></footer>`);
+  const texts = page.texts();
+  assert.ok(texts.includes('An abstract that sits beside the article body.'));
+  assert.ok(texts.includes('Another headline from the list of news'));
+  assert.equal(texts.length, 9);
+
+  // Comments written as bare text next to comments that contain <p>
+  const thread = loadPage(`${`<div class="comment"><div class="commtext">First line of a longer comment here.<p>${LONG.repeat(3)}</p></div></div>`.repeat(3)}
+    <div class="comment"><div class="commtext">This is a short comment without any paragraph.</div></div>`);
+  assert.ok(thread.texts().includes('This is a short comment without any paragraph.'));
+});
+
+test('clickable story cards are content, buttons are not', () => {
+  const texts = loadPage(`<main><p>${LONG}</p>
+    <div role="button"><h3>A headline inside a clickable card</h3></div>
+    <div role="button">Open the settings of this widget now</div>
+    <button><p>Subscribe to our weekly newsletter today</p></button></main>`).texts();
+  assert.deepEqual(texts, [LONG, 'A headline inside a clickable card']);
+});
+
+test('an essay separated only by <br><br> becomes one unit per paragraph', () => {
+  const paras = Array.from({ length: 12 }, (_, i) => `Paragraph ${i} says this. ${LONG} ${LONG}`);
+  const essay = loadPage(`<table><tr><td><font>${paras.join('<br><br>')}</font></td></tr></table>`);
+  assert.deepEqual(essay.texts(), paras);
+  const note = loadPage('<main><div>First short line here today.<br><br>Second short line here today.</div></main>');
+  assert.equal(note.texts().length, 1, 'a short text stays whole');
 });
 
 test('short sections, the 7th section and short replies stay part of the content', () => {

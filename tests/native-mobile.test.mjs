@@ -41,12 +41,24 @@ test('Apple iOS & macOS Xcode project exposes NativeRead Store, Safari Extension
   assert.ok(iosPlist.includes('NSCameraUsageDescription'), 'iOS Info.plist must declare camera permission for QR scanner');
   assert.ok(iosPlist.includes('<string>nativeread</string>'), 'iOS Info.plist must register nativeread:// scheme');
 
+  // The app hands its settings to the Safari extension through this group; without the entitlement on
+  // both targets the extension silently sees nothing.
+  const project = fs.readFileSync(path.join(appleRoot, 'NativeRead.xcodeproj', 'project.xcproj'), 'utf8');
+  const store = fs.readFileSync(path.join(appleRoot, 'Shared (Extension)', 'NativeReadStore.swift'), 'utf8');
+  const groupId = store.match(/appGroupID = "([^"]+)"/)[1];
+  for (const target of ['iOS (App)', 'iOS (Extension)']) {
+    const file = `${target}/NativeRead.entitlements`;
+    assert.ok(project.includes(`"CODE_SIGN_ENTITLEMENTS": "${file}"`), `${target} must use its entitlements`);
+    assert.ok(fs.readFileSync(path.join(appleRoot, file), 'utf8').includes(`<string>${groupId}</string>`));
+  }
+
   const appViewSwift = fs.readFileSync(path.join(appleRoot, 'iOS (App)', 'NativeReadAppView.swift'), 'utf8');
   assert.ok(appViewSwift.includes('WKContentWorld.defaultClient'), 'iOS WKWebView must isolate NativeRead in defaultClient world');
 
   const extManifest = JSON.parse(
     fs.readFileSync(path.join(appleRoot, 'Shared (Extension)', 'Resources', 'manifest.json'), 'utf8')
   );
+  assert.ok(extManifest.permissions.includes('nativeMessaging'), 'Safari only allows sendNativeMessage with this permission');
   assert.equal('minimum_chrome_version' in extManifest, false, 'Safari extension manifest must strip minimum_chrome_version');
 });
 

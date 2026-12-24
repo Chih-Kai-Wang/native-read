@@ -5,6 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import * as pdfLayout from '../shared/pdf-layout.mjs';
+import * as tuning from '../docs/tuning.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VIEWER_SRC = fs.readFileSync(path.join(REPO_ROOT, 'viewer/pdf-viewer.js'), 'utf8');
@@ -174,6 +175,10 @@ async function createViewer({ search = '', port = null, fetchImpl = null, save =
       storage: { onChanged: { addListener: (fn) => storageListeners.push(fn) } }
     },
     KCTConfig: {
+      getMaxParallelRequests: tuning.getMaxParallelRequests,
+      translateInParallel: tuning.translateInParallel,
+      loadRateLimits: async () => {},
+      rememberRateLimit() {},
       TARGET_LANGUAGES: { 'zh-TW': { label: '繁體中文' }, ko: { label: '한국어' } },
       SETTINGS_KEY: 'settings',
       getSettings: async () => settingsStore.value,

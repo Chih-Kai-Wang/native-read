@@ -40,6 +40,7 @@
   } = globalThis.KCTConfig;
 
   const KCTSiteAnalyzer = globalThis.KCTSiteAnalyzer;
+  const KCTConfig = globalThis.KCTConfig;
   const KCTRenderer = globalThis.KCTRenderer;
   const KCTCodeOverlay = globalThis.KCTCodeOverlay;
 
@@ -94,6 +95,28 @@
       return base;
     }
   }
+
+  // Which providers limit requests per minute, kept between pages by the script manager
+  const RATE_LIMITS_KEY = 'kct_rate_limits_v1';
+
+  async function loadRateLimits() {
+    try {
+      const raw = typeof GM_getValue === 'function'
+        ? await GM_getValue(RATE_LIMITS_KEY, null)
+        : (typeof GM !== 'undefined' && typeof GM.getValue === 'function' ? await GM.getValue(RATE_LIMITS_KEY, null) : null);
+      KCTConfig.importRateLimits(JSON.parse(raw || '{}'));
+    } catch (_) {}
+  }
+
+  async function rememberRateLimit(baseUrl) {
+    const raw = JSON.stringify(KCTConfig.noteRateLimit(baseUrl));
+    try {
+      if (typeof GM_setValue === 'function') await GM_setValue(RATE_LIMITS_KEY, raw);
+      else if (typeof GM !== 'undefined' && typeof GM.setValue === 'function') await GM.setValue(RATE_LIMITS_KEY, raw);
+    } catch (_) {}
+  }
+
+  void loadRateLimits();
 
   let cachedSettings = buildDefaultUserscriptSettings();
 
@@ -852,7 +875,10 @@
         body: JSON.stringify(body)
       };
     } else if (settings.protocol === 'anthropic') {
-      const body = buildAnthropicMessagesBody(settings, messages, { stream: Boolean(stream), maxTokens: 32000 });
+      const body = KCTConfig.tuneRequestBody(
+        settings,
+        buildAnthropicMessagesBody(settings, messages, { stream: Boolean(stream), maxTokens: 32000 })
+      );
       return {
         url: resolveEndpoint(settings),
         headers,
@@ -860,10 +886,12 @@
       };
     } else {
       const model = String(settings.model || '').trim();
-      const body = { model, messages, stream: Boolean(stream) };
-      if (!/^o[134](?:-|$)|deepseek-reasoner|^r1\b/i.test(model)) {
-        body.temperature = Number(settings.temperature ?? 0.2);
-      }
+      const body = KCTConfig.tuneRequestBody(settings, {
+        model,
+        messages,
+        stream: Boolean(stream),
+        temperature: Number(settings.temperature ?? 0.2)
+      });
       return {
         url: resolveEndpoint(settings),
         headers,
@@ -1094,8 +1122,9 @@
       }
     };
 
-    const reqConfig = buildRequestPayload(settings, messages, true);
-    const nonStreamConfig = buildRequestPayload(settings, messages, false);
+    let reqConfig = buildRequestPayload(settings, messages, true);
+    let nonStreamConfig = buildRequestPayload(settings, messages, false);
+    let relaxTries = 0;
     const maxAttempts = 4;
     let lastAttemptErr = null;
     let succeeded = false;
@@ -1209,6 +1238,18 @@
           }
           lastAttemptErr = attemptErr;
           const status = Number(attemptErr?.httpStatus || 0);
+          if (
+            status === 400 && relaxTries < 4 &&
+            KCTConfig.relaxRequestBody(settings, attemptErr?.message, JSON.parse(reqConfig.body))
+          ) {
+            relaxTries += 1;
+            reqConfig = buildRequestPayload(settings, messages, true);
+            nonStreamConfig = buildRequestPayload(settings, messages, false);
+            attempt -= 1;
+            continue;
+          }
+          if (status === 429 || status === 503 || status === 529) state.slowedUntil = Date.now() + 90000;
+          if (status === 429) void rememberRateLimit(settings.baseUrl);
           const canRetry = Boolean(attemptErr?.retryable) && attempt < maxAttempts;
           if (!canRetry) {
             break;
@@ -1246,7 +1287,9 @@
     settings: buildDefaultUserscriptSettings(),
     isPageActive: false,
     isTranslating: false,
+    activeRequests: 0,
     haltedByError: false,
+    slowedUntil: 0, // one request at a time until then, after the provider asked to slow down
     translationEpoch: 0,
     elementState: new WeakMap(),
     pendingItems: [],
@@ -1310,30 +1353,24 @@
     }
   }
 
-  async function flushTranslationQueue() {
-    if (state.isTranslating || state.haltedByError || state.pendingItems.length === 0) return;
-    state.isTranslating = true;
-    const epoch = state.translationEpoch;
-    const controller = new AbortController();
-    state.activeController = controller;
-    const pageContext = KCTSiteAnalyzer.classifyPage();
-    updatePillStatus();
-
-    try {
-      while (state.pendingItems.length > 0 && epoch === state.translationEpoch && !state.haltedByError) {
-        const batchSize = Math.max(1, Number(state.settings.batchSize || 16));
-        const maxBatchChars = Math.max(800, Number(state.settings.maxBatchChars || 5500));
-        const batch = [];
-        let batchChars = 0;
-        while (state.pendingItems.length > 0 && batch.length < batchSize) {
-          const next = state.pendingItems[0];
-          const nextLen = String(next?.text || '').length;
-          if (batch.length > 0 && batchChars + nextLen > maxBatchChars) break;
-          batch.push(state.pendingItems.shift());
-          batchChars += nextLen;
-        }
-        if (batch.length === 0) break;
-
+  // One worker sends one batch at a time; several run side by side so the screen fills quickly.
+  async function runQueueWorker(id, epoch, pageContext, controller) {
+    const isSlowed = () => Date.now() < state.slowedUntil;
+    const getLimit = () => (isSlowed() ? 1 : Math.min(4, KCTConfig.getMaxParallelRequests(state.settings.baseUrl)));
+    while (
+      state.pendingItems.length > 0 && epoch === state.translationEpoch && !state.haltedByError &&
+      (id === 0 || id < getLimit())
+    ) {
+      const batch = state.pendingItems.splice(0, KCTConfig.planBatchCount(state.pendingItems, {
+        baseUrl: state.settings.baseUrl,
+        freeSlots: getLimit() - state.activeRequests,
+        maxCount: Math.max(1, Number(state.settings.batchSize || 16)),
+        maxChars: Math.max(800, Number(state.settings.maxBatchChars || 5500)),
+        slowed: isSlowed()
+      }));
+      state.activeRequests += 1;
+      KCTConfig.noteRequest(state.settings.baseUrl);
+      try {
         await translateBatchItems(state.settings, batch, pageContext, (item, zh) => {
           if (epoch !== state.translationEpoch) return;
           if (item.kind === 'comment') {
@@ -1348,7 +1385,44 @@
           state.totalTranslated += 1;
           updatePillStatus();
         }, controller.signal);
+      } finally {
+        state.activeRequests -= 1;
       }
+    }
+  }
+
+  // Paragraphs that scroll into view while requests are running get a worker of their own at once.
+  let queueRun = null;
+  function addQueueWorkers() {
+    if (!queueRun) return;
+    const { workers, epoch, pageContext, controller } = queueRun;
+    for (let id = 0; id < 4 && state.pendingItems.length > 0; id++) {
+      if (workers.has(id)) continue;
+      workers.set(id, runQueueWorker(id, epoch, pageContext, controller)
+        .catch((err) => {
+          if (queueRun?.workers === workers) queueRun.error = queueRun.error || err;
+        })
+        .finally(() => workers.delete(id)));
+    }
+  }
+
+  async function flushTranslationQueue() {
+    if (state.isTranslating && !state.haltedByError && !queueRun?.error) addQueueWorkers();
+    if (state.isTranslating || state.haltedByError || state.pendingItems.length === 0) return;
+    state.isTranslating = true;
+    const epoch = state.translationEpoch;
+    const controller = new AbortController();
+    state.activeController = controller;
+    const run = {
+      workers: new Map(), epoch, controller, error: null, pageContext: KCTSiteAnalyzer.classifyPage()
+    };
+    queueRun = run;
+    updatePillStatus();
+
+    try {
+      addQueueWorkers();
+      while (run.workers.size > 0 && !run.error) await Promise.race(run.workers.values());
+      if (run.error) throw run.error;
     } catch (err) {
       if (controller.signal.aborted || err?.name === 'AbortError') return;
       const fmt = formatApiError(err, err?.httpStatus, err?.errorCode);

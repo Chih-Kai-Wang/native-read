@@ -1,6 +1,9 @@
 import * as pdfjsLib from './vendor/pdfjs/pdf.min.mjs';
 import { PROVIDER_PRESETS } from './providers.js';
 import {
+  getMaxParallelRequests, noteRateLimit, importRateLimits, translateInParallel, tuneRequestBody, relaxRequestBody
+} from './tuning.js';
+import {
   shouldTranslatePdfText,
   protectInlineMath,
   restoreMathPlaceholders,
@@ -13,6 +16,9 @@ import {
 } from './pdf-layout.mjs';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdfjs/pdf.worker.min.mjs';
+
+const isAndroidShell = window.location.hostname === 'appassets.androidplatform.net';
+if (isAndroidShell) document.documentElement.classList.add('is-app-shell');
 
 // ============================================================
 // 1. Shared Configuration, Provider Presets & Typography Stacks
@@ -1529,21 +1535,13 @@ function buildGeminiRequestBody(settings, messages) {
   return body;
 }
 
-function buildOpenAIRequestBody(settings, endpoint, messages, stream = true) {
-  const model = String(settings.model || '').trim();
-  const isReasoning = /^o[134](?:-|$)|deepseek-reasoner|^r1\b/i.test(model);
-  const body = {
-    model,
+function buildOpenAIRequestBody(settings, messages, stream = true) {
+  return tuneRequestBody(settings, {
+    model: String(settings.model || '').trim(),
     messages,
-    stream: Boolean(stream)
-  };
-  if (!isReasoning) {
-    body.temperature = Number(settings.temperature ?? 0.2);
-  }
-  if ((settings.thinkingEffort || 'fastest') === 'fastest' && /^qwen3/i.test(model) && /dashscope/i.test(endpoint)) {
-    body.enable_thinking = false;
-  }
-  return body;
+    stream: Boolean(stream),
+    temperature: Number(settings.temperature ?? 0.2)
+  });
 }
 
 function redactApiKeyText(msg, apiKey, settings = null) {
@@ -1569,11 +1567,33 @@ function redactApiKeyText(msg, apiKey, settings = null) {
   return out;
 }
 
-const MAX_CONCURRENT_PER_PROVIDER = 2;
 const providerConcurrencyState = new Map();
+const providerSlowedUntil = new Map(); // slot key -> time; one request at a time until then
+const PROVIDER_SLOWED_MS = 90000;
+const RATE_LIMITS_KEY = 'kct_rate_limits_v1';
+
+try {
+  importRateLimits(JSON.parse(localStorage.getItem(RATE_LIMITS_KEY) || '{}'));
+} catch (_) {}
+
+function noteProviderSlowed(settings, status) {
+  providerSlowedUntil.set(getProviderSlotKey(settings), Date.now() + PROVIDER_SLOWED_MS);
+  if (status !== 429) return;
+  try {
+    localStorage.setItem(RATE_LIMITS_KEY, JSON.stringify(noteRateLimit(settings.baseUrl)));
+  } catch (_) {}
+}
 
 function getProviderSlotKey(settings) {
   return `${settings?.providerId || 'custom'}|${settings?.protocol || 'openai'}|${String(settings?.baseUrl || '').trim()}`;
+}
+
+function isProviderSlowed(settings) {
+  return Date.now() < (providerSlowedUntil.get(getProviderSlotKey(settings)) || 0);
+}
+
+function getProviderLimit(settings) {
+  return isProviderSlowed(settings) ? 1 : getMaxParallelRequests(settings?.baseUrl);
 }
 
 async function acquireProviderSlot(settings, signal) {
@@ -1586,7 +1606,7 @@ async function acquireProviderSlot(settings, signal) {
   if (signal?.aborted) {
     throw new DOMException('The operation was aborted.', 'AbortError');
   }
-  if (entry.active >= MAX_CONCURRENT_PER_PROVIDER) {
+  while (entry.active >= getProviderLimit(settings)) {
     await new Promise((resolve, reject) => {
       let settled = false;
       const onAbort = () => {
@@ -1608,12 +1628,9 @@ async function acquireProviderSlot(settings, signal) {
   entry.active += 1;
   return () => {
     entry.active = Math.max(0, entry.active - 1);
-    const next = entry.waiters.shift();
-    if (next) {
-      next();
-    } else if (entry.active === 0) {
-      providerConcurrencyState.delete(key);
-    }
+    // Each woken request checks the limit again before it starts
+    const free = Math.max(0, getProviderLimit(settings) - entry.active);
+    for (const wake of entry.waiters.splice(0, free)) wake();
   };
 }
 
@@ -1838,12 +1855,16 @@ async function streamTranslateBatchWithCache(
     if (settings.protocol === 'gemini') {
       bodyObj = buildGeminiRequestBody(settings, messages);
     } else if (settings.protocol === 'anthropic') {
-      bodyObj = buildAnthropicMessagesBody(settings, messages, { stream: true, maxTokens: 32000 });
+      bodyObj = tuneRequestBody(
+        settings,
+        buildAnthropicMessagesBody(settings, messages, { stream: true, maxTokens: 32000 })
+      );
     } else {
-      bodyObj = buildOpenAIRequestBody(settings, endpoint, messages, true);
+      bodyObj = buildOpenAIRequestBody(settings, messages, true);
     }
 
-    const bodyJson = JSON.stringify(bodyObj);
+    let bodyJson = JSON.stringify(bodyObj);
+    let relaxTries = 0;
     const maxAttempts = 4;
     let response = null;
     let lastAttemptErr = null;
@@ -1898,6 +1919,15 @@ async function streamTranslateBatchWithCache(
         }
         linked.cleanup();
         const errText = await resp.text().catch(() => '');
+        if (resp.status === 400 && relaxTries < 4 && relaxRequestBody(settings, errText, bodyObj)) {
+          relaxTries += 1;
+          bodyJson = JSON.stringify(bodyObj);
+          attempt -= 1;
+          continue;
+        }
+        if ([429, 503, 529].includes(resp.status)) {
+          noteProviderSlowed(settings, resp.status);
+        }
         const httpErr = buildHttpError(resp.status, resp.statusText, errText, cleanKey, settings);
         lastAttemptErr = httpErr;
         if (!httpErr.retryable || attempt >= maxAttempts) {
@@ -2608,23 +2638,14 @@ function toggleComparePopover(anchorEl, para, translatedText) {
   dom.comparePopover.hidden = false;
 }
 
-function buildPageBatches(items) {
-  const maxCount = Math.max(1, Number(state.settings?.batchSize || 18));
-  const maxChars = Math.max(800, Number(state.settings?.maxBatchChars || 5000));
-  const batches = [];
-  let current = [];
-  let chars = 0;
-  for (const item of items) {
-    if (current.length >= maxCount || (current.length > 0 && chars + item.text.length > maxChars)) {
-      batches.push(current);
-      current = [];
-      chars = 0;
-    }
-    current.push(item);
-    chars += item.text.length;
-  }
-  if (current.length > 0) batches.push(current);
-  return batches;
+function translateItemsInParallel(items, runBatch) {
+  return translateInParallel(items, runBatch, {
+    baseUrl: state.settings?.baseUrl,
+    getLimit: () => getProviderLimit(state.settings),
+    isSlowed: () => isProviderSlowed(state.settings),
+    maxCount: Math.max(1, Number(state.settings?.batchSize || 18)),
+    maxChars: Math.max(800, Number(state.settings?.maxBatchChars || 5000))
+  });
 }
 
 // A page whose translation keeps coming back incomplete is requested at most this many times,
@@ -2779,9 +2800,8 @@ async function translatePageParagraphs(pageRec, epoch) {
   };
 
   try {
-    const batches = buildPageBatches(toRequest);
-    for (const batch of batches) {
-      if (epoch !== state.translationEpoch) return;
+    await translateItemsInParallel(toRequest, async (batch) => {
+      if (epoch !== state.translationEpoch) return false;
       const res = await streamTranslateBatchWithCache(
         state.settings,
         batch,
@@ -2792,7 +2812,8 @@ async function translatePageParagraphs(pageRec, epoch) {
       if (res?.fallbackUsed?.label) {
         state.fallbackNotice = `已改用備援 ${res.fallbackUsed.label}`;
       }
-    }
+      return true;
+    });
     if (epoch === state.translationEpoch) {
       if (toRequest.every((item) => isParagraphSettled(reqKeyToParaKey.get(item.key)))) {
         pageRec.incompleteRuns = 0;
@@ -3170,7 +3191,14 @@ async function openPdfFromArrayBuffer(arrayBuffer, { title, sourceUrl = '' }) {
       throw new Error('所載入的資料不是有效的 PDF 檔案。');
     }
 
-    const loadingTask = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
+    const loadingTask = pdfjsLib.getDocument({
+      data: bytes,
+      isEvalSupported: false,
+      // Fetched only when a PDF needs them, then kept by the service worker.
+      cMapUrl: new URL('./vendor/pdfjs/cmaps/', document.baseURI).href,
+      cMapPacked: true,
+      standardFontDataUrl: new URL('./vendor/pdfjs/standard_fonts/', document.baseURI).href
+    });
     let passwordCancelled = false;
     loadingTask.onPassword = (submit, reason) => {
       const wrong = reason === pdfjsLib.PasswordResponses?.INCORRECT_PASSWORD;
@@ -3337,6 +3365,27 @@ function showPdfError(title, detail, canRetry, openUrl = '') {
   dom.pdfErrorBackBtn.hidden = !state.pdfDoc;
 }
 
+async function readResponseBytes(res, onProgress) {
+  if (!res.body?.getReader) return res.arrayBuffer();
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    onProgress();
+    chunks.push(value);
+    size += value.length;
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes.buffer;
+}
+
 async function loadPdfFromUrl(rawUrl) {
   dom.pdfDialogUrlInput.value = String(rawUrl || '').trim();
   let parsed;
@@ -3366,30 +3415,37 @@ async function loadPdfFromUrl(rawUrl) {
   const controller = new AbortController();
   state.pdfLoadController = controller;
   let timedOut = false;
-  const timerId = setTimeout(() => {
-    timedOut = true;
-    try {
+  let timerId = 0;
+  // Only a download that has stopped is given up, not a slow one
+  const restartIdleTimer = () => {
+    clearTimeout(timerId);
+    timerId = setTimeout(() => {
+      timedOut = true;
       controller.abort();
-    } catch (_) {}
-  }, PDF_FETCH_TIMEOUT_MS);
+    }, PDF_FETCH_TIMEOUT_MS);
+  };
+  restartIdleTimer();
 
   let buf;
   try {
-    const res = await fetch(fetchUrl, { signal: controller.signal });
+    // The Android app downloads for us, so other sites' CORS rules do not apply (MainActivity.kt)
+    const res = await fetch(isAndroidShell && parsed.origin !== location.origin ? `/remote-pdf?u=${encodeURIComponent(fetchUrl)}` : fetchUrl, {
+      signal: controller.signal
+    });
     if (!res.ok) {
       const httpErr = new Error(`HTTP ${res.status}`);
       httpErr.httpStatus = res.status;
       throw httpErr;
     }
-    buf = await res.arrayBuffer();
+    buf = await readResponseBytes(res, restartIdleTimer);
   } catch (err) {
     if (controller.signal.aborted && !timedOut) {
       return;
     }
     if (timedOut) {
       showPdfError(
-        '下載 PDF 逾時（超過 15 秒）',
-        '伺服器回應過慢或檔案較大導致下載逾時。\n請點擊「重試」，或點擊「在新分頁開啟 PDF」將檔案下載至裝置後，再選擇本機 PDF 檔案。',
+        '下載 PDF 時連線中斷',
+        '超過 15 秒沒有收到資料。\n請點擊「重試」，或點擊「在新分頁開啟 PDF」將檔案下載至裝置後，再選擇本機 PDF 檔案。',
         true,
         originalUrl
       );
@@ -4076,15 +4132,16 @@ async function renderAndStreamWebArticle({ title, titleTokens = null, sourceLabe
   };
 
   try {
-    const batches = buildPageBatches(translatableItems);
     let fallbackLabel = '';
-    for (const batch of batches) {
-      if (controller.signal.aborted) return;
+    await translateItemsInParallel(translatableItems, async (batch) => {
+      if (controller.signal.aborted) return false;
       const res = await streamTranslateBatchWithCache(state.settings, batch, title, onItem, controller.signal);
       if (res?.fallbackUsed?.label) {
         fallbackLabel = res.fallbackUsed.label;
       }
-    }
+      return true;
+    });
+    if (controller.signal.aborted) return;
     if (doneCount < translatableItems.length) {
       dom.webArticleProgress.textContent = `已完成 ${doneCount} / ${translatableItems.length} 段`;
       dom.webArticleRetryBtn.hidden = false;
@@ -5374,8 +5431,8 @@ async function init() {
     showSyncBanner('已重新載入並廣播電腦端設定！安裝好外掛後，前往任意外文網頁即可直接使用。');
   }
 
-  // Register PWA Service Worker
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  // Register PWA Service Worker (the Android app serves these files itself)
+  if (!isAndroidShell && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     const hadController = Boolean(navigator.serviceWorker.controller);
     let updateBannerShown = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -5385,6 +5442,15 @@ async function init() {
       }
     });
     navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+
+  // Inside the Android app: its own tabs handle web pages, settings and updates (see MainActivity.kt)
+  if (isAndroidShell) {
+    window.addEventListener('nativeread:native-settings', () => {
+      state.settings = loadSettings();
+      refreshAllPwaSettingsViews();
+      resumePdfAfterProviderSwitch();
+    });
   }
 
   // Handle query parameters (?src= for PDF, ?url= / ?text= / ?title= for Web Share Target)

@@ -1136,6 +1136,17 @@ test('a rate limit reported inside the stream is RATE_LIMITED; other in-stream e
   assert.equal(other.calls, 1);
 });
 
+test('a per-minute limit is waited out; a daily one, or a configured fallback, is not', () => {
+  const { context } = loadServiceWorker({});
+  const response = { status: 429, statusText: '', headers: { get: (name) => (/retry-after/i.test(name) ? '45' : null) } };
+  const answer = (body, settings) => context.handleRateLimitResponse(body, response, 1, 4, { apiKey: 'sk-test-0001', ...settings }, 'k');
+  const minute = answer('Rate limit reached', {});
+  assert.equal(minute.shouldRetry, true);
+  assert.ok(minute.waitMs >= 45000 && minute.waitMs < 47000, String(minute.waitMs));
+  assert.equal(answer('Rate limit reached', { fallbackProviderId: 'openai' }).shouldRetry, false);
+  assert.equal(answer('GenerateRequestsPerDay', {}).error.errorCode, 'QUOTA_EXCEEDED');
+});
+
 test('<think> reasoning never reaches the user or replaces the final translation', async () => {
   const items = [{ key: 'a', text: 'Hello world' }];
   const settings = savedSettings('custom', { custom: 'k-000001' });

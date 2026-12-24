@@ -25,7 +25,11 @@ const {
   switchActiveProviderSettings,
   formatApiError,
   resolvePdfSourceUrl,
-  resolveAssociatedPdfUrl
+  resolveAssociatedPdfUrl,
+  getMaxParallelRequests,
+  translateInParallel,
+  loadRateLimits,
+  rememberRateLimit
 } = globalThis.KCTConfig;
 
 // A download is abandoned only after this long without any new data.
@@ -101,6 +105,8 @@ const state = {
   baseFitScale: 1.35,
   docLoadToken: 0,
   translationEpoch: 0,
+  resumesAt: 0, // when the request waiting for a rate limit goes out again
+  slowedUntil: 0, // one request at a time until then, after the provider asked to slow down
 
   pdfDoc: null,
   numPages: 0,
@@ -208,6 +214,11 @@ function recomputeProgressMetrics() {
   return { total, translated, cached, active, unfinished };
 }
 
+function showLimitCountdown() {
+  updateStatusBadge();
+  if (Date.now() < state.resumesAt) setTimeout(showLimitCountdown, 1000);
+}
+
 function updateStatusBadge() {
   if (state.lastError) {
     dom.statusBadge.dataset.state = 'error';
@@ -245,7 +256,8 @@ function updateStatusBadge() {
 
   if (active > 0) {
     dom.statusBadge.dataset.state = 'streaming';
-    const progress = total > 0
+    const waitSec = Math.ceil((state.resumesAt - Date.now()) / 1000);
+    const progress = waitSec > 1 ? `已達請求上限，${waitSec} 秒後繼續` : total > 0
       ? `串流翻譯中 ${translated}/${total}`
       : '串流翻譯中...';
     dom.statusText.textContent = progress;
@@ -876,6 +888,14 @@ function handleStreamMessage(msg) {
   }
 
   if (msg.type === 'HEARTBEAT') {
+    if (msg.stage === 'backoff' && [429, 503, 529].includes(Number(msg.status))) {
+      state.slowedUntil = Date.now() + 90000;
+      if (Number(msg.status) === 429) {
+        rememberRateLimit(state.settings?.baseUrl);
+        state.resumesAt = Date.now() + Number(msg.waitMs || 0);
+        showLimitCountdown();
+      }
+    }
     return;
   }
 
@@ -998,28 +1018,6 @@ async function sendBatchViaFallback(uniqueItems, pageContext, epoch, onItem) {
   return { ok: true, fallbackUsed: response.fallbackUsed || null };
 }
 
-function buildPageBatches(items) {
-  const maxCount = Math.max(1, Number(state.settings?.batchSize || 20));
-  const maxChars = Math.max(800, Number(state.settings?.maxBatchChars || 5500));
-  const batches = [];
-  let current = [];
-  let chars = 0;
-
-  for (const item of items) {
-    if (current.length >= maxCount || (current.length > 0 && chars + item.text.length > maxChars)) {
-      batches.push(current);
-      current = [];
-      chars = 0;
-    }
-    current.push(item);
-    chars += item.text.length;
-  }
-  if (current.length > 0) {
-    batches.push(current);
-  }
-  return batches;
-}
-
 async function translatePageParagraphs(pageRec, epoch) {
   if (epoch !== state.translationEpoch) return;
   if (pageRec.translationInFlight || pageRec.translatedEpoch === epoch) return;
@@ -1110,7 +1108,6 @@ async function translatePageParagraphs(pageRec, epoch) {
   updateStatusBadge();
   updateSplitStatus(pageRec);
 
-  const batches = buildPageBatches(toRequest);
   const pageContext = getPageContext();
   const useStream = state.settings?.streamTranslation !== false;
 
@@ -1163,20 +1160,20 @@ async function translatePageParagraphs(pageRec, epoch) {
   let allSucceeded = true;
 
   try {
-    for (const batch of batches) {
-      if (epoch !== state.translationEpoch) return;
+    await translateInParallel(toRequest, async (batch) => {
+      if (epoch !== state.translationEpoch) return false;
       const receivedKeys = new Set();
 
       if (useStream) {
         let needFallback = false;
         try {
           const res = await sendBatchViaStreamPort(batch, pageContext, epoch, receivedKeys, onItemArrived);
-          if (res?.cancelled || epoch !== state.translationEpoch) return;
+          if (res?.cancelled || epoch !== state.translationEpoch) return false;
           if (res?.fallbackUsed?.label) {
             state.fallbackNotice = `已改用備援 ${res.fallbackUsed.label}`;
           }
         } catch (err) {
-          if (epoch !== state.translationEpoch) return;
+          if (epoch !== state.translationEpoch) return false;
           if (err?.portFallback) {
             needFallback = true;
           } else {
@@ -1187,7 +1184,7 @@ async function translatePageParagraphs(pageRec, epoch) {
               formatApiError(state.lastError, 0, state.lastErrorCode).retryable
             );
             allSucceeded = false;
-            if (state.lastErrorCode === 'NO_API_KEY') break;
+            if (state.lastErrorCode === 'NO_API_KEY') return false;
           }
         }
 
@@ -1207,7 +1204,7 @@ async function translatePageParagraphs(pageRec, epoch) {
                 formatApiError(state.lastError, 0, state.lastErrorCode).retryable
               );
               allSucceeded = false;
-              if (state.lastErrorCode === 'NO_API_KEY') break;
+              if (state.lastErrorCode === 'NO_API_KEY') return false;
             }
           }
         }
@@ -1225,10 +1222,18 @@ async function translatePageParagraphs(pageRec, epoch) {
             formatApiError(state.lastError, 0, state.lastErrorCode).retryable
           );
           allSucceeded = false;
-          if (state.lastErrorCode === 'NO_API_KEY') break;
+          if (state.lastErrorCode === 'NO_API_KEY') return false;
         }
       }
-    }
+      return true;
+    }, {
+      baseUrl: state.settings?.baseUrl,
+      getLimit: () => (Date.now() < state.slowedUntil ? 1 : Math.min(4, getMaxParallelRequests(state.settings?.baseUrl))),
+      isSlowed: () => Date.now() < state.slowedUntil,
+      maxCount: Math.max(1, Number(state.settings?.batchSize || 20)),
+      maxChars: Math.max(800, Number(state.settings?.maxBatchChars || 5500))
+    });
+    if (epoch !== state.translationEpoch) return;
 
     // Also set when the model left paragraphs out: they show as unfinished and are only
     // requested again from the retry button, never by scrolling or zooming.
@@ -1705,7 +1710,14 @@ async function openPdfFromArrayBuffer(arrayBuffer, { title, host, sourceUrl = ''
       throw notPdf;
     }
 
-    const loadingTask = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
+    const loadingTask = pdfjsLib.getDocument({
+      data: bytes,
+      isEvalSupported: false,
+      // Chinese, Japanese and Korean PDFs often rely on character maps and fonts they do not embed.
+      cMapUrl: chrome.runtime.getURL('vendor/pdfjs/cmaps/'),
+      cMapPacked: true,
+      standardFontDataUrl: chrome.runtime.getURL('vendor/pdfjs/standard_fonts/')
+    });
     state.loadingTask = loadingTask;
     loadingTask.onPassword = (updatePassword, reason) => {
       if (loadToken !== state.docLoadToken) return;
@@ -2760,6 +2772,7 @@ function bindEvents() {
 
 async function init() {
   state.settings = await getSettings();
+  void loadRateLimits();
   populateLanguageSelect(state.settings.targetLang || 'zh-TW');
   renderProviderSelect(state.settings);
   setMode('overlay');

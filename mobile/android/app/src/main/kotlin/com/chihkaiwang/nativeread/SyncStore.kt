@@ -19,6 +19,15 @@ class SyncStore(context: Context) {
     companion object {
         const val PREFS_NAME = "nativeread_prefs"
         const val SETTINGS_KEY = "kct_settings_v1"
+        private const val KEY_STAND_IN = "nr-key-"
+
+        fun originOf(url: String): String {
+            val parsed = runCatching { java.net.URL(url.trim()) }.getOrNull() ?: return ""
+            val scheme = parsed.protocol.lowercase()
+            if ((scheme != "http" && scheme != "https") || parsed.host.isNullOrBlank()) return ""
+            val port = if (parsed.port == -1) parsed.defaultPort else parsed.port
+            return "$scheme://${parsed.host.lowercase()}:$port"
+        }
 
         val PRESETS = listOf(
             ProviderPreset("gemini", "Google Gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-3.5-flash-lite"),
@@ -88,6 +97,11 @@ class SyncStore(context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    // Which providers limit requests per minute (see shared/config.js)
+    var rateLimits: String
+        get() = prefs.getString("kct_rate_limits_v1", "").orEmpty()
+        set(value) = prefs.edit().putString("kct_rate_limits_v1", value).apply()
+
     fun loadRawJson(): String? {
         val raw = prefs.getString(SETTINGS_KEY, null)
         return if (raw.isNullOrBlank()) null else raw
@@ -121,14 +135,87 @@ class SyncStore(context: Context) {
         return isLocalEndpoint(baseUrl) && model.isNotEmpty()
     }
 
+    fun setDisplayMode(mode: String) {
+        if (loadRawJson() == null) return
+        prefs.edit().putString(SETTINGS_KEY, loadSettingsJson().put("displayMode", mode).toString()).apply()
+    }
+
     fun importSyncToken(rawInput: String): Boolean {
         val token = extractSyncToken(rawInput) ?: return false
         val payload = decodeBase64UrlJson(token) ?: return false
         return applyPayload(payload)
     }
 
-    fun saveRawValidated(rawJson: String): Boolean {
+    // The translation script runs inside the page it translates, so it only ever sees a stand-in for
+    // each API key. The real key is put into the request here, and only for the provider it belongs to.
+    private fun standIn(providerId: String) = KEY_STAND_IN + providerId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
+    private data class StoredKey(val standIn: String, val apiKey: String, val origin: String, val baseUrl: String)
+
+    private fun storedKeys(): List<StoredKey> {
+        val current = loadSettingsJson()
+        val out = mutableListOf<StoredKey>()
+        fun add(pid: String, entry: JSONObject) {
+            val key = entry.optString("apiKey", "").trim()
+            val base = entry.optString("baseUrl", "").ifBlank { PRESETS.firstOrNull { it.id == pid }?.baseUrl.orEmpty() }
+            val origin = originOf(base)
+            if (key.isNotEmpty() && origin.isNotEmpty()) out.add(StoredKey(standIn(pid), key, origin, base))
+        }
+        add(current.optString("providerId", ""), current)
+        current.optJSONObject("providerProfiles")?.let { profiles ->
+            profiles.keys().forEach { pid -> profiles.optJSONObject(pid)?.let { add(pid, it) } }
+        }
+        return out
+    }
+
+    fun loadJsonForPage(): String {
+        if (loadRawJson() == null) return ""
+        val copy = JSONObject(loadSettingsJson().toString())
+        if (copy.optString("apiKey", "").isNotBlank()) copy.put("apiKey", standIn(copy.optString("providerId", "")))
+        copy.optJSONObject("providerProfiles")?.let { profiles ->
+            profiles.keys().forEach { pid ->
+                profiles.optJSONObject(pid)?.let { if (it.optString("apiKey", "").isNotBlank()) it.put("apiKey", standIn(pid)) }
+            }
+        }
+        return copy.toString()
+    }
+
+    // Requests from a page may only go to a provider: a preset or one the user has saved.
+    fun isProviderUrl(url: String): Boolean {
+        val origin = originOf(url)
+        if (origin.isEmpty()) return false
+        if (PRESETS.any { originOf(it.baseUrl) == origin }) return true
+        val current = loadSettingsJson()
+        if (originOf(current.optString("baseUrl", "")) == origin) return true
+        val profiles = current.optJSONObject("providerProfiles") ?: return false
+        return profiles.keys().asSequence().any { originOf(profiles.optJSONObject(it)?.optString("baseUrl", "").orEmpty()) == origin }
+    }
+
+    fun insertKey(headerValue: String, url: String): String {
+        if (!headerValue.contains(KEY_STAND_IN)) return headerValue
+        val origin = originOf(url)
+        return headerValue.split(' ').joinToString(" ") { part ->
+            storedKeys().firstOrNull { it.standIn == part && it.origin == origin }?.apiKey ?: part
+        }
+    }
+
+    // Settings saved from inside a page. A stand-in turns back into the stored key only while the entry
+    // still points at the same server; otherwise a page could redirect the key to one of its own.
+    fun saveFromPage(rawJson: String): Boolean {
         val parsed = runCatching { JSONObject(rawJson) }.getOrNull() ?: return false
+        val stored = storedKeys()
+        fun restore(pid: String, entry: JSONObject) {
+            val key = entry.optString("apiKey", "").trim()
+            if (!key.startsWith(KEY_STAND_IN)) return
+            val base = entry.optString("baseUrl", "").ifBlank { PRESETS.firstOrNull { it.id == pid }?.baseUrl.orEmpty() }
+            val match = stored.firstOrNull { it.standIn == key && it.origin == originOf(base) }
+            entry.put("apiKey", match?.apiKey.orEmpty())
+            if (match != null) entry.put("baseUrl", match.baseUrl)
+        }
+        restore(parsed.optString("providerId", ""), parsed)
+        parsed.optJSONObject("providerProfiles")?.let { profiles ->
+            profiles.keys().forEach { pid -> profiles.optJSONObject(pid)?.let { restore(pid, it) } }
+        }
         return applyPayload(parsed)
     }
 
@@ -144,7 +231,7 @@ class SyncStore(context: Context) {
         val uri = runCatching { Uri.parse(cleanBase) }.getOrNull()
         val scheme = uri?.scheme?.lowercase().orEmpty()
         if (scheme != "http" && scheme != "https" || uri?.host.isNullOrBlank()) {
-            return Result.failure(IllegalArgumentException("Base URL 必須為有效的 http:// 或 https:// 網址"))
+            return Result.failure(IllegalArgumentException("API 網址要以 http:// 或 https:// 開頭"))
         }
         val (keyOk, cleanKeyOrErr) = validateApiKey(apiKey)
         if (!keyOk) {
@@ -152,7 +239,7 @@ class SyncStore(context: Context) {
         }
         val cleanModel = model.trim()
         if (cleanKeyOrErr.isEmpty() && !(isLocalEndpoint(cleanBase) && cleanModel.isNotEmpty())) {
-            return Result.failure(IllegalArgumentException("請填寫有效的 API Key"))
+            return Result.failure(IllegalArgumentException("請填寫 API Key"))
         }
         val payload = JSONObject().apply {
             put("providerId", providerId)

@@ -12,7 +12,12 @@
     SETTINGS_KEY,
     isHostWhitelisted,
     toggleHostWhitelist,
-    formatApiError
+    formatApiError,
+    getMaxParallelRequests,
+    noteRequest,
+    loadRateLimits,
+    rememberRateLimit,
+    planBatchCount
   } = globalThis.KCTConfig;
 
   const SiteAnalyzer = globalThis.KCTSiteAnalyzer;
@@ -30,7 +35,8 @@
     collectUniversalCandidateElements
   } = SiteAnalyzer;
 
-  const MAX_CONCURRENT_BATCHES = 3;
+  // Text this far below the screen is translated ahead of time.
+  const prefetchMargin = () => Math.max(600, window.innerHeight || 800);
   const MAX_AUTO_FAILURES = 2;
   const DISPLAY_MODE_CLASSES = ['kct-mode-replace', 'kct-mode-bilingual', 'kct-mode-original'];
 
@@ -63,6 +69,8 @@
   let hydrationTimers = [];
   let isProcessingQueue = false;
   let activeRequests = 0;
+  let slowedUntil = 0; // the provider answered "too many requests"
+  let resumesAt = 0; // when the request waiting for that limit goes out again
 
   const failureCounts = new Map(); // item key -> failed attempts; automatic scans give up at MAX_AUTO_FAILURES
   const sourceChanges = Renderer.createSourceChangeTracker(state, () => {
@@ -200,7 +208,7 @@
           processQueue();
         }
       },
-      { rootMargin: '600px 0px', threshold: 0 }
+      { rootMargin: `${prefetchMargin()}px 0px`, threshold: 0 }
     );
     return lazyObserver;
   }
@@ -232,7 +240,7 @@
 
       if (useLazy) {
         const rect = el.getBoundingClientRect();
-        const nearViewport = rect.bottom >= -200 && rect.top <= vh + 600;
+        const nearViewport = rect.bottom >= -200 && rect.top <= vh + prefetchMargin();
         if (nearViewport) {
           state.elementState.set(el, 'queued');
           immediate.push(job);
@@ -250,16 +258,17 @@
     return immediate;
   }
 
+  // What the reader is looking at first, then what comes next on the way down, then the rest.
   function sortViewportFirst(items) {
     const vh = window.innerHeight || 800;
-    return items.sort((a, b) => {
-      const ra = a.el.getBoundingClientRect();
-      const rb = b.el.getBoundingClientRect();
-      const aVis = ra.bottom >= -200 && ra.top <= vh + 500;
-      const bVis = rb.bottom >= -200 && rb.top <= vh + 500;
-      if (aVis !== bVis) return aVis ? -1 : 1;
-      return ra.top - rb.top;
+    const ranked = items.map((item) => {
+      const { top, bottom } = item.el.getBoundingClientRect();
+      const rank = bottom > 0 && top < vh ? 0 : (top >= vh ? 1 : 2);
+      return { item, rank, order: rank === 2 ? -bottom : top };
     });
+    ranked.sort((x, y) => x.rank - y.rank || x.order - y.order);
+    ranked.forEach(({ item }, i) => { items[i] = item; });
+    return items;
   }
 
   // =========================================================
@@ -361,6 +370,14 @@
     }
 
     if (msg.type === 'HEARTBEAT') {
+      if (msg.stage === 'backoff' && (msg.status === 429 || msg.status === 503 || msg.status === 529)) {
+        slowedUntil = Date.now() + 90000; // same period as the service worker
+        if (msg.status === 429) {
+          rememberRateLimit(state.settings?.baseUrl);
+          resumesAt = Date.now() + Number(msg.waitMs || 0);
+          showLimitCountdown();
+        }
+      }
       return;
     }
 
@@ -583,155 +600,52 @@
   }
 
   function takeNextBatch() {
-    const maxCount = Number(state.settings?.batchSize || 20);
-    const maxChars = Number(state.settings?.maxBatchChars || 5500);
-    const batch = [];
-    let chars = 0;
-
-    while (state.pendingItems.length > 0 && batch.length < maxCount) {
-      const next = state.pendingItems[0];
-      if (!next.el || !next.el.isConnected) {
-        state.pendingItems.shift();
-        if (next.monacoBlock) releaseItem(next); // editors recycle line nodes; the comment is still there
-        state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
-        continue;
-      }
-      if (batch.length > 0 && chars + next.text.length > maxChars) {
-        break;
-      }
-      state.pendingItems.shift();
-      batch.push(next);
-      chars += next.text.length;
+    // Drop what the page removed while it was waiting.
+    const waiting = state.pendingItems.filter((item) => {
+      if (item.el?.isConnected) return true;
+      if (item.monacoBlock) releaseItem(item); // editors recycle line nodes; the comment is still there
+      state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
+      return false;
+    });
+    state.pendingItems.splice(0, state.pendingItems.length, ...waiting);
+    sortViewportFirst(state.pendingItems); // the reader may have scrolled since they were queued
+    const count = planBatchCount(state.pendingItems, {
+      baseUrl: state.settings?.baseUrl,
+      freeSlots: maxParallel() - activeRequests,
+      maxCount: Number(state.settings?.batchSize || 20),
+      maxChars: Number(state.settings?.maxBatchChars || 5500),
+      slowed: Date.now() < slowedUntil
+    });
+    const batch = state.pendingItems.splice(0, count);
+    if (batch.length > 0) noteRequest(state.settings?.baseUrl);
+    // The same words elsewhere on the page share this answer instead of being paid for again.
+    const keys = new Set(batch.map((item) => item.key));
+    for (let i = state.pendingItems.length - 1; i >= 0; i--) {
+      if (keys.has(state.pendingItems[i].key)) batch.push(...state.pendingItems.splice(i, 1));
     }
     return batch;
   }
 
+  function maxParallel() {
+    return Date.now() < slowedUntil ? 1 : getMaxParallelRequests(state.settings?.baseUrl);
+  }
+
+  const queueWorkers = new Set();
+
   async function processQueue() {
-    if (isProcessingQueue || state.haltedByError) return;
+    if (state.haltedByError) return;
+    if (isProcessingQueue) {
+      addQueueWorkers(); // text that just scrolled into view must not wait for a running batch
+      return;
+    }
     isProcessingQueue = true;
     state.lastErrorMsg = '';
     state.fallbackNotice = '';
     updateWidgetUI();
 
     try {
-      const workers = [];
-      const spawnWorker = async () => {
-        while (state.pendingItems.length > 0 && pageActive && !state.haltedByError) {
-          const batch = takeNextBatch();
-          if (batch.length === 0) break;
-
-          const uniqueMap = new Map();
-          const itemsByKey = new Map();
-          for (const item of batch) {
-            if (!uniqueMap.has(item.key)) {
-              uniqueMap.set(item.key, {
-                key: item.key,
-                text: item.text,
-                kind: item.kind || 'block'
-              });
-              itemsByKey.set(item.key, []);
-            }
-            itemsByKey.get(item.key).push(item);
-          }
-
-          const uniqueItems = Array.from(uniqueMap.values());
-          const pageContext = getPageContext();
-          const batchEpoch = state.translationEpoch;
-          const useStream = state.settings?.streamTranslation !== false;
-
-          activeRequests += 1;
-          updateWidgetUI();
-
-          try {
-            if (useStream) {
-              const receivedKeys = new Set();
-              let needFallback = false;
-              let streamErrObj = null;
-
-              try {
-                const res = await sendBatchOverStreamPort(
-                  itemsByKey,
-                  uniqueItems,
-                  pageContext,
-                  batchEpoch,
-                  receivedKeys
-                );
-                if (res?.cancelled || batchEpoch !== state.translationEpoch) {
-                  await recoverCancelledBatch(batch, batchEpoch);
-                  continue;
-                }
-                if (res?.fallbackUsed?.label) {
-                  state.fallbackNotice = `已改用備援 ${res.fallbackUsed.label}`;
-                }
-                // Wait for any buffered rAF renders to complete before counting missing keys
-                await waitForAllRenders();
-                releaseUnreceivedItems(batch, receivedKeys, { countFailure: true });
-              } catch (errObj) {
-                streamErrObj = errObj;
-                if (batchEpoch !== state.translationEpoch) continue;
-                await waitForAllRenders();
-                if (errObj?.portFallback) {
-                  needFallback = true;
-                } else {
-                  state.lastErrorMsg = errObj?.error || '翻譯失敗';
-                  releaseUnreceivedItems(batch, receivedKeys, { countFailure: true });
-                  if (isCircuitBreakingError(errObj?.errorCode, errObj?.error)) {
-                    state.haltedByError = true;
-                    releasePendingItems();
-                    resetLazyObserver();
-                    break;
-                  }
-                }
-              }
-
-              if (needFallback && batchEpoch === state.translationEpoch && !state.haltedByError) {
-                const remainingBatch = batch.filter((it) => !receivedKeys.has(it.key));
-                const remainingUnique = uniqueItems.filter((it) => !receivedKeys.has(it.key));
-                if (remainingUnique.length > 0) {
-                  try {
-                    await translateBatchViaFallback(remainingBatch, remainingUnique, pageContext, batchEpoch);
-                  } catch (fbErr) {
-                    if (batchEpoch !== state.translationEpoch) continue;
-                    state.lastErrorMsg = fbErr?.message || streamErrObj?.error || '通訊失敗';
-                    releaseUnreceivedItems(remainingBatch, null, { countFailure: true });
-                    if (isCircuitBreakingError(fbErr?.errorCode, state.lastErrorMsg)) {
-                      state.haltedByError = true;
-                      releasePendingItems();
-                      resetLazyObserver();
-                      break;
-                    }
-                  }
-                }
-              }
-            } else {
-              await translateBatchViaFallback(batch, uniqueItems, pageContext, batchEpoch);
-            }
-          } catch (err) {
-            if (batchEpoch !== state.translationEpoch) continue;
-            state.lastErrorMsg = err?.message || '通訊失敗';
-            releaseUnreceivedItems(batch, null, { countFailure: true });
-            if (isCircuitBreakingError(err?.errorCode, state.lastErrorMsg)) {
-              state.haltedByError = true;
-              releasePendingItems();
-              resetLazyObserver();
-              break;
-            }
-          } finally {
-            activeRequests -= 1;
-            updateWidgetUI();
-          }
-        }
-      };
-
-      const batchTarget = Math.max(1, Number(state.settings?.batchSize || 20));
-      const concurrency = Math.min(
-        MAX_CONCURRENT_BATCHES,
-        Math.max(1, Math.ceil(state.pendingItems.length / batchTarget))
-      );
-      for (let i = 0; i < concurrency; i++) {
-        workers.push(spawnWorker());
-      }
-      await Promise.all(workers);
+      addQueueWorkers();
+      while (queueWorkers.size > 0) await Promise.all(queueWorkers);
       await waitForAllRenders();
     } finally {
       isProcessingQueue = false;
@@ -739,6 +653,123 @@
       // If IntersectionObserver enqueued new items while winding down, continue seamlessly
       if (pageActive && !state.haltedByError && state.pendingItems.length > 0 && !state.lastErrorMsg) {
         processQueue();
+      }
+    }
+  }
+
+  // One worker per request in flight. A new worker takes its batch at once, so the loop sees the queue shrink.
+  function addQueueWorkers() {
+    while (state.pendingItems.length > 0 && queueWorkers.size < maxParallel() && pageActive && !state.haltedByError) {
+      const worker = runQueueWorker().catch(() => {}).finally(() => queueWorkers.delete(worker));
+      queueWorkers.add(worker);
+    }
+  }
+
+  async function runQueueWorker() {
+    while (state.pendingItems.length > 0 && pageActive && !state.haltedByError) {
+      if (queueWorkers.size > maxParallel()) break; // the provider started limiting requests
+      const batch = takeNextBatch();
+      if (batch.length === 0) break;
+
+      const uniqueMap = new Map();
+      const itemsByKey = new Map();
+      for (const item of batch) {
+        if (!uniqueMap.has(item.key)) {
+          uniqueMap.set(item.key, {
+            key: item.key,
+            text: item.text,
+            kind: item.kind || 'block'
+          });
+          itemsByKey.set(item.key, []);
+        }
+        itemsByKey.get(item.key).push(item);
+      }
+
+      const uniqueItems = Array.from(uniqueMap.values());
+      const pageContext = getPageContext();
+      const batchEpoch = state.translationEpoch;
+      const useStream = state.settings?.streamTranslation !== false;
+
+      activeRequests += 1;
+      updateWidgetUI();
+
+      try {
+        if (useStream) {
+          const receivedKeys = new Set();
+          let needFallback = false;
+          let streamErrObj = null;
+
+          try {
+            const res = await sendBatchOverStreamPort(
+              itemsByKey,
+              uniqueItems,
+              pageContext,
+              batchEpoch,
+              receivedKeys
+            );
+            if (res?.cancelled || batchEpoch !== state.translationEpoch) {
+              await recoverCancelledBatch(batch, batchEpoch);
+              continue;
+            }
+            if (res?.fallbackUsed?.label) {
+              state.fallbackNotice = `已改用備援 ${res.fallbackUsed.label}`;
+            }
+            // Wait for any buffered rAF renders to complete before counting missing keys
+            await waitForAllRenders();
+            releaseUnreceivedItems(batch, receivedKeys, { countFailure: true });
+          } catch (errObj) {
+            streamErrObj = errObj;
+            if (batchEpoch !== state.translationEpoch) continue;
+            await waitForAllRenders();
+            if (errObj?.portFallback) {
+              needFallback = true;
+            } else {
+              state.lastErrorMsg = errObj?.error || '翻譯失敗';
+              releaseUnreceivedItems(batch, receivedKeys, { countFailure: true });
+              if (isCircuitBreakingError(errObj?.errorCode, errObj?.error)) {
+                state.haltedByError = true;
+                releasePendingItems();
+                resetLazyObserver();
+                break;
+              }
+            }
+          }
+
+          if (needFallback && batchEpoch === state.translationEpoch && !state.haltedByError) {
+            const remainingBatch = batch.filter((it) => !receivedKeys.has(it.key));
+            const remainingUnique = uniqueItems.filter((it) => !receivedKeys.has(it.key));
+            if (remainingUnique.length > 0) {
+              try {
+                await translateBatchViaFallback(remainingBatch, remainingUnique, pageContext, batchEpoch);
+              } catch (fbErr) {
+                if (batchEpoch !== state.translationEpoch) continue;
+                state.lastErrorMsg = fbErr?.message || streamErrObj?.error || '通訊失敗';
+                releaseUnreceivedItems(remainingBatch, null, { countFailure: true });
+                if (isCircuitBreakingError(fbErr?.errorCode, state.lastErrorMsg)) {
+                  state.haltedByError = true;
+                  releasePendingItems();
+                  resetLazyObserver();
+                  break;
+                }
+              }
+            }
+          }
+        } else {
+          await translateBatchViaFallback(batch, uniqueItems, pageContext, batchEpoch);
+        }
+      } catch (err) {
+        if (batchEpoch !== state.translationEpoch) continue;
+        state.lastErrorMsg = err?.message || '通訊失敗';
+        releaseUnreceivedItems(batch, null, { countFailure: true });
+        if (isCircuitBreakingError(err?.errorCode, state.lastErrorMsg)) {
+          state.haltedByError = true;
+          releasePendingItems();
+          resetLazyObserver();
+          break;
+        }
+      } finally {
+        activeRequests -= 1;
+        updateWidgetUI();
       }
     }
   }
@@ -1346,6 +1377,11 @@
     updateWidgetUI();
   }
 
+  function showLimitCountdown() {
+    updateWidgetUI();
+    if (Date.now() < resumesAt) setTimeout(showLimitCountdown, 1000);
+  }
+
   function updateWidgetUI() {
     if (!isTopFrame()) {
       reportStatusToTop();
@@ -1376,7 +1412,10 @@
       status.title = fmt ? fmt.detailMsg : agg.lastErrorMsg;
     } else if (agg.isBusy) {
       dot.classList.add('kct-busy');
-      status.textContent = `翻譯中 ${agg.totalTranslated}/${agg.totalDetected}`;
+      const waitSec = Math.ceil((resumesAt - Date.now()) / 1000);
+      status.textContent = waitSec > 1
+        ? `已達請求上限，${waitSec} 秒後繼續`
+        : `翻譯中 ${agg.totalTranslated}/${agg.totalDetected}`;
       status.title = status.textContent;
     } else if (!hasKey) {
       dot.classList.add('kct-err');
@@ -2639,6 +2678,7 @@
 
   async function init() {
     state.settings = await getSettings();
+    void loadRateLimits();
     await tryImportMobileSyncHash();
     pageInfo = classifyPage();
     Renderer.applyDisplayModeClass(state.settings);

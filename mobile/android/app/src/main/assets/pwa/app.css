@@ -842,7 +842,6 @@ body {
 }
 
 .nr-web-block:not(.is-heading) {
-  text-wrap: pretty;
 }
 
 .nr-web-orig,
@@ -1266,6 +1265,16 @@ body {
 
 #pdfDialogCloseBtn {
   padding: 0;
+}
+
+/* Inside the Android app its own tab bar replaces ours */
+.is-app-shell {
+  --nr-nav-h: 0px;
+}
+
+.is-app-shell .nr-bottom-nav,
+.is-app-shell #quickSetupCard {
+  display: none;
 }
 
 /* ---------- Bottom navigation ---------- */

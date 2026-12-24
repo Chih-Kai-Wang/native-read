@@ -26,6 +26,9 @@ const {
   extractAnthropicStreamDelta,
   isLocalEndpoint,
   allowsEmptyApiKey,
+  getMaxParallelRequests,
+  tuneRequestBody,
+  relaxRequestBody,
   describeLocalForbidden,
   normalizeProviderProfiles,
   resolveFallbackSettings,
@@ -438,7 +441,6 @@ function makeAbortError(message = '請求已取消') {
 }
 
 // Per-provider scheduler + adaptive cooldown after HTTP 429/503 (isolates providers from each other)
-const NORMAL_MAX_CONCURRENT = 3;
 const providerPacingMap = new Map();
 
 function getProviderPacingKey(settings) {
@@ -472,7 +474,9 @@ function getPacingState(pacingKey = 'default') {
 
 function getEffectiveMaxConcurrent(pacingKey = 'default') {
   const st = getPacingState(pacingKey);
-  return Date.now() < st.adaptivePacingUntil ? 1 : NORMAL_MAX_CONCURRENT;
+  if (Date.now() < st.adaptivePacingUntil) return 1;
+  const host = String(pacingKey).split('::')[1] || '';
+  return getMaxParallelRequests(host ? `http://${host}` : '');
 }
 
 function abortableSleep(ms, signal) {
@@ -583,12 +587,16 @@ function parseRetryDelayMs(errBody, response) {
   return 0;
 }
 
-function handleRateLimitResponse(errBody, response, attempt, maxAttempts, apiKey = '', pacingKey = 'default') {
+// A per-minute limit clears within a minute, so waiting for it beats stopping the page. With a fallback
+// provider configured a long wait is pointless.
+function handleRateLimitResponse(errBody, response, attempt, maxAttempts, settings, pacingKey = 'default') {
+  const apiKey = settings?.apiKey || '';
+  const maxWaitMs = settings?.fallbackProviderId ? 28000 : 65000;
   const safeBody = redactApiKey(errBody, apiKey);
   const isDailyOrZeroQuota = /PerDay|RequestsPerDay|GenerateRequestsPerDay|"quotaValue"\s*:\s*"0"|limit:\s*0/i.test(safeBody);
   const retryDelayMs = parseRetryDelayMs(safeBody, response);
-  if (!isDailyOrZeroQuota && attempt < maxAttempts && retryDelayMs <= 28000) {
-    const waitMs = Math.min(26000, retryDelayMs > 0 ? retryDelayMs + 400 : 4500 * attempt);
+  if (!isDailyOrZeroQuota && attempt < maxAttempts && retryDelayMs <= maxWaitMs) {
+    const waitMs = retryDelayMs > 0 ? retryDelayMs + 400 : 4500 * attempt;
     const now = Date.now();
     const st = getPacingState(pacingKey);
     st.adaptiveGapMs = 4300;
@@ -691,7 +699,7 @@ function planInBandErrorRetry(apiErr, response, attempt, maxAttempts, settings, 
   const message = redactApiKey(apiErr?.message || 'AI 服務回報錯誤', settings.apiKey);
   if (status === 429) {
     const body = JSON.stringify(apiErr);
-    const rl = handleRateLimitResponse(body, response, attempt, maxAttempts, settings.apiKey, pacingKey);
+    const rl = handleRateLimitResponse(body, response, attempt, maxAttempts, settings, pacingKey);
     if (!rl.shouldRetry) throw rl.error;
     // The shared cooldown already delays the next request
     return { status, waitMs: rl.waitMs, sleepMs: 0 };
@@ -818,36 +826,18 @@ function buildGeminiRequestBody(settings, messages, expectJson) {
 
 function buildOpenAIRequestBody(settings, endpoint, messages, { expectJson = false, stream = false } = {}) {
   const model = String(settings.model || '').trim();
-  const effort = settings.thinkingEffort || 'fastest';
-  const isOpenAIReasoning = /^o[134](?:-|$)/i.test(model);
-  const isDeepSeekReasoner = /deepseek-reasoner|^r1\b/i.test(model);
-
   const body = {
     model,
-    messages
+    messages,
+    temperature: Number(settings.temperature ?? 0.2)
   };
-
-  if (!isOpenAIReasoning && !isDeepSeekReasoner) {
-    body.temperature = Number(settings.temperature ?? 0.2);
-  }
-
   if (stream) {
     body.stream = true;
   }
   if (expectJson && !stream) {
     body.response_format = { type: 'json_object' };
   }
-
-  // Avoid requesting reasoning tokens in fastest mode on known reasoning endpoints
-  if (effort === 'fastest') {
-    if (isOpenAIReasoning && /api\.openai\.com/i.test(endpoint)) {
-      body.reasoning_effort = 'low';
-    } else if (/^qwen3/i.test(model) && /dashscope\.aliyuncs\.com/i.test(endpoint)) {
-      body.enable_thinking = false;
-    }
-  }
-
-  return body;
+  return tuneRequestBody(settings, body);
 }
 
 // The whole answer is generated before a non-streaming response arrives, so slow local or reasoning models
@@ -930,14 +920,10 @@ async function callLLMChat(
           signal: controller.signal
         });
 
-        // Some OpenAI-compatible relays reject response_format or optional reasoning fields
-        if (!response.ok && response.status === 400) {
+        // Learn which optional fields this model refuses; the answer is remembered for later requests
+        for (let tries = 0; tries < 4 && !response.ok && response.status === 400; tries++) {
           const errText = await response.text();
-          if (/response_format|json_object|reasoning_effort|enable_thinking|temperature/i.test(errText)) {
-            delete body.response_format;
-            delete body.reasoning_effort;
-            delete body.enable_thinking;
-            if (/temperature/i.test(errText)) delete body.temperature;
+          if (relaxRequestBody(settings, errText, body)) {
             response = await fetch(endpoint, {
               method: 'POST',
               headers,
@@ -961,7 +947,7 @@ async function callLLMChat(
         const safeErrBody = redactApiKey(errBody, settings.apiKey);
         const status = response.status;
         if (status === 429) {
-          const rl = handleRateLimitResponse(safeErrBody, response, attempt, maxAttempts, settings.apiKey, pacingKey);
+          const rl = handleRateLimitResponse(safeErrBody, response, attempt, maxAttempts, settings, pacingKey);
           if (rl.shouldRetry) continue;
           throw rl.error;
         }
@@ -1387,12 +1373,10 @@ async function streamTranslateItems(settings, items, pageContext, onItem, extern
           signal: controller.signal
         });
 
-        if (!response.ok && response.status === 400) {
+        // Learn which optional fields this model refuses; the answer is remembered for later requests
+        for (let tries = 0; tries < 4 && !response.ok && response.status === 400; tries++) {
           const errText = await response.text();
-          if (/reasoning_effort|enable_thinking|temperature/i.test(errText)) {
-            delete body.reasoning_effort;
-            delete body.enable_thinking;
-            if (/temperature/i.test(errText)) delete body.temperature;
+          if (relaxRequestBody(settings, errText, body)) {
             response = await fetch(endpoint, {
               method: 'POST',
               headers,
@@ -1416,7 +1400,7 @@ async function streamTranslateItems(settings, items, pageContext, onItem, extern
         const safeErrBody = redactApiKey(errBody, settings.apiKey);
         const status = response.status;
         if (status === 429) {
-          const rl = handleRateLimitResponse(safeErrBody, response, attempt, maxAttempts, settings.apiKey, pacingKey);
+          const rl = handleRateLimitResponse(safeErrBody, response, attempt, maxAttempts, settings, pacingKey);
           if (rl.shouldRetry) {
             onProgress?.('backoff', { status: 429, attempt, waitMs: rl.waitMs || 0 });
             continue;
@@ -5138,10 +5122,6 @@ async function callVisionImageLLM(settings, systemPrompt, userPrompt, mimeType, 
         });
       } else {
         const model = String(settings.model || '').trim();
-        const effort = settings.thinkingEffort || 'fastest';
-        const isOpenAIReasoning = /^o[134](?:-|$)/i.test(model);
-        const isDeepSeekReasoner = /deepseek-reasoner|^r1\b/i.test(model);
-
         const headers = buildProviderAuthHeaders(settings, cleanKey);
         const bodyObj = {
           model,
@@ -5155,18 +5135,10 @@ async function callVisionImageLLM(settings, systemPrompt, userPrompt, mimeType, 
               ]
             }
           ],
-          response_format: { type: 'json_object' }
+          response_format: { type: 'json_object' },
+          temperature: 0.15
         };
-        if (!isOpenAIReasoning && !isDeepSeekReasoner) {
-          bodyObj.temperature = 0.15;
-        }
-        if (effort === 'fastest') {
-          if (isOpenAIReasoning && /api\.openai\.com/i.test(endpoint)) {
-            bodyObj.reasoning_effort = 'low';
-          } else if (/^qwen3/i.test(model) && /dashscope\.aliyuncs\.com/i.test(endpoint)) {
-            bodyObj.enable_thinking = false;
-          }
-        }
+        tuneRequestBody(settings, bodyObj);
 
         resp = await fetch(endpoint, {
           method: 'POST',
@@ -5180,12 +5152,8 @@ async function callVisionImageLLM(settings, systemPrompt, userPrompt, mimeType, 
           const errText = await resp.text();
           if (
             !isVisionUnsupportedError(errText, 400) &&
-            /response_format|json_object|reasoning_effort|enable_thinking|temperature/i.test(errText)
+            relaxRequestBody(settings, errText, bodyObj)
           ) {
-            delete bodyObj.response_format;
-            delete bodyObj.reasoning_effort;
-            delete bodyObj.enable_thinking;
-            if (/temperature/i.test(errText)) delete bodyObj.temperature;
             resp = await fetch(endpoint, {
               method: 'POST',
               headers,

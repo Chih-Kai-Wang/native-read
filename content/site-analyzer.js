@@ -373,7 +373,63 @@
     return [...winners, ...added];
   }
 
+  const INLINE_TEXT_TAGS = new Set([
+    'A', 'ABBR', 'B', 'BDI', 'BDO', 'CITE', 'CODE', 'DEL', 'DFN', 'EM', 'FONT', 'I', 'INS', 'KBD', 'MARK', 'Q', 'S',
+    'SMALL', 'SPAN', 'STRONG', 'SUB', 'SUP', 'TIME', 'TT', 'U', 'VAR', 'WBR'
+  ]);
+  const MAX_UNCOVERED_BLOCKS = 600;
+
+  function isSentenceLike(text) {
+    const clean = text.replace(/\s+/g, ' ').trim();
+    if ((clean.match(/[\p{Script=Han}\u3040-\u30ff\uac00-\ud7af]/gu) || []).length >= 10) return true;
+    return clean.length >= 24 && clean.split(' ').filter((word) => /\p{L}{2}/u.test(word)).length >= 4;
+  }
+
+  const MENU_CLASS_RE = /(?:^|[\s_-])(?:menu|nav|navbar|breadcrumbs?|toolbar|pagination|share|social)(?:$|[\s_-])/i;
+
+  function isOutsideContent(el) {
+    return HARD_OUT_TAGS.has(el.tagName) || MENU_CLASS_RE.test(el.getAttribute('class') || '') ||
+      (matchesSkipRule(el, HARD_OUT_ATTR_SELECTOR) && !isClickableCard(el)) ||
+      matchesSkipRule(el, SKIP_ANCESTOR_SELECTOR) ||
+      el.matches(SIDEBAR_SELECTOR) || el.matches(COOKIE_CONSENT_EXCLUDE_SELECTOR) ||
+      el.matches(VISIBLE_OVERLAY_SELECTOR) || isExcludedChromeElement(el);
+  }
+
+  // The scoring below picks the main article. Sentences elsewhere on the page (headlines in another
+  // list, short comments, an abstract beside the text) are content too, unless they sit in page chrome.
+  function withUncoveredText(roots) {
+    if (!document.body || roots.includes(document.body)) return roots;
+    const taken = new Set(roots);
+    const found = new Set();
+    const consider = (block) => {
+      while (block && block !== document.body && INLINE_TEXT_TAGS.has(block.tagName)) block = block.parentElement;
+      if (!block || block === document.body || found.has(block)) return;
+      if (!isSentenceLike(block.textContent || '')) return;
+      if (roots.some((root) => block.contains(root)) || !isElementVisible(block)) return;
+      found.add(block);
+    };
+    const visit = (el) => {
+      let hasText = false;
+      for (const child of el.childNodes) {
+        if (found.size >= MAX_UNCOVERED_BLOCKS) return;
+        if (child.nodeType === Node.TEXT_NODE) {
+          hasText = hasText || /\S/.test(child.nodeValue || '');
+        } else if (child.nodeType === Node.ELEMENT_NODE && !taken.has(child) && !isOutsideContent(child)) {
+          visit(child);
+        }
+      }
+      if (hasText) consider(el);
+    };
+    visit(document.body);
+    return found.size > 0 ? dedupeTopmost([...roots, ...found]) : roots;
+  }
+
   function findContentRoots(scope) {
+    const roots = findMainContentRoots(scope);
+    return scope === 'all' || roots.length === 0 ? roots : withUncoveredText(roots);
+  }
+
+  function findMainContentRoots(scope) {
     if (scope === 'all') {
       return [document.body].filter(Boolean);
     }
@@ -1660,6 +1716,12 @@
     return false;
   }
 
+  // <div role="button"> around a whole story card: the card is content, not a control.
+  function isClickableCard(el) {
+    return el.tagName !== 'BUTTON' && el.getAttribute('role') === 'button' &&
+      Boolean(el.querySelector('h1, h2, h3, h4, h5, h6, p, a[href]'));
+  }
+
   function isExcludedChromeElement(el) {
     // Controls are not chrome to skip silently: they must act as barriers so no unit swallows them.
     if (el.matches(LIVE_CONTROL_SELECTOR)) return false;
@@ -1713,7 +1775,7 @@
       });
     }
 
-    if (matchesSkipRule(el, HARD_OUT_ATTR_SELECTOR)) {
+    if (matchesSkipRule(el, HARD_OUT_ATTR_SELECTOR) && !isClickableCard(el)) {
       const isControl = el.matches('[role="button"], [role="checkbox"], [role="radio"], [role="switch"]');
       return store({
         role: 'OUT',
@@ -1840,7 +1902,11 @@
 
   function isUiControlHost(host) {
     if (!host || host.nodeType !== Node.ELEMENT_NODE) return false;
-    if (host.closest(LEAF_UI_CONTROL_SELECTOR)) return true;
+    let control = host.closest(LEAF_UI_CONTROL_SELECTOR);
+    while (control && control !== host && isClickableCard(control)) {
+      control = control.parentElement?.closest(LEAF_UI_CONTROL_SELECTOR);
+    }
+    if (control) return true;
     if (host.querySelector('time, [datetime]')) {
       let otherText = 0;
       for (const cn of host.childNodes) {
@@ -2060,6 +2126,23 @@
     if (!run.parentNode) return;
     while (run.firstChild) run.parentNode.insertBefore(run.firstChild, run);
     run.remove();
+  }
+
+  // Older pages separate paragraphs with <br><br> inside one element. A short text like that is fine as
+  // one unit; a whole essay is not.
+  const LONG_BREAK_TEXT = 1200;
+
+  function isParagraphBreak(br) {
+    let next = br.nextSibling;
+    while (next && (next.nodeType === Node.COMMENT_NODE || (next.nodeType === Node.TEXT_NODE && !/\S/.test(next.nodeValue || '')))) {
+      next = next.nextSibling;
+    }
+    return next?.tagName === 'BR';
+  }
+
+  function hasLongBreakText(el) {
+    return (el.textContent || '').length > LONG_BREAK_TEXT &&
+      Array.from(el.querySelectorAll('br')).some(isParagraphBreak);
   }
 
   function collectTranslationUnits(roots, scope, elementState, targetLangId = 'zh-TW') {
@@ -2453,6 +2536,11 @@
             continue;
           }
 
+          if (hasLongBreakText(child)) {
+            items.push({ kind: 'BOX', node: child });
+            continue;
+          }
+
           const sub = scanInlineSubtree(child, isLi);
           if (sub.hasClaimedDescendant) hasClaimedInIfc = true;
           if (sub.hasForbiddenControl) hasForbiddenInIfc = true;
@@ -2477,7 +2565,8 @@
       const sentenceAround = LETTER_RE.test(ownIfcText);
       for (const item of items) {
         if (!item.atomicBox) continue;
-        if (!sentenceAround && LETTER_RE.test(item.sub.ifcText)) {
+        const holdsBlocks = item.sub.innerBoxes.some((box) => isSubstantiveBox(box, styleCache, scope));
+        if (holdsBlocks || (!sentenceAround && LETTER_RE.test(item.sub.ifcText))) {
           item.kind = 'BOX';
         } else {
           if (item.sub.ifcText) ownIfcText += item.sub.ifcText;
@@ -2506,7 +2595,8 @@
       }
 
       // Case 2: Container has own IFC text. Determine whether any BOX/BARRIER splits it.
-      let hasBlockingChild = false;
+      const splitAtBreaks = hasLongBreakText(el);
+      let hasBlockingChild = splitAtBreaks;
       for (const item of items) {
         if (item.kind === 'BOX') {
           item.substantive = isSubstantiveBox(item.node, styleCache, scope);
@@ -2625,6 +2715,10 @@
           item.kind === 'IFC_ATOMIC' ||
           item.kind === 'IFC_BR'
         ) {
+          if (splitAtBreaks && item.kind === 'IFC_BR' && isParagraphBreak(item.node)) {
+            flushRun(currentRun);
+            currentRun = [];
+          }
           currentRun.push(item);
           continue;
         }

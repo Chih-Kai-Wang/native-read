@@ -9,6 +9,7 @@ const APP_SHELL_ASSETS = [
   './app.js',
   './pdf-layout.mjs',
   './providers.js',
+  './tuning.js',
   './manifest.webmanifest',
   './nativeread.user.js',
   './icons/icon-16.png',
