@@ -90,6 +90,7 @@ Chromium 119+（Chrome、Edge、Brave、または互換ブラウザ）が必要�
 - **Userscript**：`@updateURL`（`docs/nativeread.meta.js`）、`@downloadURL`（`docs/nativeread.user.js`）、`@homepageURL`、`@supportURL` が含まれているため、Tampermonkey、Violentmonkey、Stay で自動更新できます。
 - **モバイル PWA**：バージョン管理された Service Worker キャッシュ（`nativeread-pwa-v<version>`）を使用します。新しい Service Worker が開いているページの制御を取得すると更新バナーが表示され、リフレッシュすることで新しいバージョンが適用されます。
 - **デスクトップ拡張機能（パッケージ化されていない形式）＆ Android 拡張機能 ZIP**：拡張機能のポップアップを開くと、GitHub Pages 上の `version.json` を確認し（最大 24 時間に 1 回、Options の `checkForUpdates` で切り替え可能）、新しいバージョンがある場合は GitHub README へリンクする `有新版本 vX（目前 vY）/ 查看更新` を表示します。これらのインストール形式はウェブストアで管理されていないため、更新には手動での再インストール（最新リポジトリを pull して再読み込み、または更新された Android ZIP の再インポート）が必要です。
+- **自動更新（macOS・git clone でのインストール）**：クローンしたフォルダで `sh scripts/auto-update.sh install` を一度実行します。以後 1 時間ごとに、ローカル変更のない `main` を GitHub のチェックに合格した最新版へ進めます。拡張機能は、翻訳中のページも開いている PDF もないときに新しい版へ切り替わります（ポップアップの `立即更新` ですぐに適用も可能）。`uninstall` で停止します。デベロッパーモードは有効のままにしてください。Android ZIP は引き続き手動での再インポートが必要です。
 
 ---
 

@@ -603,21 +603,24 @@ function compareSemver(a, b) {
   return 0;
 }
 
-function renderUpdateBanner(latest, current) {
+function renderUpdateBanner(latest, current, isOnDisk = false, inUse = false) {
   const banner = document.getElementById('update-banner');
   if (!banner) return;
 
   banner.replaceChildren();
 
   const text = document.createElement('span');
-  text.textContent = `有新版本 v${latest}（目前 v${current}）`;
+  text.textContent = isOnDisk
+    ? `新版 v${latest} 已下載${inUse ? '。現在更新會關閉 PDF 閱讀器和設定頁，已翻譯的網頁也要重新整理' : ''}`
+    : `有新版本 v${latest}（目前 v${current}）`;
 
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'link-btn';
-  btn.textContent = '查看更新';
+  btn.textContent = isOnDisk ? '立即更新' : '查看更新';
   btn.addEventListener('click', () => {
-    chrome.tabs.create({ url: UPDATE_README_URL });
+    if (isOnDisk) chrome.runtime.sendMessage({ type: 'APPLY_VERSION_ON_DISK' }).catch(() => {});
+    else chrome.tabs.create({ url: UPDATE_README_URL });
   });
 
   banner.appendChild(text);
@@ -630,6 +633,13 @@ async function checkForExtensionUpdate(settings) {
 
   const current = chrome.runtime.getManifest().version;
   if (!SEMVER_RE.test(current)) return;
+
+  // Already downloaded by scripts/auto-update.sh or git: only waiting for a quiet moment
+  const onDisk = await chrome.runtime.sendMessage({ type: 'GET_VERSION_ON_DISK' }).catch(() => null);
+  if (onDisk?.version) {
+    renderUpdateBanner(onDisk.version, current, true, Boolean(onDisk.inUse));
+    return;
+  }
 
   const stored = await chrome.storage.local.get(UPDATE_CACHE_KEY);
   const entry = stored && stored[UPDATE_CACHE_KEY];

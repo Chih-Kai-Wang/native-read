@@ -5591,6 +5591,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: true });
           break;
         }
+        case 'GET_VERSION_ON_DISK': {
+          const version = isExtensionSender(sender) ? await readNewerVersionOnDisk() : '';
+          sendResponse({ ok: true, version, inUse: Boolean(version) && await isExtensionInUse({ ignorePopup: true }) });
+          break;
+        }
+        case 'APPLY_VERSION_ON_DISK': {
+          if (!isExtensionSender(sender)) {
+            sendResponse({ ok: false, error: '拒絕未授權來源呼叫' });
+            break;
+          }
+          sendResponse({ ok: await applyVersionOnDisk() });
+          break;
+        }
         default:
           sendResponse({ ok: false, error: 'Unknown message type' });
       }
@@ -5608,4 +5621,82 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
   })();
   return true;
+});
+
+// ============================================================
+// Self-update for the unpacked install
+// ============================================================
+// Chrome runs an unpacked extension as it was when it started, even after scripts/auto-update.sh (or
+// `git pull`) has put a newer version in the folder. This notices that version and switches to it when
+// nobody is in the middle of reading.
+const SELF_UPDATE_TRIED_KEY = 'nr_self_update_v1';
+const SELF_UPDATE_CHECK_GAP_MS = 60000;
+const SELF_UPDATE_SETTLE_MS = 10000;
+let selfUpdateCheckedAt = 0;
+let openPortCount = 0;
+
+chrome.runtime.onConnect.addListener((port) => {
+  openPortCount += 1;
+  port.onDisconnect.addListener(() => { openPortCount -= 1; });
+});
+
+// The version now in the extension's folder, or '' when it is the one already running.
+async function readNewerVersionOnDisk() {
+  try {
+    const manifest = await (await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' })).json();
+    const onDisk = String(manifest?.version || '');
+    return isNewerVersion(onDisk, chrome.runtime.getManifest().version) ? onDisk : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function isNewerVersion(candidate, current) {
+  const parts = [candidate, current].map((version) => String(version).match(/^(\d+)\.(\d+)\.(\d+)$/));
+  if (!parts[0] || !parts[1]) return false;
+  for (let i = 1; i <= 3; i++) {
+    if (Number(parts[0][i]) !== Number(parts[1][i])) return Number(parts[0][i]) > Number(parts[1][i]);
+  }
+  return false;
+}
+
+// Reloading closes our own pages (an open PDF) and cuts off the script in every page it was added to,
+// so any page that has it counts, translated or not. One that cannot answer is assumed to have it.
+async function isExtensionInUse({ ignorePopup = false } = {}) {
+  if (openPortCount > 0) return true;
+  if (typeof chrome.runtime.getContexts !== 'function') return true;
+  const contexts = await chrome.runtime.getContexts({});
+  if (contexts.some(({ contextType }) => contextType !== 'BACKGROUND' && !(ignorePopup && contextType === 'POPUP'))) return true;
+  const answers = await Promise.all((await chrome.tabs.query({})).map((tab) => Promise.race([
+    chrome.tabs.sendMessage(tab.id, { type: 'KCT_GET_STATUS' }, { frameId: 0 }).then(() => true, () => false),
+    new Promise((resolve) => setTimeout(() => resolve(true), 1500))
+  ])));
+  return answers.includes(true);
+}
+
+async function applyVersionOnDisk() {
+  const version = await readNewerVersionOnDisk();
+  if (!version) return false;
+  await chrome.storage.local.set({ [SELF_UPDATE_TRIED_KEY]: version });
+  chrome.runtime.reload();
+  return true;
+}
+
+async function maybeSelfUpdate() {
+  if (Date.now() - selfUpdateCheckedAt < SELF_UPDATE_CHECK_GAP_MS) return;
+  selfUpdateCheckedAt = Date.now();
+  const version = await readNewerVersionOnDisk();
+  if (!version) return;
+  if ((await getSettings()).checkForUpdates === false) return;
+  // One try per version, so a version that fails to load can never cause a reload loop.
+  if ((await chrome.storage.local.get(SELF_UPDATE_TRIED_KEY))[SELF_UPDATE_TRIED_KEY] === version) return;
+  // The files may still be arriving.
+  await new Promise((resolve) => setTimeout(resolve, SELF_UPDATE_SETTLE_MS));
+  if (await isExtensionInUse()) return;
+  await applyVersionOnDisk();
+}
+
+// No timer: opening pages is a frequent enough reason to look.
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+  if (changeInfo?.status === 'complete') maybeSelfUpdate().catch(() => {});
 });

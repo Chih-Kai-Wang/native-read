@@ -90,6 +90,7 @@
 - **用户脚本**：包含 `@updateURL`（`docs/nativeread.meta.js`）、`@downloadURL`（`docs/nativeread.user.js`）、`@homepageURL` 和 `@supportURL`，因此 Tampermonkey、Violentmonkey 和 Stay 可自动更新。
 - **移动端 PWA**：使用带版本号的 Service Worker 缓存（`nativeread-pwa-v<version>`）。当新版 Service Worker 接管已打开的页面时，会显示更新横幅，刷新即可应用新版本。
 - **桌面端扩展程序（未打包）与 Android 扩展程序 ZIP**：打开扩展程序弹出窗口时，会检查 GitHub Pages 上的 `version.json`（每 24 小时最多一次；可在 Options 中通过 `checkForUpdates` 开关），当有新版本时显示 `有新版本 vX（目前 vY）/ 查看更新` 并链接至 GitHub README。由于此类安装方式不受应用商店托管，更新仍需手动重新安装（拉取最新仓库并重新加载，或重新导入更新后的 Android ZIP）。
+- **自动更新（macOS、以 git clone 安装）**：在克隆的文件夹中运行一次 `sh scripts/auto-update.sh install`。之后每小时会把没有本地修改的 `main` 更新到最新、且通过 GitHub 检查的版本；扩展会在没有页面正在翻译、也没有打开 PDF 时自动切换到新版，或在弹出窗口点击 `立即更新` 立刻应用。运行 `uninstall` 即可关闭。开发者模式必须保持开启。Android ZIP 仍需手动重新导入。
 
 ---
 

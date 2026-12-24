@@ -90,6 +90,7 @@ Configured in `shared/config.js` (`PROVIDER_PRESETS`) as a data-driven registry 
 - **Userscript**: Includes `@updateURL` (`docs/nativeread.meta.js`), `@downloadURL` (`docs/nativeread.user.js`), `@homepageURL`, and `@supportURL` so Tampermonkey, Violentmonkey, and Stay can update automatically.
 - **Mobile PWA**: Uses a versioned Service Worker cache (`nativeread-pwa-v<version>`). When a new Service Worker takes control of an open page, an update banner appears and refreshing applies the new version.
 - **Desktop Extension (Unpacked) & Android Extension ZIP**: When opened, the extension popup checks `version.json` on GitHub Pages (at most once per 24 hours; toggleable via `checkForUpdates` in Options) and displays `有新版本 vX（目前 vY）/ 查看更新` linking to the GitHub README when a newer version is available. Because these installs are not managed by a web store, updating still requires manual reinstall (pulling the latest repo and reloading, or re-importing the updated Android ZIP).
+- **Automatic updates (macOS, git clone)**: run `sh scripts/auto-update.sh install` once in the cloned folder. Every hour it moves a clean `main` to the latest version that passed its checks on GitHub, and the extension then switches to the new version when no page is using it and no PDF is open (or at once via `立即更新` in the popup). `uninstall` turns it off. This needs Developer mode to stay on. The Android ZIP still has to be re-imported by hand.
 
 ---
 

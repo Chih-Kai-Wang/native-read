@@ -90,6 +90,7 @@
 - **Userscript**：標頭內含 `@updateURL`（`docs/nativeread.meta.js`）、`@downloadURL`（`docs/nativeread.user.js`）、`@homepageURL` 與 `@supportURL`，Tampermonkey、Violentmonkey 與 Stay 可自動檢查並更新。
 - **行動版 PWA**：採用帶版本號的 Service Worker 快取（`nativeread-pwa-v<version>`）。當新版 Service Worker 接管已開啟的頁面時，畫面上會出現更新提示橫幅，重新整理即可套用新版本。
 - **桌面未封裝擴充功能與 Android 擴充功能 ZIP**：開啟擴充功能彈出視窗時，系統會檢查 GitHub Pages 上的 `version.json`（每 24 小時最多檢查一次，可於設定頁透過 `checkForUpdates` 開關）；若有較新版本，會顯示 `有新版本 vX（目前 vY）/ 查看更新` 並連結至 GitHub README。由於這兩種安裝方式未透過商店託管，更新時仍需手動重新安裝（拉取最新程式碼並重新載入，或重新匯入新版 Android ZIP）。
+- **自動更新（macOS、以 git clone 安裝）**：在複製下來的資料夾執行一次 `sh scripts/auto-update.sh install`。之後每小時會把沒有本機修改的 `main` 更新到最新、且通過 GitHub 檢查的版本；擴充功能會在沒有網頁正在使用它、也沒有開著 PDF 時自動換成新版，或在彈出視窗按 `立即更新` 馬上套用。執行 `uninstall` 即可關閉。開發人員模式必須保持開啟。Android ZIP 仍需手動重新匯入。
 
 ---
 

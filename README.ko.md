@@ -90,6 +90,7 @@ Chromium 119 이상(Chrome, Edge, Brave 또는 호환 브라우저)이 필요합
 - **유저스크립트**: `@updateURL`(`docs/nativeread.meta.js`), `@downloadURL`(`docs/nativeread.user.js`), `@homepageURL`, `@supportURL`이 포함되어 있어 Tampermonkey, Violentmonkey, Stay가 자동으로 업데이트할 수 있습니다.
 - **모바일 PWA**: 버전이 지정된 Service Worker 캐시(`nativeread-pwa-v<version>`)를 사용합니다. 새 Service Worker가 열린 페이지를 제어하게 되면 업데이트 배너가 나타나며 새로고침하면 새 버전이 적용됩니다.
 - **데스크톱 확장 프로그램(압축해제) 및 Android 확장 ZIP**: 팝업을 열면 GitHub Pages의 `version.json`을 확인합니다(24시간당 최대 1회, 옵션의 `checkForUpdates`로 전환 가능). 새 버전이 있으면 GitHub README로 연결되는 `有新版本 vX（目前 vY）/ 查看更新`를 표시합니다. 이러한 설치는 웹 스토어에서 관리되지 않으므로 업데이트 시에는 수동 재설치(최신 저장소를 pull하여 다시 로드하거나 업데이트된 Android ZIP을 다시 가져오기)가 필요합니다.
+- **자동 업데이트(macOS, git clone 설치)**: 복제한 폴더에서 `sh scripts/auto-update.sh install`을 한 번 실행하세요. 이후 매시간 로컬 변경이 없는 `main`을 GitHub 검사를 통과한 최신 버전으로 업데이트합니다. 확장 프로그램은 번역 중인 페이지나 열린 PDF가 없을 때 새 버전으로 전환되며, 팝업의 `立即更新`로 바로 적용할 수도 있습니다. `uninstall`로 끌 수 있습니다. 개발자 모드는 켜져 있어야 합니다. Android ZIP은 여전히 수동으로 다시 가져와야 합니다.
 
 ---
 
