@@ -564,6 +564,9 @@
     }
     if (/\/(v\d+|openai|compatible-mode\/v1|api\/paas\/v\d+|openai\/deployments\/[^/]+)$/i.test(pathname) || (isAzureOpenAIEndpoint(raw) && pathname && pathname !== '/')) {
       parsed.pathname = `${pathname}/chat/completions`;
+    } else if (!pathname && isAzureOpenAIEndpoint(raw)) {
+      // The Azure portal shows the bare resource URL without the API path
+      parsed.pathname = '/openai/v1/chat/completions';
     } else {
       parsed.pathname = `${pathname}/v1/chat/completions`;
     }
@@ -760,7 +763,7 @@
       body.output_config = { effort };
     }
 
-    return body;
+    return tuneRequestBody(settings, body);
   }
 
   function extractAnthropicText(data) {
@@ -983,7 +986,7 @@
     if (!norm) return null;
     const mode = effort === 'balanced' || effort === 'deep' ? effort : 'fastest';
 
-    if (/^gemini-(?:3\.5-flash-lite|3\.6-flash|3-flash|3\.1-flash-lite)/.test(norm)) {
+    if (/^gemini-(?:3\.5-flash-lite|3\.6-flash|3-flash|3\.1-flash-lite|helium)/.test(norm)) {
       if (mode === 'fastest') return { thinkingLevel: 'MINIMAL' };
       if (mode === 'balanced') return { thinkingLevel: 'LOW' };
       return { thinkingLevel: 'MEDIUM' };
@@ -1060,6 +1063,279 @@
 
   function isLocalEndpoint(baseUrl) {
     return /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(String(baseUrl || '').trim());
+  }
+
+  // <shared-with-pwa> scripts/build-mobile.js copies this part to docs/tuning.js
+  // A model writes one answer at a time, so ten paragraphs in one request arrive one after another.
+  // Spreading them over parallel requests is what makes a screen fill quickly. A model on this
+  // computer shares one processor between requests, so it gets fewer.
+  function getMaxParallelRequests(baseUrl) {
+    return isLocalEndpoint(baseUrl) ? 2 : 6;
+  }
+
+  // Free plans often allow only about ten requests a minute. Once a provider has refused a request for
+  // that reason it is remembered for a week: the first screen still uses small requests, and everything
+  // after the first four within a minute goes out in large ones.
+  const RATE_LIMIT_MEMORY_MS = 7 * 86400000;
+  const rateLimitedUntil = new Map(); // base URL -> time
+  const requestTimes = new Map(); // base URL -> start times within the last minute
+
+  function noteRequest(baseUrl) {
+    const now = Date.now();
+    const recent = (requestTimes.get(baseUrl) || []).filter((time) => now - time < 60000);
+    recent.push(now);
+    requestTimes.set(baseUrl, recent);
+  }
+
+  function noteRateLimit(baseUrl) {
+    rateLimitedUntil.set(String(baseUrl || ''), Date.now() + RATE_LIMIT_MEMORY_MS);
+    return exportRateLimits();
+  }
+
+  // Plain objects, for whichever storage the caller has
+  function exportRateLimits() {
+    return Object.fromEntries([...rateLimitedUntil].filter(([, until]) => until > Date.now()));
+  }
+
+  function importRateLimits(saved) {
+    for (const [baseUrl, until] of Object.entries(saved || {})) {
+      if (Number(until) > Date.now()) rateLimitedUntil.set(baseUrl, Number(until));
+    }
+  }
+
+  function shouldSaveRequests(baseUrl) {
+    const now = Date.now();
+    if ((rateLimitedUntil.get(String(baseUrl || '')) || 0) < now) return false;
+    return (requestTimes.get(baseUrl) || []).filter((time) => now - time < 60000).length >= 4;
+  }
+
+  // How long the provider asks to wait: the Retry-After header, or the text of the error.
+  function parseRetryDelayMs(headerValue, bodyText) {
+    const found = String(headerValue || '').match(/^\s*([0-9.]+)\s*$/) ||
+      String(bodyText || '').match(/"retryDelay"\s*:\s*"([0-9.]+)s"/i) ||
+      String(bodyText || '').match(/(?:retry|try again) in\s+([0-9.]+)\s*s/i);
+    if (found) return Math.ceil(Number(found[1]) * 1000) || 0;
+    const date = Date.parse(headerValue || '');
+    return date > Date.now() ? date - Date.now() : 0;
+  }
+
+  // A per-minute limit clears within a minute, so waiting for it beats stopping the page; without a hint
+  // the three waits add up to that. With a fallback provider a long wait is pointless.
+  // Returns 0 when it is not worth waiting.
+  function getRateLimitWaitMs(attempt, delayMs, hasFallback) {
+    if (delayMs > (hasFallback ? 28000 : 65000)) return 0;
+    if (delayMs > 0) return delayMs + 400;
+    return hasFallback ? 4500 * attempt : [6000, 18000, 42000][attempt - 1] || 42000;
+  }
+
+  // How many of the waiting items the next request should take. `slowed`: the provider is limiting
+  // the number of requests, so use few large ones instead.
+  function planBatchCount(items, { baseUrl = '', freeSlots = 1, maxCount = 20, maxChars = 5500, slowed = false } = {}) {
+    const MIN_BATCH_CHARS = 600; // below this the repeated instructions cost more than they save
+    const FAST_BATCH_CHARS = 1500; // keeps every request short, so newly visible text gets a turn soon
+    let limit = maxChars;
+    if (!slowed && !shouldSaveRequests(baseUrl)) {
+      const total = items.reduce((sum, item) => sum + String(item?.text || '').length, 0);
+      const share = Math.ceil(total / Math.max(1, freeSlots));
+      limit = Math.min(maxChars, FAST_BATCH_CHARS, Math.max(MIN_BATCH_CHARS, share));
+    }
+    let count = 0;
+    let chars = 0;
+    while (count < items.length && count < maxCount) {
+      const next = String(items[count]?.text || '').length;
+      if (count > 0 && chars + next > limit) break;
+      chars += next;
+      count += 1;
+    }
+    return count;
+  }
+
+  // Translates a fixed list with several requests at once. `runBatch(batch)` returns false to stop.
+  // `getLimit()` is asked before every batch, because a provider may start limiting requests midway.
+  async function translateInParallel(items, runBatch, { baseUrl = '', getLimit, isSlowed = () => false, maxCount, maxChars }) {
+    const waiting = [...items];
+    let active = 0;
+    let stopped = false;
+    let firstError = null;
+    const work = async (id) => {
+      while (waiting.length > 0 && !stopped && (id === 0 || id < getLimit())) {
+        const batch = waiting.splice(0, planBatchCount(waiting, {
+          baseUrl, freeSlots: getLimit() - active, maxCount, maxChars, slowed: isSlowed()
+        }));
+        active += 1;
+        noteRequest(baseUrl);
+        try {
+          if (await runBatch(batch) === false) stopped = true;
+        } catch (err) {
+          firstError = firstError || err;
+          stopped = true;
+        } finally {
+          active -= 1;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, getLimit()) }, (_, id) => work(id)));
+    if (firstError) throw firstError;
+  }
+
+  // Most current models think before they answer unless told not to, which multiplies the wait for a
+  // translation. Each provider spells the switch differently, and some models cannot switch it off, so
+  // this lists what to send from fastest to safest. The last resort is always to send nothing.
+  function getFastRequestOptions(settings) {
+    if ((settings?.thinkingEffort || 'fastest') !== 'fastest') return [];
+    const model = String(settings?.model || '').trim().toLowerCase();
+    const providerId = String(settings?.providerId || '');
+    let host = '';
+    let port = '';
+    try {
+      ({ hostname: host, port } = new URL(String(settings?.baseUrl || '').trim()));
+    } catch (_) {}
+    const at = (...names) => names.some((name) => host === name || host.endsWith(`.${name}`));
+    const none = { reasoning_effort: 'none' };
+    const minimal = { reasoning_effort: 'minimal' };
+    const low = { reasoning_effort: 'low' };
+    const thinkingOff = { thinking: { type: 'disabled' } };
+    const enableOff = { enable_thinking: false };
+
+    if (settings?.protocol === 'anthropic') {
+      if (/^claude-(?:haiku-5-5|opus-5|sonnet-5)(?:-\d{8})?$/.test(model)) return [thinkingOff];
+      if (/^claude-sonnet-5-5(?:-\d{8})?$/.test(model)) return [{ thinking: { type: 'between_tools' } }];
+      return [];
+    }
+    if (settings?.protocol === 'gemini') return []; // see resolveThinkingConfig
+    if (at('openai.com', 'openai.azure.com', 'services.ai.azure.com')) {
+      if (/^o[134](?:-|$)/.test(model)) return [low];
+      if (/^gpt-5(?:-|$)/.test(model)) return [minimal, low];
+      if (/^gpt-(?:5\.|[6-9])/.test(model)) return [none, low];
+      return [];
+    }
+    if (at('openrouter.ai')) return [{ reasoning: { effort: 'none' } }, { reasoning: { effort: 'low' } }];
+    if (at('deepseek.com')) return /reasoner/.test(model) ? [] : [thinkingOff];
+    if (at('z.ai', 'bigmodel.cn')) {
+      if (/^glm-(?:5\.[3-9]|[6-9])/.test(model)) return [low];
+      return /^glm-(?:4\.[5-9]|5)/.test(model) ? [thinkingOff] : [];
+    }
+    if (at('moonshot.ai', 'moonshot.cn', 'kimi.ai')) {
+      if (/^kimi-k(?:[3-9])/.test(model)) return [low];
+      return /^kimi-k2\.[56]/.test(model) ? [thinkingOff] : [];
+    }
+    if (at('aliyuncs.com')) return /^(?:qwen(?:3|4|-plus|-flash|-turbo|-max)|glm-|deepseek-v|kimi-)/.test(model) ? [enableOff] : [];
+    if (at('siliconflow.com', 'siliconflow.cn')) return /qwen3|deepseek-v[3-9]|glm-|kimi-k|hunyuan/.test(model) ? [enableOff] : [];
+    if (at('groq.com')) {
+      if (/gpt-oss/.test(model)) return [low];
+      return /qwen/.test(model) ? [none] : [];
+    }
+    if (at('x.ai')) {
+      if (/^grok-4\.3/.test(model)) return [none, low];
+      return /^grok-(?:4\.[4-9]|[5-9])/.test(model) ? [low] : [];
+    }
+    if (at('mistral.ai')) {
+      if (/^mistral-(?:small-2603|medium-3-5)/.test(model)) return [none];
+      return /^mistral-large-4/.test(model) ? [low] : [];
+    }
+    if (at('together.xyz', 'together.ai')) return /glm-[5-9]|kimi-k[2-9]|qwen3\.|qwen4|minimax-m3/.test(model) ? [{ reasoning: { enabled: false } }] : [];
+    if (at('fireworks.ai')) {
+      if (/gpt-oss|minimax/.test(model)) return [low];
+      return /qwen3|qwen4|deepseek-v[3-9]|glm-|kimi-k/.test(model) ? [none, low] : [];
+    }
+    if (at('volces.com')) return /^doubao-seed/.test(model) ? [thinkingOff] : [];
+    if (at('minimax.io', 'minimaxi.com')) {
+      if (model === 'minimax-m3') return [thinkingOff];
+      return /^minimax-m(?:3\.|[4-9])/.test(model) ? [low] : [];
+    }
+    if (providerId === 'ollama' || providerId === 'lmstudio' || port === '11434' || port === '1234') return [none, low];
+    return [];
+  }
+
+  // What each model refused so far, so only the first request pays for finding out.
+  const requestTuning = new Map(); // endpoint and model -> { step, dropped }
+  const REASONING_FIELDS = ['reasoning_effort', 'reasoning', 'thinking', 'enable_thinking'];
+
+  function getRequestTuning(settings) {
+    const key = [settings?.protocol, settings?.baseUrl, settings?.model, settings?.thinkingEffort].join('|');
+    if (!requestTuning.has(key)) requestTuning.set(key, { step: 0, dropped: new Set() });
+    return requestTuning.get(key);
+  }
+
+  // Adds the fastest options this model is known to accept and removes the ones it refused.
+  function tuneRequestBody(settings, body) {
+    const { step, dropped } = getRequestTuning(settings);
+    for (const field of REASONING_FIELDS) delete body[field];
+    Object.assign(body, getFastRequestOptions(settings)[step]);
+    // Reasoning models only take their own fixed temperature.
+    if (/^(?:o[134](?:-|$)|gpt-(?:5|[6-9])|kimi-k|minimax-m)|deepseek-reasoner|^r1\b/i.test(String(settings?.model || '').trim())) {
+      delete body.temperature;
+    }
+    for (const field of dropped) delete body[field];
+    return body;
+  }
+
+  // Call with the text of an HTTP 400. Returns true when `body` was changed and is worth sending again.
+  function relaxRequestBody(settings, errorText, body) {
+    const tuning = getRequestTuning(settings);
+    const text = String(errorText || '');
+    const refuses = (field, pattern) => {
+      if (body[field] === undefined || !pattern.test(text)) return false;
+      tuning.dropped.add(field);
+      return true;
+    };
+    let changed = refuses('temperature', /temperature|sampling/i);
+    changed = refuses('response_format', /response_format|json_object|json mode/i) || changed;
+    changed = refuses('output_config', /output_config/i) || changed;
+    const sent = REASONING_FIELDS.filter((field) => body[field] !== undefined);
+    const current = getFastRequestOptions(settings)[tuning.step] || {};
+    if (sent.some((field) => JSON.stringify(body[field]) !== JSON.stringify(current[field]))) {
+      changed = true; // a parallel request already found this out while ours was on its way
+    } else if (!changed && sent.length > 0 &&
+        /reason|think|effort|unsupported|unrecognized|unknown|unexpected|extra|not (?:support|allow|permit)|invalid.{0,12}param/i.test(text)) {
+      tuning.step += 1;
+      changed = true;
+    }
+    if (changed) tuneRequestBody(settings, body);
+    return changed;
+  }
+
+  // </shared-with-pwa>
+
+  const RATE_LIMITS_KEY = 'kct_rate_limits_v1';
+
+  async function loadRateLimits() {
+    try {
+      importRateLimits((await chrome.storage.local.get(RATE_LIMITS_KEY))[RATE_LIMITS_KEY]);
+    } catch (_) {}
+  }
+
+  function rememberRateLimit(baseUrl) {
+    try {
+      chrome.storage.local.set({ [RATE_LIMITS_KEY]: noteRateLimit(baseUrl) }).catch(() => {});
+    } catch (_) {}
+  }
+
+  // Self-hosted servers (this machine or the local network) usually run without a key
+  function allowsEmptyApiKey(providerId, baseUrl) {
+    return ['custom', 'ollama', 'lmstudio'].includes(String(providerId || '').trim()) || isLocalEndpoint(baseUrl);
+  }
+
+  // A model server that answers 403 is rejecting the extension's origin, not a key.
+  // Returns '' when the 403 should keep its normal meaning.
+  function describeLocalForbidden(settings) {
+    const providerId = String(settings?.providerId || '').trim();
+    const baseUrl = String(settings?.baseUrl || '').trim();
+    let port = '';
+    try {
+      port = new URL(baseUrl).port;
+    } catch (_) {}
+    const prefix = '本機模型服務拒絕了擴充功能的請求。';
+    if (providerId === 'ollama' || port === '11434') {
+      return `${prefix}請將 OLLAMA_ORIGINS 設為 chrome-extension://*，再重新啟動 Ollama`;
+    }
+    if (providerId === 'lmstudio' || port === '1234') {
+      return `${prefix}請在 LM Studio 的伺服器設定開啟 CORS，再重新啟動伺服器`;
+    }
+    if (isLocalEndpoint(baseUrl) && !sanitizeApiKey(settings?.apiKey)) {
+      return `${prefix}請在該服務的設定中允許瀏覽器擴充功能連線`;
+    }
+    return '';
   }
 
   const EXTENSIONLESS_PDF_HOSTS = new Set([
@@ -1262,7 +1538,29 @@
 
   let settingsSaveChain = Promise.resolve();
 
-  function saveSettings(partial) {
+  // Adds incoming profiles to the saved ones; a profile without a key never erases a saved key.
+  function mergeProviderProfiles(saved, incoming) {
+    const out = { ...(saved || {}) };
+    for (const [pid, prof] of Object.entries(incoming || {})) {
+      if (sanitizeApiKey(out[pid]?.apiKey) && !sanitizeApiKey(prof?.apiKey)) continue;
+      out[pid] = prof;
+    }
+    return out;
+  }
+
+  function connectionFingerprint(settings) {
+    const pick = (p) => [p?.protocol || '', p?.baseUrl || '', p?.apiKey || '', p?.model || ''];
+    const profiles = settings?.providerProfiles || {};
+    return JSON.stringify([
+      settings?.providerId || '',
+      pick(settings),
+      Object.keys(profiles).sort().map((pid) => [pid, pick(profiles[pid])])
+    ]);
+  }
+
+  // providerProfiles in `partial` replaces the saved set (the options page deletes profiles that way);
+  // sync imports pass mergeProfiles so providers saved only here survive.
+  function saveSettings(partial, { mergeProfiles = false } = {}) {
     const run = settingsSaveChain.then(async () => {
       const current = await getSettings();
       const hasExplicitProfiles =
@@ -1270,7 +1568,11 @@
         typeof partial.providerProfiles === 'object' &&
         partial.providerProfiles !== null &&
         !Array.isArray(partial.providerProfiles);
-      const baseProfiles = hasExplicitProfiles ? partial.providerProfiles : current.providerProfiles;
+      const baseProfiles = !hasExplicitProfiles
+        ? current.providerProfiles
+        : mergeProfiles
+          ? mergeProviderProfiles(current.providerProfiles, partial.providerProfiles)
+          : partial.providerProfiles;
       const next = {
         ...current,
         ...(partial && typeof partial === 'object' ? partial : {}),
@@ -1290,6 +1592,13 @@
         next.fallbackProviderId = '';
       }
       next.providerProfiles = normalizeProviderProfiles(next.providerProfiles, next);
+      // Stamp local connection edits so an older PWA copy cannot win. Callers may pass a whole settings
+      // object, so an unchanged syncedAt counts as "none given"; imports bring their own.
+      const carriesNewStamp =
+        partial?.syncedAt !== undefined && Number(partial.syncedAt || 0) !== Number(current.syncedAt || 0);
+      if (!carriesNewStamp && connectionFingerprint(next) !== connectionFingerprint(current)) {
+        next.syncedAt = Date.now();
+      }
       await chrome.storage.local.set({ [SETTINGS_KEY]: next });
       return next;
     });
@@ -1377,8 +1686,7 @@
     const rawUrl = profile.baseUrl !== undefined ? profile.baseUrl : (PROVIDER_PRESETS[providerId]?.baseUrl || '');
     const url = String(rawUrl || '').trim();
     const model = String(profile.model || '').trim();
-    if (isLocalEndpoint(url) && model) return true;
-    if (providerId === 'custom' && url && model) return true;
+    if (allowsEmptyApiKey(providerId, url) && url && model) return true;
     return false;
   }
 
@@ -1388,7 +1696,7 @@
     const url = String(rawUrl || '').trim();
     const model = String(profile?.model || PROVIDER_PRESETS[providerId]?.defaultModel || '').trim();
     const hasKey = Boolean(sanitizeApiKey(profile?.apiKey));
-    return Boolean(model) && (hasKey || isLocalEndpoint(url));
+    return Boolean(model) && (hasKey || allowsEmptyApiKey(providerId, url));
   }
 
   function listSavedProviders(settings) {
@@ -1458,7 +1766,7 @@
       const curUrl = String(cur.baseUrl ?? curPreset?.baseUrl ?? '').trim();
       const curModel = String(cur.model || '').trim();
       const isNonDefaultModel = Boolean(curModel && curModel !== (curPreset?.defaultModel || ''));
-      if (curKey || (isLocalEndpoint(curUrl) && curModel) || isNonDefaultModel || Object.prototype.hasOwnProperty.call(nextProfiles, curId)) {
+      if (curKey || (allowsEmptyApiKey(curId, curUrl) && curModel) || isNonDefaultModel || Object.prototype.hasOwnProperty.call(nextProfiles, curId)) {
         nextProfiles[curId] = {
           protocol: String(cur.protocol || curPreset?.protocol || 'openai').trim(),
           baseUrl: curUrl,
@@ -1546,7 +1854,7 @@
     if (code === 'NO_API_KEY' || /尚未設定.*API Key/i.test(rawMsg)) {
       return {
         shortMsg: '尚未設定 API Key',
-        detailMsg: '尚未設定 API Key，請先填寫金鑰或切換其他已設定的供應商',
+        detailMsg: '尚未設定 API Key，請先填寫金鑰或切換其他已設定的服務商',
         rawMsg,
         retryable: false,
         suggestSwitch: true
@@ -1560,6 +1868,17 @@
         rawMsg,
         retryable: false,
         suggestSwitch: false
+      };
+    }
+
+    // Checked before 401/403, and by text too, because some callers only pass the message on
+    if (code === 'LOCAL_FORBIDDEN' || /本機模型服務拒絕了/.test(rawMsg)) {
+      return {
+        shortMsg: '本機模型拒絕連線',
+        detailMsg: rawMsg || '本機模型服務拒絕了擴充功能的請求，請檢查該服務的連線設定',
+        rawMsg,
+        retryable: false,
+        suggestSwitch: true
       };
     }
 
@@ -1597,7 +1916,7 @@
       ) {
         return {
           shortMsg: '每日額度已用盡 (429)',
-          detailMsg: '已達此供應商配額上限（HTTP 429），建議切換其他供應商或模型',
+          detailMsg: '已達此服務商配額上限（HTTP 429），建議切換其他服務商或模型',
           rawMsg,
           retryable: false,
           suggestSwitch: true
@@ -1605,7 +1924,7 @@
       }
       return {
         shortMsg: '請求過頻 (429)',
-        detailMsg: 'API 請求頻率達上限（HTTP 429），請稍候重試或切換供應商',
+        detailMsg: 'API 請求頻率達上限（HTTP 429），請稍候重試或切換服務商',
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1622,7 +1941,7 @@
       const displayStatus = status === 529 ? 529 : 503;
       return {
         shortMsg: `模型尖峰過載 (${displayStatus})`,
-        detailMsg: `目前模型流量過載（HTTP ${displayStatus}），可重試或立即切換其他供應商`,
+        detailMsg: `目前模型流量過載（HTTP ${displayStatus}），可重試或立即切換其他服務商`,
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1633,7 +1952,7 @@
       const displayStatus = status || 500;
       return {
         shortMsg: `服務暫時異常 (${displayStatus})`,
-        detailMsg: `AI 服務端暫時異常（HTTP ${displayStatus}），可重試或切換供應商`,
+        detailMsg: `AI 服務端暫時異常（HTTP ${displayStatus}），可重試或切換服務商`,
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1643,7 +1962,7 @@
     if (code === 'TIMEOUT' || code === 'NETWORK_ERROR' || /timeout|timed out|逾時|failed to fetch|networkerror|load failed/i.test(rawMsg)) {
       return {
         shortMsg: '連線逾時或網路異常',
-        detailMsg: rawMsg || '請求逾時或網路連線失敗，可重試或切換其他供應商',
+        detailMsg: rawMsg || '請求逾時或網路連線失敗，可重試或切換其他服務商',
         rawMsg,
         retryable: true,
         suggestSwitch: true
@@ -1655,7 +1974,7 @@
       : '翻譯失敗';
     const fallbackDetail = rawMsg
       ? (rawMsg.length > 90 ? `${rawMsg.slice(0, 89)}…` : rawMsg)
-      : '翻譯失敗，請稍後重試或切換供應商';
+      : '翻譯失敗，請稍後重試或切換服務商';
     return {
       shortMsg: fallbackShort,
       detailMsg: fallbackDetail,
@@ -1699,6 +2018,21 @@
     extractAnthropicText,
     extractAnthropicStreamDelta,
     isLocalEndpoint,
+    allowsEmptyApiKey,
+    getMaxParallelRequests,
+    noteRequest,
+    noteRateLimit,
+    parseRetryDelayMs,
+    getRateLimitWaitMs,
+    importRateLimits,
+    loadRateLimits,
+    rememberRateLimit,
+    planBatchCount,
+    translateInParallel,
+    getFastRequestOptions,
+    tuneRequestBody,
+    relaxRequestBody,
+    describeLocalForbidden,
     sanitizeApiKey,
     validateApiKey,
     normalizeProviderProfiles,

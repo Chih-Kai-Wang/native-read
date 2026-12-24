@@ -452,3 +452,54 @@ test('cache-db.js uses chunked getAll for stats() and getAllKeys for eviction wh
   assert.equal(rows.has('k_0000'), false, 'Oldest key deleted via store.delete');
   assert.equal(rows.get('k_new')?.zh, '新條目', 'New entry persisted after batched eviction');
 });
+
+test('a bare Azure resource URL gets the /openai/v1 path; other Azure paths are unchanged', () => {
+  const { KCTConfig } = loadConfig();
+  const full = 'https://foo.openai.azure.com/openai/v1/chat/completions';
+  for (const url of ['https://foo.openai.azure.com', 'https://foo.openai.azure.com/', 'https://foo.openai.azure.com/openai/v1']) {
+    assert.equal(KCTConfig.normalizeOpenAIEndpoint(url), full);
+  }
+  assert.equal(
+    KCTConfig.normalizeOpenAIEndpoint('https://foo.openai.azure.com/openai/deployments/d1'),
+    'https://foo.openai.azure.com/openai/deployments/d1/chat/completions'
+  );
+  assert.equal(KCTConfig.normalizeOpenAIEndpoint('https://relay.example.com'), 'https://relay.example.com/v1/chat/completions');
+});
+
+test('formatApiError keeps the local-server 403 hint, with or without the error code', () => {
+  const { KCTConfig } = loadConfig();
+  const msg = KCTConfig.describeLocalForbidden({ providerId: 'ollama', baseUrl: 'http://localhost:11434/v1' });
+  assert.match(msg, /OLLAMA_ORIGINS/);
+  for (const fmt of [KCTConfig.formatApiError(msg), KCTConfig.formatApiError(msg, 403, 'LOCAL_FORBIDDEN')]) {
+    assert.equal(fmt.detailMsg, msg);
+    assert.equal(fmt.retryable, false);
+    assert.doesNotMatch(fmt.shortMsg, /API Key/);
+  }
+  assert.match(KCTConfig.describeLocalForbidden({ providerId: 'lmstudio', baseUrl: 'http://localhost:1234/v1' }), /LM Studio/);
+  // A 403 elsewhere, or from a local relay that uses a key, is still about the key
+  assert.equal(KCTConfig.describeLocalForbidden({ providerId: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'k' }), '');
+  assert.equal(KCTConfig.describeLocalForbidden({ providerId: 'custom', baseUrl: 'http://localhost:4000/v1', apiKey: 'k' }), '');
+});
+
+test('saveSettings stamps syncedAt only when the connection really changes', async () => {
+  const saved = {
+    settingsSchemaVersion: 6,
+    providerId: 'openai',
+    protocol: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-dummy-001',
+    model: 'gpt-4o-mini',
+    syncedAt: 1000
+  };
+  const { KCTConfig } = loadConfig({ kct_settings_v1: saved });
+  assert.equal((await KCTConfig.saveSettings({ displayMode: 'original', targetLang: 'ja' })).syncedAt, 1000);
+  assert.equal((await KCTConfig.saveSettings({ apiKey: 'sk-dummy-001' })).syncedAt, 1000);
+
+  // The PDF reader saves a whole settings object that still carries the old stamp
+  const t0 = Date.now();
+  const switched = KCTConfig.switchActiveProviderSettings(await KCTConfig.getSettings(), 'deepseek');
+  assert.ok((await KCTConfig.saveSettings(switched)).syncedAt >= t0);
+
+  // An import brings its own time
+  assert.equal((await KCTConfig.saveSettings({ apiKey: 'sk-dummy-002', syncedAt: 1700000500000 })).syncedAt, 1700000500000);
+});

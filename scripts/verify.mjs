@@ -92,8 +92,8 @@ function checkVersionParity() {
   }
 
   const indexHtml = fs.readFileSync(path.join(ROOT, 'docs/index.html'), 'utf8');
-  if (!indexHtml.includes(`v${version} Mobile &amp; PWA`)) {
-    throw new Error(`docs/index.html missing v${version} Mobile & PWA tag`);
+  if (!indexHtml.includes(`<span id="appVersion">NativeRead v${version}</span>`)) {
+    throw new Error(`docs/index.html missing the NativeRead v${version} version label`);
   }
 
   const readmes = fs.readdirSync(ROOT).filter((name) => /^README(\.[A-Za-z0-9_-]+)?\.md$/.test(name));
@@ -110,19 +110,10 @@ function checkVersionParity() {
 }
 
 function runContractTests() {
-  const suites = [
-    'tests/provider-profiles.test.mjs',
-    'tests/config-endpoints.test.mjs',
-    'tests/service-worker-transport.test.mjs',
-    'tests/content-queue.test.mjs',
-    'tests/worldquant-analyzer.test.mjs',
-    'tests/code-overlay.test.mjs',
-    'tests/userscript-runtime.test.mjs',
-    'tests/pwa-sw.test.mjs',
-    'tests/pwa-sync.test.mjs',
-    'tests/native-mobile.test.mjs',
-    'tests/workflow-integrity.test.mjs'
-  ];
+  const suites = fs
+    .readdirSync(path.join(ROOT, 'tests'))
+    .filter((name) => name.endsWith('.test.mjs'))
+    .map((name) => `tests/${name}`);
   execFileSync(process.execPath, ['--test', ...suites.map((s) => path.join(ROOT, s))], {
     stdio: 'inherit'
   });

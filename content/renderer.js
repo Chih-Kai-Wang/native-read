@@ -1,6 +1,47 @@
 (() => {
   if (globalThis.KCTRenderer) return;
 
+  // Rendering moves the page's own nodes into wrappers, so a framework that still calls
+  // parent.removeChild(child) with the parent it knows would throw NotFoundError and may unmount the
+  // whole app. Redirect those calls to the wrapper; everything else stays native.
+  // Must run on the page's own window (MAIN world / unsafeWindow) to have any effect.
+  function installFrameworkCompat(pageWindow) {
+    const proto = pageWindow?.Node?.prototype;
+    const MARK = Symbol.for('nativeread.framework-compat');
+    if (!proto || proto[MARK]) return;
+    Object.defineProperty(proto, MARK, { value: true, configurable: true });
+
+    const isWrapper = (node) => node?.nodeType === 1 && (
+      node.hasAttribute('data-kct-run') || /^(?:orig|img-host)$/.test(node.getAttribute('data-kct-ui') || '')
+    );
+    // The wrapper that now holds `child`, if the page still believes it is a direct child of `parent`.
+    const wrapperOf = (child, parent) => {
+      const direct = child?.parentNode;
+      if (!direct || direct === parent || !isWrapper(direct)) return null;
+      let logical = direct;
+      while (isWrapper(logical)) logical = logical.parentNode;
+      return logical === parent ? direct : null;
+    };
+    for (const [method, refIndex] of [['removeChild', 0], ['insertBefore', 1], ['replaceChild', 1]]) {
+      const native = proto[method];
+      const patched = {
+        [method](...args) {
+          const wrapper = wrapperOf(args[refIndex], this);
+          const result = Reflect.apply(native, wrapper || this, args);
+          if (wrapper?.getAttribute('data-kct-ui') === 'img-host' && !wrapper.querySelector('img')) wrapper.remove();
+          return result;
+        }
+      }[method];
+      Object.defineProperty(proto, method, { value: patched, configurable: true, writable: true, enumerable: true });
+    }
+  }
+
+  // Loaded into the page's MAIN world on its own (no KCTConfig there): only install the compat layer.
+  if (!globalThis.KCTConfig) {
+    installFrameworkCompat(globalThis);
+    return;
+  }
+
   const { resolveTargetLanguage } = globalThis.KCTConfig;
   const KCTSiteAnalyzer = globalThis.KCTSiteAnalyzer;
 
@@ -13,6 +54,13 @@
     ':host-context(html.kct-mode-bilingual) .kct-trans-wrap { display: block; margin-top: 0.35em; padding-left: 10px; border-left: 2px solid rgba(148,163,184,0.45); font-size: 0.94em; line-height: 1.7; opacity: 0.88; }',
     ':host-context(html.kct-mode-bilingual) .kct-trans-wrap [data-kct-atomic="box"] { display: none !important; }',
     ':host-context(html.kct-mode-replace) [data-kct-structure-fallback="1"] > .kct-orig-wrap { display: contents !important; }',
+    ':host-context(html.kct-mode-replace) [data-kct-bidi] { unicode-bidi: plaintext; }',
+    ':host-context(html.kct-mode-replace) [data-kct-bidi-align="right"] { text-align: right; }',
+    ':host-context(html.kct-mode-replace) [data-kct-bidi-align="left"] { text-align: left; }',
+    ':host-context(html.kct-mode-bilingual) [data-kct-bidi] > .kct-trans-wrap { unicode-bidi: plaintext; }',
+    ':host-context(html.kct-mode-bilingual) [data-kct-bidi-align="right"] > .kct-trans-wrap { text-align: right; }',
+    ':host-context(html.kct-mode-bilingual) [data-kct-bidi-align="left"] > .kct-trans-wrap { text-align: left; }',
+    ':host-context(html.kct-mode-bilingual) [data-kct-bidi="ltr"] > .kct-trans-wrap { padding-left: 0; padding-right: 10px; border-left: 0; border-right: 2px solid rgba(148,163,184,0.45); }',
     '.kct-flex-run { min-width: 0; }'
   ].join('\n');
 
@@ -108,6 +156,10 @@
       }
     }
     return false;
+  }
+
+  function syncPageDarkClass() {
+    document.documentElement.classList.toggle('kct-page-dark', detectPageDarkBackground());
   }
 
   function applyDisplayModeClass(settings) {
@@ -920,6 +972,149 @@
     }
   }
 
+  const sourceTextByHost = new WeakMap(); // translated host -> { text, at }: its original text when it was rendered
+
+  // Original text of a host, whether or not it is wrapped. An LI ends at its nested list.
+  function readSourceText(host) {
+    let out = '';
+    let ended = false;
+    const walk = (node) => {
+      if (ended) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        out += node.nodeValue ?? node.textContent ?? '';
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const ui = node.getAttribute('data-kct-ui');
+      if (ui && ui !== 'orig' && ui !== 'img-host') return;
+      if (host.tagName === 'LI' && (node.tagName === 'UL' || node.tagName === 'OL')) {
+        ended = true;
+        return;
+      }
+      for (const child of node.childNodes) walk(child);
+    };
+    for (const child of host.childNodes) walk(child);
+    return out.replace(/\s+/g, ' ').trim();
+  }
+
+  function isTranslationOutdated(host) {
+    return sourceTextByHost.has(host) && sourceTextByHost.get(host).text !== readSourceText(host);
+  }
+
+  const QUIET_MS = 1000;
+  const MAX_QUIET_MS = 60000;
+  const FREE_CHANGES = 5; // from here on the quiet time doubles with every change
+  const STABLE_MS = 3000;
+  const NEW_CONTENT_QUIET_MS = 4000; // longest wait for a translated block that got other words (flashcards)
+
+  // Handles blocks the page rewrites while or after they are translated. The new text is requested once
+  // it has been quiet; text that keeps changing (clocks, counters) has to stay quiet longer and longer.
+  const CONTAINER_CHILD_RE = /^(?:P|DIV|SECTION|ARTICLE|MAIN|HEADER|FOOTER|ASIDE|FIGURE|BLOCKQUOTE|PRE|TABLE|UL|OL|DL|H[1-6])$/;
+
+  function createSourceChangeTracker(state, rescan) {
+    let records = new WeakMap(); // el -> { count, maxQuiet, requested, frozen }
+    let rescanTimer = null;
+    // Many blocks may settle at the same time: one scan picks all of them up.
+    const queueRescan = () => {
+      if (rescanTimer) return;
+      rescanTimer = setTimeout(() => {
+        rescanTimer = null;
+        rescan();
+      }, 50);
+    };
+    const recordOf = (el) => {
+      if (!records.has(el)) records.set(el, { count: 0, maxQuiet: MAX_QUIET_MS });
+      return records.get(el);
+    };
+    const quietMs = ({ count, maxQuiet }) => Math.min(maxQuiet, QUIET_MS * 2 ** Math.max(0, count - FREE_CHANGES));
+
+    // The page swapped a single text for a structure (skeleton -> article). Its parts are now units of
+    // their own, and one that never settles must not hold back the rest.
+    function becameContainer(el) {
+      return el.tagName !== 'LI' && Array.from(el.children).some((child) => CONTAINER_CHILD_RE.test(child.tagName));
+    }
+
+    function waitUntilQuiet(el) {
+      const { elementState } = state;
+      const splits = recordOf(el).splits || 0;
+      if (splits < FREE_CHANGES && becameContainer(el)) {
+        recordOf(el).splits = splits + 1;
+        elementState.delete(el);
+        queueRescan();
+        return;
+      }
+      elementState.set(el, 'changed'); // keeps every other scan away from it
+      let text = readSourceText(el);
+      let since = Date.now();
+      const check = () => {
+        if (state.elementState !== elementState || elementState.get(el) !== 'changed') return;
+        if (!el.isConnected) {
+          elementState.delete(el);
+          return;
+        }
+        const record = recordOf(el);
+        const quiet = quietMs(record);
+        const current = readSourceText(el);
+        if (current !== text) {
+          text = current;
+          since = Date.now();
+        }
+        if (text === record.frozen || Date.now() - since < quiet - 20) {
+          setTimeout(check, Math.min(QUIET_MS, quiet / 4));
+          return;
+        }
+        record.requested = text;
+        elementState.delete(el);
+        queueRescan();
+      };
+      setTimeout(check, QUIET_MS / 4);
+    }
+
+    // The translation that came back no longer fits the text.
+    function onStale(el) {
+      const record = recordOf(el);
+      record.count += 1;
+      record.maxQuiet = MAX_QUIET_MS;
+      // The page did not change it since we asked, so asking again would never end.
+      if (record.requested === readSourceText(el)) record.frozen = record.requested;
+      waitUntilQuiet(el);
+    }
+
+    // Takes an outdated translation off. Returns true when it did.
+    function refresh(host) {
+      if (!host.isConnected || !isTranslationOutdated(host)) return false;
+      const { text, at } = sourceTextByHost.get(host);
+      restoreBlock(host);
+      const record = recordOf(host);
+      const withoutNumbers = (value) => value.replace(/\d+/g, '0');
+      const isNewContent = withoutNumbers(text) !== withoutNumbers(readSourceText(host));
+      record.count = isNewContent && Date.now() - at >= STABLE_MS ? 0 : record.count + 1;
+      record.maxQuiet = isNewContent ? NEW_CONTENT_QUIET_MS : MAX_QUIET_MS;
+      record.frozen = undefined;
+      record.requested = undefined;
+      waitUntilQuiet(host);
+      return true;
+    }
+
+    return { onStale, refresh, reset() { records = new WeakMap(); } };
+  }
+
+  const RTL_LETTER_RE = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/g;
+
+  // The page's base direction no longer fits when the translation is written the other way round
+  // (Arabic page -> Chinese). `direction` itself stays, so list markers keep their side.
+  function markBidiMismatch(el, zh) {
+    const cs = getComputedStyle(el);
+    const text = stripAllTokens(zh);
+    const letters = (text.match(/\p{L}/gu) || []).length;
+    const rtl = (text.match(RTL_LETTER_RE) || []).length;
+    const textDir = letters > 0 && rtl * 2 > letters ? 'rtl' : 'ltr';
+    const pageDir = cs.direction === 'rtl' ? 'rtl' : 'ltr';
+    if (textDir === pageDir) return;
+    el.setAttribute('data-kct-bidi', textDir);
+    if (cs.textAlign === 'start') el.setAttribute('data-kct-bidi-align', pageDir === 'rtl' ? 'right' : 'left');
+  }
+
   function applyBlockTranslation(job, settings, state) {
     const { el, zh, placeholders, nestedListEl, typo } = job;
     if (!el || !el.isConnected) {
@@ -929,6 +1124,17 @@
       if (state?.elementState) state.elementState.set(el, 'done');
       return 'already';
     }
+    // The page may have rewritten the block while the request was running: its translation belongs to
+    // text that is gone, so never cover the new text with it.
+    if (typeof job.text === 'string' && KCTSiteAnalyzer?.readBlockText) {
+      const plain = (text) => stripAllTokens(text).replace(/\s+/g, ' ').trim();
+      if (plain(KCTSiteAnalyzer.readBlockText(el, settings?.targetLang)) !== plain(job.text)) {
+        if (state?.elementState) state.elementState.delete(el);
+        if (typeof state?.onSourceChanged === 'function') state.onSourceChanged(el);
+        return 'stale';
+      }
+    }
+    markBidiMismatch(el, zh);
 
     ensureShadowModeStyle(el);
 
@@ -967,6 +1173,12 @@
       console.debug('[NativeRead] structure fallback:', validation.reason);
       el.setAttribute('data-kct-structure-fallback', '1');
       transWrap.appendChild(buildTranslatedFragment(stripAllTokens(normalizedZh), null));
+    }
+
+    if (el.hasAttribute('data-kct-run')) {
+      // Keep the gap to the control or block next to this run.
+      if (/^\s/.test(origWrap.textContent || '')) transWrap.insertBefore(document.createTextNode(' '), transWrap.firstChild);
+      if (/\s$/.test(origWrap.textContent || '')) transWrap.appendChild(document.createTextNode(' '));
     }
 
     if (needsInlineInjection(el)) {
@@ -1011,6 +1223,7 @@
     }
 
     el.setAttribute('data-kct-has-trans', '1');
+    sourceTextByHost.set(el, { text: readSourceText(el), at: Date.now() });
     restoreCloneTypography(placeholders);
     if (el.getAttribute('data-kct-pdf-block') === '1') {
       if (el.getAttribute('data-kct-pdf-toc') === '1') appendPdfTocTail(el);
@@ -1080,38 +1293,47 @@
     }
   }
 
-  function clearAllInjectedTranslations(state, notebookAdapter) {
-    const wrappedHosts = KCTSiteAnalyzer?.queryAllDeep
-      ? KCTSiteAnalyzer.queryAllDeep(document.body || document.documentElement, '[data-kct-has-trans="1"]')
-      : Array.from(document.querySelectorAll('[data-kct-has-trans="1"]'));
+  // Undo applyBlockTranslation for one host.
+  function restoreBlock(el) {
+    const origWrap = el.querySelector(':scope > [data-kct-ui="orig"]');
+    const transWrap = el.querySelector(':scope > [data-kct-ui="trans"]');
+    if (origWrap) {
+      while (origWrap.firstChild) {
+        el.insertBefore(origWrap.firstChild, origWrap);
+      }
+      origWrap.remove();
+    }
+    if (transWrap) {
+      transWrap.remove();
+    }
+    const tocTail = el.querySelector(':scope > [data-kct-ui="toc"]');
+    if (tocTail) tocTail.remove();
+    el.removeAttribute('data-kct-has-trans');
+    el.removeAttribute('data-kct-structure-fallback');
+    el.removeAttribute('data-kct-inline-layout');
+    el.removeAttribute('data-kct-flex-host');
+    el.removeAttribute('data-kct-typo');
+    el.removeAttribute('data-kct-lh-lift');
+    el.removeAttribute('data-kct-has-orig-font');
+    el.removeAttribute('data-kct-bidi');
+    el.removeAttribute('data-kct-bidi-align');
+    el.style.removeProperty('--kct-orig-font');
+    el.style.removeProperty('--kct-pdf-bg');
+    el.style.removeProperty('--kct-pdf-fg');
+    el.style.removeProperty('--kct-pdf-fs');
+    el.style.removeProperty('--kct-pdf-lh');
+    el.style.removeProperty('--kct-pdf-fw');
+    sourceTextByHost.delete(el);
+  }
 
-    for (const el of wrappedHosts) {
-      const origWrap = el.querySelector(':scope > [data-kct-ui="orig"]');
-      const transWrap = el.querySelector(':scope > [data-kct-ui="trans"]');
-      if (origWrap) {
-        while (origWrap.firstChild) {
-          el.insertBefore(origWrap.firstChild, origWrap);
-        }
-        origWrap.remove();
-      }
-      if (transWrap) {
-        transWrap.remove();
-      }
-      const tocTail = el.querySelector(':scope > [data-kct-ui="toc"]');
-      if (tocTail) tocTail.remove();
-      el.removeAttribute('data-kct-has-trans');
-      el.removeAttribute('data-kct-structure-fallback');
-      el.removeAttribute('data-kct-inline-layout');
-      el.removeAttribute('data-kct-flex-host');
-      el.removeAttribute('data-kct-typo');
-      el.removeAttribute('data-kct-lh-lift');
-      el.removeAttribute('data-kct-has-orig-font');
-      el.style.removeProperty('--kct-orig-font');
-      el.style.removeProperty('--kct-pdf-bg');
-      el.style.removeProperty('--kct-pdf-fg');
-      el.style.removeProperty('--kct-pdf-fs');
-      el.style.removeProperty('--kct-pdf-lh');
-      el.style.removeProperty('--kct-pdf-fw');
+  function clearAllInjectedTranslations(state, notebookAdapter) {
+    const findAll = (selector) => (KCTSiteAnalyzer?.queryAllDeep
+      ? KCTSiteAnalyzer.queryAllDeep(document.body || document.documentElement, selector)
+      : Array.from(document.querySelectorAll(selector)));
+
+    for (const el of findAll('[data-kct-has-trans="1"]')) restoreBlock(el);
+    if (KCTSiteAnalyzer?.unwrapTextRun) {
+      for (const run of findAll('[data-kct-run]')) KCTSiteAnalyzer.unwrapTextRun(run);
     }
 
     if (KCTSiteAnalyzer?.restorePdfOverlayLayers) {
@@ -1194,7 +1416,9 @@
 
   function renderImageVisionOverlay(imgEl, blocks) {
     if (!imgEl || !imgEl.isConnected || !Array.isArray(blocks)) return null;
-    const parent = imgEl.parentElement;
+    // <source> only works while the <img> stays a direct child of its <picture>: wrap both.
+    const wrapTarget = imgEl.parentElement?.tagName === 'PICTURE' ? imgEl.parentElement : imgEl;
+    const parent = wrapTarget.parentElement;
     if (!parent) return null;
 
     // Reuse or wrap inside a dedicated relative host so overlay tracks exact image geometry
@@ -1207,8 +1431,8 @@
       host.style.display = imgCs.display === 'block' ? 'block' : 'inline-block';
       host.style.position = 'relative';
       host.style.maxWidth = '100%';
-      parent.insertBefore(host, imgEl);
-      host.appendChild(imgEl);
+      parent.insertBefore(host, wrapTarget);
+      host.appendChild(wrapTarget);
     }
 
     let layer = host.querySelector(':scope > .kct-img-overlay-layer[data-kct-ui="img-overlay"]');
@@ -1281,21 +1505,37 @@
     }
   }
 
+  function unwrapImageHost(host) {
+    const img = host.querySelector('img');
+    if (img) {
+      img.removeAttribute('data-kct-img-translated');
+      img.removeAttribute('data-kct-img-mode');
+      if (host.parentElement) {
+        const wrapped = img.parentElement?.tagName === 'PICTURE' ? img.parentElement : img;
+        host.parentElement.insertBefore(wrapped, host);
+      }
+    }
+    host.remove();
+  }
+
+  function clearImageVisionOverlay(imgEl) {
+    const host = imgEl.closest('.kct-img-overlay-host[data-kct-ui="img-host"]');
+    if (host) unwrapImageHost(host);
+  }
+
   function clearAllImageVisionOverlays() {
     const hosts = Array.from(document.querySelectorAll('.kct-img-overlay-host[data-kct-ui="img-host"]'));
-    for (const host of hosts) {
-      const img = host.querySelector('img');
-      if (img && host.parentElement) {
-        img.removeAttribute('data-kct-img-translated');
-        img.removeAttribute('data-kct-img-mode');
-        host.parentElement.insertBefore(img, host);
-      }
-      host.remove();
-    }
+    for (const host of hosts) unwrapImageHost(host);
   }
 
   globalThis.KCTRenderer = {
+    installFrameworkCompat,
     applyDisplayModeClass,
+    syncPageDarkClass,
+    isTranslationOutdated,
+    createSourceChangeTracker,
+    restoreBlock,
+    clearImageVisionOverlay,
     applyBlockTranslation,
     renderJobsWithRAF,
     clearAllInjectedTranslations,

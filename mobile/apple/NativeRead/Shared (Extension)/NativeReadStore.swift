@@ -169,6 +169,15 @@ nonisolated enum NativeReadStore {
         return applyPayload(obj)
     }
 
+    static func setDisplayMode(_ mode: String) {
+        guard loadRawJson() != nil else { return }
+        var dict = loadSettingsDict()
+        dict["displayMode"] = mode
+        if let data = try? JSONSerialization.data(withJSONObject: dict), let text = String(data: data, encoding: .utf8) {
+            saveRawJson(text)
+        }
+    }
+
     @discardableResult
     static func applyPayload(_ payload: [String: Any]) -> Bool {
         let rawPid = String((payload["providerId"] as? String) ?? (payload["p"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -237,6 +246,12 @@ nonisolated enum NativeReadStore {
         }
         current["thinkingEffort"] = effort
         current["typographyMatch"] = typography
+        if let mode = payload["displayMode"] as? String, ["replace", "bilingual", "original"].contains(mode) {
+            current["displayMode"] = mode
+        }
+        if let hosts = payload["autoTranslateHosts"] as? [String] {
+            current["autoTranslateHosts"] = hosts
+        }
 
         if let incomingTs = payload["syncedAt"] as? NSNumber, incomingTs.doubleValue > 0 {
             current["syncedAt"] = incomingTs.doubleValue
@@ -264,7 +279,7 @@ nonisolated enum NativeReadStore {
         guard let url = URL(string: cleanBase),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
-            return .failure(NSError(domain: "NativeReadStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Base URL 必須為 http:// 或 https://"]))
+            return .failure(NSError(domain: "NativeReadStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "API 網址要以 http:// 或 https:// 開頭"]))
         }
         let keyCheck = validateApiKey(apiKey)
         guard keyCheck.ok else {
@@ -272,7 +287,7 @@ nonisolated enum NativeReadStore {
         }
         let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         if keyCheck.clean.isEmpty && !(isLocalEndpoint(cleanBase) && !cleanModel.isEmpty) {
-            return .failure(NSError(domain: "NativeReadStore", code: 3, userInfo: [NSLocalizedDescriptionKey: "請填寫有效的 API Key"]))
+            return .failure(NSError(domain: "NativeReadStore", code: 3, userInfo: [NSLocalizedDescriptionKey: "請填寫 API Key"]))
         }
 
         let payload: [String: Any] = [

@@ -1,6 +1,9 @@
 import * as pdfjsLib from './vendor/pdfjs/pdf.min.mjs';
 import { PROVIDER_PRESETS } from './providers.js';
 import {
+  getMaxParallelRequests, noteRateLimit, importRateLimits, parseRetryDelayMs, getRateLimitWaitMs, translateInParallel, tuneRequestBody, relaxRequestBody
+} from './tuning.js';
+import {
   shouldTranslatePdfText,
   protectInlineMath,
   restoreMathPlaceholders,
@@ -13,6 +16,9 @@ import {
 } from './pdf-layout.mjs';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdfjs/pdf.worker.min.mjs';
+
+const isAndroidShell = window.location.hostname === 'appassets.androidplatform.net';
+if (isAndroidShell) document.documentElement.classList.add('is-app-shell');
 
 // ============================================================
 // 1. Shared Configuration, Provider Presets & Typography Stacks
@@ -195,6 +201,11 @@ function isLocalEndpoint(baseUrl) {
   );
 }
 
+// Self-hosted servers often need no key, including ones elsewhere on the local network.
+function allowsEmptyApiKey(providerId, baseUrl) {
+  return ['custom', 'ollama', 'lmstudio'].includes(String(providerId || '').trim()) || isLocalEndpoint(baseUrl);
+}
+
 function isProfileSaved(providerId, profile) {
   if (!profile || typeof profile !== 'object') return false;
   if (sanitizeApiKey(profile.apiKey)) return true;
@@ -212,7 +223,7 @@ function isProfileReady(providerId, profile) {
   const model = String(profile.model || '').trim();
   const baseUrl = String(profile.baseUrl || '').trim();
   if (!model || !baseUrl) return false;
-  return Boolean(sanitizeApiKey(profile.apiKey)) || isLocalEndpoint(baseUrl);
+  return Boolean(sanitizeApiKey(profile.apiKey)) || allowsEmptyApiKey(providerId, baseUrl);
 }
 
 function normalizeProviderProfiles(rawProfiles, activeSettings = null) {
@@ -359,7 +370,7 @@ function formatApiError(errOrMsg, httpStatus = 0, errorCode = '') {
   }
   if (code === 'NO_MODEL') {
     return {
-      shortMsg: '未指定模型',
+      shortMsg: '未指定模型，請到設定選擇',
       detailMsg: trimmed || '請先選擇或填寫模型名稱。',
       rawMsg: trimmed,
       retryable: false,
@@ -404,8 +415,8 @@ function formatApiError(errOrMsg, httpStatus = 0, errorCode = '') {
     /high demand|overloaded|service unavailable|currently unavailable|capacity|try again later/i.test(lower)
   ) {
     return {
-      shortMsg: `模型忙碌 (${status || 503})，請重試或切換供應商`,
-      detailMsg: `供應商暫時過載 (${status || 503})：${trimmed}`,
+      shortMsg: `模型忙碌 (${status || 503})，請重試或切換服務商`,
+      detailMsg: `服務商暫時過載 (${status || 503})：${trimmed}`,
       rawMsg: trimmed,
       retryable: true,
       suggestSwitch: true
@@ -414,7 +425,7 @@ function formatApiError(errOrMsg, httpStatus = 0, errorCode = '') {
   if (status >= 500 || code === 'SERVER_ERROR' || status === 502 || status === 504) {
     return {
       shortMsg: `伺服器錯誤 (${status || 500})，可重試或切換`,
-      detailMsg: `供應商端暫時錯誤 (${status || 500})：${trimmed}`,
+      detailMsg: `服務商端暫時錯誤 (${status || 500})：${trimmed}`,
       rawMsg: trimmed,
       retryable: true,
       suggestSwitch: true
@@ -422,8 +433,8 @@ function formatApiError(errOrMsg, httpStatus = 0, errorCode = '') {
   }
   if (code === 'TIMEOUT' || /timeout|timed out|abort/i.test(lower)) {
     return {
-      shortMsg: '連線逾時，請重試或切換供應商',
-      detailMsg: trimmed || '模型回應逾時，請重試或改用備援供應商。',
+      shortMsg: '連線逾時，請重試或切換服務商',
+      detailMsg: trimmed || '模型回應逾時，請重試或改用備援服務商。',
       rawMsg: trimmed,
       retryable: true,
       suggestSwitch: true
@@ -483,6 +494,8 @@ function normalizeOpenAIEndpoint(baseUrl) {
   if (!cleanPath.endsWith('/chat/completions')) {
     if (/\/(v\d+|openai|compatible-mode\/v1|api\/paas\/v\d+|openai\/deployments\/[^/]+)$/i.test(cleanPath) || (isAzureOpenAIEndpoint(raw) && cleanPath && cleanPath !== '/')) {
       parsed.pathname = `${cleanPath}/chat/completions`;
+    } else if (isAzureOpenAIEndpoint(raw)) {
+      parsed.pathname = '/openai/v1/chat/completions';
     } else {
       parsed.pathname = `${cleanPath}/v1/chat/completions`;
     }
@@ -986,11 +999,14 @@ function scheduleScrubNrSyncHash() {
   }
 }
 
-function applyNrSyncToken(rawToken) {
-  if (!rawToken) return false;
+// Decoded #nr_sync settings waiting for the user's confirmation. Kept in memory only.
+let pendingNrSyncPatch = null;
+
+function parseNrSyncToken(rawToken) {
+  if (!rawToken) return null;
   try {
     const payload = decodeBase64UrlJson(decodeURIComponent(rawToken));
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
 
     const rawProviderId = String(payload.providerId || payload.p || '').trim();
     const hasEndpointFields = Boolean(
@@ -998,25 +1014,25 @@ function applyNrSyncToken(rawToken) {
     );
     const rawKey = payload.apiKey ?? payload.k;
     const hasExplicitKey = typeof rawKey === 'string';
-    if (!hasExplicitKey && hasEndpointFields) return false;
+    if (!hasExplicitKey && hasEndpointFields) return null;
 
     const providerId = rawProviderId
       ? (PROVIDER_PRESETS[rawProviderId] ? rawProviderId : 'custom')
       : 'gemini';
     const preset = PROVIDER_PRESETS[providerId] || PROVIDER_PRESETS.gemini;
     const rawProtocol = String(payload.protocol || payload.r || preset.protocol || 'gemini').trim().toLowerCase();
-    if (!['openai', 'gemini', 'anthropic'].includes(rawProtocol)) return false;
+    if (!['openai', 'gemini', 'anthropic'].includes(rawProtocol)) return null;
 
     const baseUrl = String(payload.baseUrl || payload.u || preset.baseUrl || '').trim();
     try {
       const parsedUrl = new URL(baseUrl);
-      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return false;
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return null;
     } catch (_) {
-      return false;
+      return null;
     }
 
     const keyCheck = validateApiKey(rawKey ?? '');
-    if (!keyCheck.ok) return false;
+    if (!keyCheck.ok) return null;
     const apiKey = keyCheck.cleanKey;
 
     const model = String(payload.model || payload.m || preset.defaultModel || '').trim();
@@ -1027,37 +1043,50 @@ function applyNrSyncToken(rawToken) {
     const thinkingEffort = ['fastest', 'balanced', 'deep'].includes(rawEffort) ? rawEffort : 'fastest';
     const rawTypo = String(payload.typographyMatch || payload.t || 'native').trim();
     const typographyMatch = ['native', 'system', 'preserve'].includes(rawTypo) ? rawTypo : 'native';
-    const syncedAt = Date.now();
 
-    const current = loadSettings();
-    const mergedProfiles = normalizeProviderProfiles(current.providerProfiles, {
-      providerId,
-      protocol: rawProtocol,
-      baseUrl,
-      apiKey,
-      model
-    });
-
-    saveSettings({
+    return {
       providerId,
       protocol: rawProtocol,
       baseUrl,
       apiKey,
       model,
-      providerProfiles: mergedProfiles,
       targetLang,
       customTargetLang,
       thinkingEffort,
-      typographyMatch,
-      syncedAt
-    });
-    dispatchPwaSyncEvent(syncedAt);
-
-    return true;
-  } catch (err) {
-    console.warn('[NativeRead] Failed to decode #nr_sync payload:', err);
-    return false;
+      typographyMatch
+    };
+  } catch (_) {
+    // The parse error can quote the decoded payload, so it is not logged
+    console.warn('[NativeRead] Failed to decode #nr_sync payload');
+    return null;
   }
+}
+
+function commitNrSyncPatch(patch) {
+  const syncedAt = Date.now();
+  saveSettings({
+    ...patch,
+    providerProfiles: normalizeProviderProfiles(loadSettings().providerProfiles, patch),
+    syncedAt
+  });
+  dispatchPwaSyncEvent(syncedAt);
+}
+
+function applyNrSyncToken(rawToken) {
+  const patch = parseNrSyncToken(rawToken);
+  if (!patch) return false;
+  commitNrSyncPatch(patch);
+  return true;
+}
+
+// Any page can link here, so a link may not silently replace credentials that are already saved
+function nrSyncNeedsConfirmation(patch) {
+  const current = loadSettings();
+  const profiles = normalizeProviderProfiles(current.providerProfiles, current);
+  if (Object.keys(profiles).length === 0) return false;
+  const cleanUrl = (url) => String(url || '').trim().replace(/\/+$/, '');
+  const saved = profiles[patch.providerId];
+  return !saved || saved.apiKey !== patch.apiKey || cleanUrl(saved.baseUrl) !== cleanUrl(patch.baseUrl);
 }
 
 function checkAndApplyNrSyncHash() {
@@ -1071,7 +1100,15 @@ function checkAndApplyNrSyncHash() {
   }
 
   try {
-    return applyNrSyncToken(token);
+    const patch = parseNrSyncToken(token);
+    if (!patch) return false;
+    if (nrSyncNeedsConfirmation(patch)) {
+      // Keep the first link while its dialog is open so the host cannot change under the user's finger
+      pendingNrSyncPatch = pendingNrSyncPatch || patch;
+      return false;
+    }
+    commitNrSyncPatch(patch);
+    return true;
   } finally {
     // Allow @run-at document-idle Userscript to read #nr_sync before scrubbing the hash
     scheduleScrubNrSyncHash();
@@ -1498,21 +1535,13 @@ function buildGeminiRequestBody(settings, messages) {
   return body;
 }
 
-function buildOpenAIRequestBody(settings, endpoint, messages, stream = true) {
-  const model = String(settings.model || '').trim();
-  const isReasoning = /^o[134](?:-|$)|deepseek-reasoner|^r1\b/i.test(model);
-  const body = {
-    model,
+function buildOpenAIRequestBody(settings, messages, stream = true) {
+  return tuneRequestBody(settings, {
+    model: String(settings.model || '').trim(),
     messages,
-    stream: Boolean(stream)
-  };
-  if (!isReasoning) {
-    body.temperature = Number(settings.temperature ?? 0.2);
-  }
-  if ((settings.thinkingEffort || 'fastest') === 'fastest' && /^qwen3/i.test(model) && /dashscope/i.test(endpoint)) {
-    body.enable_thinking = false;
-  }
-  return body;
+    stream: Boolean(stream),
+    temperature: Number(settings.temperature ?? 0.2)
+  });
 }
 
 function redactApiKeyText(msg, apiKey, settings = null) {
@@ -1538,11 +1567,33 @@ function redactApiKeyText(msg, apiKey, settings = null) {
   return out;
 }
 
-const MAX_CONCURRENT_PER_PROVIDER = 2;
 const providerConcurrencyState = new Map();
+const providerSlowedUntil = new Map(); // slot key -> time; one request at a time until then
+const PROVIDER_SLOWED_MS = 90000;
+const RATE_LIMITS_KEY = 'kct_rate_limits_v1';
+
+try {
+  importRateLimits(JSON.parse(localStorage.getItem(RATE_LIMITS_KEY) || '{}'));
+} catch (_) {}
+
+function noteProviderSlowed(settings, status) {
+  providerSlowedUntil.set(getProviderSlotKey(settings), Date.now() + PROVIDER_SLOWED_MS);
+  if (status !== 429) return;
+  try {
+    localStorage.setItem(RATE_LIMITS_KEY, JSON.stringify(noteRateLimit(settings.baseUrl)));
+  } catch (_) {}
+}
 
 function getProviderSlotKey(settings) {
   return `${settings?.providerId || 'custom'}|${settings?.protocol || 'openai'}|${String(settings?.baseUrl || '').trim()}`;
+}
+
+function isProviderSlowed(settings) {
+  return Date.now() < (providerSlowedUntil.get(getProviderSlotKey(settings)) || 0);
+}
+
+function getProviderLimit(settings) {
+  return isProviderSlowed(settings) ? 1 : getMaxParallelRequests(settings?.baseUrl);
 }
 
 async function acquireProviderSlot(settings, signal) {
@@ -1555,7 +1606,7 @@ async function acquireProviderSlot(settings, signal) {
   if (signal?.aborted) {
     throw new DOMException('The operation was aborted.', 'AbortError');
   }
-  if (entry.active >= MAX_CONCURRENT_PER_PROVIDER) {
+  while (entry.active >= getProviderLimit(settings)) {
     await new Promise((resolve, reject) => {
       let settled = false;
       const onAbort = () => {
@@ -1577,12 +1628,9 @@ async function acquireProviderSlot(settings, signal) {
   entry.active += 1;
   return () => {
     entry.active = Math.max(0, entry.active - 1);
-    const next = entry.waiters.shift();
-    if (next) {
-      next();
-    } else if (entry.active === 0) {
-      providerConcurrencyState.delete(key);
-    }
+    // Each woken request checks the limit again before it starts
+    const free = Math.max(0, getProviderLimit(settings) - entry.active);
+    for (const wake of entry.waiters.splice(0, free)) wake();
   };
 }
 
@@ -1652,27 +1700,9 @@ function isHardQuota429(status, bodyText) {
 const CONNECT_TIMEOUT_MS = 25000;
 const CHUNK_IDLE_TIMEOUT_MS = 28000;
 
-function parseRetryAfterMs(headerVal) {
-  if (!headerVal) return 0;
-  const num = Number(headerVal);
-  if (Number.isFinite(num) && num > 0) {
-    return Math.min(30000, Math.round(num * 1000));
-  }
-  const ts = Date.parse(headerVal);
-  if (Number.isFinite(ts)) {
-    const delta = ts - Date.now();
-    if (delta > 0) return Math.min(30000, delta);
-  }
-  return 0;
-}
-
 function computeMobileBackoffMs(status, attempt, retryAfterMs = 0) {
   if (retryAfterMs > 0) {
     return Math.min(30000, retryAfterMs + Math.round(Math.random() * 400));
-  }
-  if (status === 429) {
-    const base = Math.min(12000, 3000 * (2 ** Math.max(0, attempt - 1)));
-    return Math.round(base * (0.85 + Math.random() * 0.3));
   }
   if (status === 503 || status === 529) {
     const base = Math.min(8000, 1500 * (2 ** Math.max(0, attempt - 1)));
@@ -1749,13 +1779,13 @@ async function streamTranslateBatchWithCache(
   docTitle,
   onItem,
   signal,
-  { allowEchoRetry = true, allowFallback = true } = {}
+  { allowEchoRetry = true, allowFallback = true, allowMissingRetry = true } = {}
 ) {
-  if (!items || items.length === 0) return { fallbackUsed: null };
+  if (!items || items.length === 0) return { fallbackUsed: null, missing: [] };
 
   const cleanKey = sanitizeApiKey(settings.apiKey);
-  if (!cleanKey && !isLocalEndpoint(settings.baseUrl || '')) {
-    const err = new Error('請先在「⚙ 模型與 API 設定」填入 API Key（或從電腦端掃描 QR Code 同步）');
+  if (!cleanKey && !allowsEmptyApiKey(settings.providerId, settings.baseUrl)) {
+    const err = new Error('請先到「設定」填寫 API Key，或匯入電腦的同步連結');
     err.errorCode = 'NO_API_KEY';
     throw err;
   }
@@ -1766,7 +1796,7 @@ async function streamTranslateBatchWithCache(
     throw err;
   }
   if (!String(settings.model || '').trim()) {
-    const err = new Error('請先在「⚙ 模型與 API 設定」選擇模型（服務商已不再預設猜測的模型名稱）');
+    const err = new Error('還沒有選擇模型，請到「設定」選擇');
     err.errorCode = 'NO_MODEL';
     throw err;
   }
@@ -1787,7 +1817,7 @@ async function streamTranslateBatchWithCache(
     }
   }
 
-  if (uncachedItems.length === 0) return { fallbackUsed: null };
+  if (uncachedItems.length === 0) return { fallbackUsed: null, missing: [] };
 
   const releaseSlot = await acquireProviderSlot(settings, signal);
   const emittedIndices = new Set();
@@ -1807,12 +1837,16 @@ async function streamTranslateBatchWithCache(
     if (settings.protocol === 'gemini') {
       bodyObj = buildGeminiRequestBody(settings, messages);
     } else if (settings.protocol === 'anthropic') {
-      bodyObj = buildAnthropicMessagesBody(settings, messages, { stream: true, maxTokens: 32000 });
+      bodyObj = tuneRequestBody(
+        settings,
+        buildAnthropicMessagesBody(settings, messages, { stream: true, maxTokens: 32000 })
+      );
     } else {
-      bodyObj = buildOpenAIRequestBody(settings, endpoint, messages, true);
+      bodyObj = buildOpenAIRequestBody(settings, messages, true);
     }
 
-    const bodyJson = JSON.stringify(bodyObj);
+    let bodyJson = JSON.stringify(bodyObj);
+    let relaxTries = 0;
     const maxAttempts = 4;
     let response = null;
     let lastAttemptErr = null;
@@ -1867,13 +1901,28 @@ async function streamTranslateBatchWithCache(
         }
         linked.cleanup();
         const errText = await resp.text().catch(() => '');
+        if ((resp.status === 400 || resp.status === 422) && relaxTries < 4 && relaxRequestBody(settings, errText, bodyObj)) {
+          relaxTries += 1;
+          bodyJson = JSON.stringify(bodyObj);
+          attempt -= 1;
+          continue;
+        }
+        if ([429, 503, 529].includes(resp.status)) {
+          noteProviderSlowed(settings, resp.status);
+        }
         const httpErr = buildHttpError(resp.status, resp.statusText, errText, cleanKey, settings);
         lastAttemptErr = httpErr;
         if (!httpErr.retryable || attempt >= maxAttempts) {
           break;
         }
-        const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'));
-        const waitMs = computeMobileBackoffMs(resp.status, attempt, retryAfterMs);
+        const retryAfterMs = parseRetryDelayMs(resp.headers.get('retry-after'), errText);
+        const waitMs = resp.status === 429
+          ? getRateLimitWaitMs(attempt, retryAfterMs, allowFallback && Boolean(settings.fallbackProviderId))
+          : computeMobileBackoffMs(resp.status, attempt, retryAfterMs);
+        if (!waitMs) break;
+        if (resp.status === 429 && waitMs > 2000) {
+          setGlobalStatus('streaming', `已達請求上限，約 ${Math.round(waitMs / 1000)} 秒後繼續`);
+        }
         await sleepWithAbort(waitMs, signal);
       } catch (fetchErr) {
         linked.cleanup();
@@ -1905,20 +1954,21 @@ async function streamTranslateBatchWithCache(
       if (allowFallback && isFallbackEligibleMobileError(lastAttemptErr, signal)) {
         const fbSettings = resolveFallbackSettings(settings);
         if (fbSettings) {
-          await streamTranslateBatchWithCache(
+          const fbResult = await streamTranslateBatchWithCache(
             fbSettings,
             uncachedItems,
             docTitle,
             onItem,
             signal,
-            { allowEchoRetry, allowFallback: false }
+            { allowEchoRetry, allowFallback: false, allowMissingRetry }
           );
           return {
             fallbackUsed: {
               providerId: fbSettings.providerId,
               label: PROVIDER_PRESETS[fbSettings.providerId]?.label || fbSettings.providerId,
               model: fbSettings.model
-            }
+            },
+            missing: fbResult.missing
           };
         }
       }
@@ -2041,13 +2091,41 @@ async function streamTranslateBatchWithCache(
     releaseSlot();
   }
 
-  if (echoedItems.length > 0 && allowEchoRetry && !signal?.aborted) {
-    await streamTranslateBatchWithCache(settings, echoedItems, docTitle, onItem, signal, {
-      allowEchoRetry: false,
-      allowFallback
-    });
+  let missing = uncachedItems.filter((_, idx) => !emittedIndices.has(idx));
+  let fallbackUsed = null;
+  if (missing.length > 0 && allowMissingRetry && !signal?.aborted) {
+    const nothingReturned = emittedIndices.size === 0;
+    const requested = missing.length;
+    try {
+      const retry = await streamTranslateBatchWithCache(settings, missing, docTitle, onItem, signal, {
+        allowEchoRetry,
+        allowFallback,
+        allowMissingRetry: false
+      });
+      missing = retry.missing;
+      fallbackUsed = retry.fallbackUsed;
+    } catch (err) {
+      // Part of the batch already arrived: report the rest as missing so later batches still run
+      if (nothingReturned || signal?.aborted) throw err;
+    }
+    if (nothingReturned && missing.length === requested) {
+      const emptyErr = new Error('模型沒有回傳譯文，請重試或改用其他模型');
+      emptyErr.errorCode = 'EMPTY_RESPONSE';
+      emptyErr.retryable = true;
+      throw emptyErr;
+    }
   }
-  return { fallbackUsed: null };
+
+  if (echoedItems.length > 0 && allowEchoRetry && !signal?.aborted) {
+    const echoRetry = await streamTranslateBatchWithCache(settings, echoedItems, docTitle, onItem, signal, {
+      allowEchoRetry: false,
+      allowFallback,
+      allowMissingRetry: false
+    });
+    missing = missing.concat(echoRetry.missing);
+    fallbackUsed = fallbackUsed || echoRetry.fallbackUsed;
+  }
+  return { fallbackUsed, missing };
 }
 
 // ============================================================
@@ -2057,6 +2135,8 @@ const dom = {
   syncBanner: document.getElementById('syncBanner'),
   syncBannerText: document.getElementById('syncBannerText'),
   syncBannerClose: document.getElementById('syncBannerClose'),
+  syncConfirmDialog: document.getElementById('syncConfirmDialog'),
+  syncConfirmHost: document.getElementById('syncConfirmHost'),
 
   globalStatusBadge: document.getElementById('globalStatusBadge'),
   globalStatusText: document.getElementById('globalStatusText'),
@@ -2101,6 +2181,13 @@ const dom = {
   pdfRetryUrlBtn: document.getElementById('pdfRetryUrlBtn'),
   pdfErrorOpenFileBtn: document.getElementById('pdfErrorOpenFileBtn'),
   pdfOpenSourceBtn: document.getElementById('pdfOpenSourceBtn'),
+  pdfErrorUrlBtn: document.getElementById('pdfErrorUrlBtn'),
+  pdfErrorBackBtn: document.getElementById('pdfErrorBackBtn'),
+  pdfOpenDialog: document.getElementById('pdfOpenDialog'),
+  pdfDialogFileBtn: document.getElementById('pdfDialogFileBtn'),
+  pdfDialogUrlForm: document.getElementById('pdfDialogUrlForm'),
+  pdfDialogUrlInput: document.getElementById('pdfDialogUrlInput'),
+  pdfDialogCloseBtn: document.getElementById('pdfDialogCloseBtn'),
   pdfPagesContainer: document.getElementById('pdfPagesContainer'),
 
   // Web Tab
@@ -2115,6 +2202,7 @@ const dom = {
   webArticleCard: document.getElementById('webArticleCard'),
   webArticleSource: document.getElementById('webArticleSource'),
   webArticleProgress: document.getElementById('webArticleProgress'),
+  webArticleRetryBtn: document.getElementById('webArticleRetryBtn'),
   webArticleTitle: document.getElementById('webArticleTitle'),
   webArticleBody: document.getElementById('webArticleBody'),
 
@@ -2176,10 +2264,13 @@ const dom = {
 const state = {
   settings: loadSettings(),
   activeTab: 'pdf',
+  tabScroll: {},
+  pdfPosition: null,
   pdfMode: 'overlay',
   zoom: 1.0,
   baseFitScale: 1.0,
-  docLoadToken: 0,
+  pdfOpenToken: 0, // latest request to open a PDF
+  docLoadToken: 0, // document currently shown
   translationEpoch: 0,
 
   pdfDoc: null,
@@ -2208,19 +2299,35 @@ const state = {
   activeComparePara: null,
 
   webAbortController: null,
-  webFetchController: null
+  webFetchController: null,
+  pdfLoadController: null
 };
 
 // ============================================================
 // 6. Navigation, Banner & Global Status UI
 // ============================================================
-function showSyncBanner(message) {
+const BANNER_AUTO_HIDE_MS = 4000;
+let bannerTimer = null;
+
+// type: 'success' closes by itself; 'error' and 'notice' stay until the user closes them
+function showSyncBanner(message, type = 'success') {
+  clearTimeout(bannerTimer);
   dom.syncBannerText.textContent = message;
   dom.syncBanner.hidden = false;
+  if (type === 'success') {
+    bannerTimer = setTimeout(() => {
+      dom.syncBanner.hidden = true;
+    }, BANNER_AUTO_HIDE_MS);
+  }
 }
 
 function switchTab(tabId) {
   if (!dom.tabPanels[tabId]) return;
+  const prevTab = state.activeTab;
+  if (prevTab !== tabId) {
+    if (prevTab === 'pdf') capturePdfPosition();
+    state.tabScroll[prevTab] = window.scrollY;
+  }
   state.activeTab = tabId;
   for (const [id, panel] of Object.entries(dom.tabPanels)) {
     const active = id === tabId;
@@ -2229,8 +2336,14 @@ function switchTab(tabId) {
   }
   for (const btn of dom.navButtons) {
     btn.classList.toggle('is-active', btn.dataset.tab === tabId);
+    if (btn.dataset.tab === tabId) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
   }
   closeComparePopover();
+  // All panels share the window scroll. Restore it right away, before the observers see other pages.
+  if (prevTab !== tabId && !(tabId === 'pdf' && restorePdfPosition())) {
+    window.scrollTo({ top: state.tabScroll[tabId] || 0, behavior: 'instant' });
+  }
 }
 
 function setGlobalStatus(statusState, text, tooltip = '') {
@@ -2253,7 +2366,8 @@ function populateLanguageDropdowns() {
     for (const [id, info] of Object.entries(TARGET_LANGUAGES)) {
       const opt = document.createElement('option');
       opt.value = id;
-      opt.textContent = id === 'custom' && state.settings.customTargetLang
+      if (selectEl === dom.globalLangSelect) opt.textContent = info.shortLabel; // leaves room for the status text
+      else opt.textContent = id === 'custom' && state.settings.customTargetLang
         ? `自訂 (${state.settings.customTargetLang})`
         : info.label;
       selectEl.appendChild(opt);
@@ -2295,8 +2409,10 @@ function updatePdfStatusBadge() {
   let total = 0;
   let translated = 0;
   let active = 0;
+  let incomplete = false;
   for (const pageRec of state.pages.values()) {
     if (pageRec.translationInFlight) active += 1;
+    if (pageRec.incompleteRuns > 0 && pageRec.translatedEpoch !== state.translationEpoch) incomplete = true;
     for (const para of pageRec.translatableParagraphs || []) {
       total += 1;
       if (state.translations.has(para.key) || state.skippedEchoKeys.has(para.key)) translated += 1;
@@ -2304,6 +2420,8 @@ function updatePdfStatusBadge() {
   }
   if (active > 0) {
     setGlobalStatus('streaming', total > 0 ? `翻譯中 ${translated}/${total}` : '串流翻譯中...');
+  } else if (incomplete) {
+    setGlobalStatus('warn', `已譯 ${translated}/${total}`, '有段落沒有譯文，點一下重試');
   } else if (translated > 0) {
     const suffix = state.fallbackNotice ? `（${state.fallbackNotice}）` : '';
     setGlobalStatus('done', `已譯 ${translated} 段${suffix}`);
@@ -2321,7 +2439,7 @@ function setPdfMode(nextMode) {
   for (const btn of dom.pdfModeSegmented.querySelectorAll('.nr-seg-btn')) {
     const active = btn.dataset.mode === nextMode;
     btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
 
   if (nextMode === 'overlay') {
@@ -2508,23 +2626,28 @@ function toggleComparePopover(anchorEl, para, translatedText) {
   dom.comparePopover.hidden = false;
 }
 
-function buildPageBatches(items) {
-  const maxCount = Math.max(1, Number(state.settings?.batchSize || 18));
-  const maxChars = Math.max(800, Number(state.settings?.maxBatchChars || 5000));
-  const batches = [];
-  let current = [];
-  let chars = 0;
-  for (const item of items) {
-    if (current.length >= maxCount || (current.length > 0 && chars + item.text.length > maxChars)) {
-      batches.push(current);
-      current = [];
-      chars = 0;
-    }
-    current.push(item);
-    chars += item.text.length;
-  }
-  if (current.length > 0) batches.push(current);
-  return batches;
+function translateItemsInParallel(items, runBatch) {
+  return translateInParallel(items, runBatch, {
+    baseUrl: state.settings?.baseUrl,
+    getLimit: () => getProviderLimit(state.settings),
+    isSlowed: () => isProviderSlowed(state.settings),
+    maxCount: Math.max(1, Number(state.settings?.batchSize || 18)),
+    maxChars: Math.max(800, Number(state.settings?.maxBatchChars || 5000))
+  });
+}
+
+// A page whose translation keeps coming back incomplete is requested at most this many times,
+// so scrolling past it does not bill the user again and again.
+const MAX_INCOMPLETE_PAGE_RUNS = 2;
+
+function isParagraphSettled(key) {
+  return state.translations.has(key) || state.skippedEchoKeys.has(key);
+}
+
+function showIncompletePageStatus(pageRec) {
+  const total = pageRec.translatableParagraphs.length;
+  const done = pageRec.translatableParagraphs.filter((para) => isParagraphSettled(para.key)).length;
+  pageRec.splitStatusEl.textContent = `已完成 ${done} / ${total} 段`;
 }
 
 async function translatePageParagraphs(pageRec, epoch) {
@@ -2595,6 +2718,11 @@ async function translatePageParagraphs(pageRec, epoch) {
     updatePdfStatusBadge();
     return;
   }
+  if (pageRec.incompleteRuns >= MAX_INCOMPLETE_PAGE_RUNS) {
+    showIncompletePageStatus(pageRec);
+    updatePdfStatusBadge();
+    return;
+  }
 
   const runSeq = (pageRec.translationRunSeq || 0) + 1;
   pageRec.translationRunSeq = runSeq;
@@ -2660,9 +2788,8 @@ async function translatePageParagraphs(pageRec, epoch) {
   };
 
   try {
-    const batches = buildPageBatches(toRequest);
-    for (const batch of batches) {
-      if (epoch !== state.translationEpoch) return;
+    await translateItemsInParallel(toRequest, async (batch) => {
+      if (epoch !== state.translationEpoch) return false;
       const res = await streamTranslateBatchWithCache(
         state.settings,
         batch,
@@ -2673,12 +2800,25 @@ async function translatePageParagraphs(pageRec, epoch) {
       if (res?.fallbackUsed?.label) {
         state.fallbackNotice = `已改用備援 ${res.fallbackUsed.label}`;
       }
-    }
+      return true;
+    });
     if (epoch === state.translationEpoch) {
-      pageRec.translatedEpoch = epoch;
+      if (toRequest.every((item) => isParagraphSettled(reqKeyToParaKey.get(item.key)))) {
+        pageRec.incompleteRuns = 0;
+        pageRec.translatedEpoch = epoch;
+      } else {
+        pageRec.incompleteRuns += 1;
+        showIncompletePageStatus(pageRec);
+      }
     }
   } catch (err) {
     if (controller.signal.aborted || epoch !== state.translationEpoch) return;
+    if (err?.errorCode === 'EMPTY_RESPONSE') {
+      pageRec.incompleteRuns += 1;
+      showIncompletePageStatus(pageRec);
+      // Only the rest of a partly translated page came back empty: offer a retry, not an error
+      if (pageRec.translatableParagraphs.some((para) => isParagraphSettled(para.key))) return;
+    }
     const fmt = formatApiError(err, err?.httpStatus, err?.errorCode);
     state.lastError = fmt.shortMsg;
     state.lastErrorDetail = fmt.detailMsg;
@@ -2730,6 +2870,23 @@ function syncCurrentPageFromViewport() {
   state.currentPage = bestPage;
   dom.pdfPageIndicator.hidden = false;
   dom.pdfPageIndicator.textContent = `${bestPage} / ${state.numPages}`;
+}
+
+// Stored as page plus position within it, because page heights change on zoom and rotation
+function capturePdfPosition() {
+  if (!state.pdfDoc || dom.pdfPagesContainer.hidden) return;
+  syncCurrentPageFromViewport();
+  const rect = state.pages.get(state.currentPage)?.rowEl.getBoundingClientRect();
+  if (rect?.height) state.pdfPosition = { page: state.currentPage, ratio: -rect.top / rect.height };
+}
+
+function restorePdfPosition() {
+  if (dom.pdfPagesContainer.hidden || !state.pdfPosition) return false;
+  const rect = state.pages.get(state.pdfPosition.page)?.rowEl.getBoundingClientRect();
+  if (!rect?.height) return false;
+  window.scrollTo({ top: window.scrollY + rect.top + state.pdfPosition.ratio * rect.height, behavior: 'instant' });
+  syncCurrentPageFromViewport();
+  return true;
 }
 
 async function renderAndTranslatePage(pageNum, { forceCanvas = false } = {}) {
@@ -2943,6 +3100,7 @@ function buildPdfPageShells(numPages, defaultWidth, defaultHeight) {
       splitElById: new Map(),
       translatedEpoch: -1,
       translationInFlight: false,
+      incompleteRuns: 0,
       isVisible: false
     });
   }
@@ -3006,55 +3164,72 @@ function hasPdfMagicHeader(uint8) {
 }
 
 async function openPdfFromArrayBuffer(arrayBuffer, { title, sourceUrl = '' }) {
-  const loadToken = ++state.docLoadToken;
-  state.translationEpoch += 1;
-  for (const c of state.activeAbortControllers) c.abort();
-  state.activeAbortControllers.clear();
+  const openToken = ++state.pdfOpenToken;
+  const docTitle = title || 'PDF Document';
   closeComparePopover();
-
-  if (state.pdfDoc) {
-    try {
-      await state.pdfDoc.destroy();
-    } catch (_) {}
-    state.pdfDoc = null;
-  }
-
-  state.pages.clear();
-  dom.pdfPagesContainer.replaceChildren();
-  state.translations.clear();
-  state.mathPlaceholdersByKey.clear();
-  state.skippedEchoKeys.clear();
-  state.cachedKeys.clear();
-  state.lastError = '';
-  state.lastErrorCode = '';
-  state.lastErrorDetail = '';
-  state.fallbackNotice = '';
-  state.currentPage = 1;
-  state.docTitle = title || 'PDF Document';
-  state.sourceUrl = sourceUrl;
 
   showPdfStage('loading');
   dom.pdfLoadingTitle.textContent = '正在解析 PDF 文件...';
-  dom.pdfLoadingSub.textContent = state.docTitle;
+  dom.pdfLoadingSub.textContent = docTitle;
 
+  let pdfDoc = null;
   try {
     const bytes = new Uint8Array(arrayBuffer);
     if (!hasPdfMagicHeader(bytes)) {
       throw new Error('所載入的資料不是有效的 PDF 檔案。');
     }
 
-    const loadingTask = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
-    const pdfDoc = await loadingTask.promise;
-    if (loadToken !== state.docLoadToken) {
+    const loadingTask = pdfjsLib.getDocument({
+      data: bytes,
+      isEvalSupported: false,
+      // Fetched only when a PDF needs them, then kept by the service worker.
+      cMapUrl: new URL('./vendor/pdfjs/cmaps/', document.baseURI).href,
+      cMapPacked: true,
+      standardFontDataUrl: new URL('./vendor/pdfjs/standard_fonts/', document.baseURI).href
+    });
+    let passwordCancelled = false;
+    loadingTask.onPassword = (submit, reason) => {
+      const wrong = reason === pdfjsLib.PasswordResponses?.INCORRECT_PASSWORD;
+      const password = window.prompt(wrong ? '密碼不正確，請再輸入一次' : '這份 PDF 有密碼保護，請輸入密碼');
+      if (password === null) {
+        passwordCancelled = true;
+        void loadingTask.destroy();
+      } else {
+        submit(password);
+      }
+    };
+    pdfDoc = await loadingTask.promise.catch((err) => {
+      if (passwordCancelled) throw Object.assign(new Error('需要密碼'), { name: 'PasswordException' });
+      throw err;
+    });
+    const firstPage = await pdfDoc.getPage(1);
+    if (openToken !== state.pdfOpenToken) {
       pdfDoc.destroy().catch(() => {});
       return;
     }
 
+    // The new document is readable: only now drop the one that was open
+    const previousDoc = state.pdfDoc;
+    state.docLoadToken += 1;
+    state.translationEpoch += 1;
+    abortAllActiveRequests();
     state.pdfDoc = pdfDoc;
     state.numPages = pdfDoc.numPages;
+    previousDoc?.destroy().catch(() => {});
 
-    const firstPage = await pdfDoc.getPage(1);
-    if (loadToken !== state.docLoadToken) return;
+    state.translations.clear();
+    state.mathPlaceholdersByKey.clear();
+    state.skippedEchoKeys.clear();
+    state.cachedKeys.clear();
+    state.lastError = '';
+    state.lastErrorCode = '';
+    state.lastErrorDetail = '';
+    state.fallbackNotice = '';
+    state.currentPage = 1;
+    state.pdfPosition = null;
+    state.tabScroll.pdf = 0;
+    state.docTitle = docTitle;
+    state.sourceUrl = sourceUrl;
 
     const baseViewport = firstPage.getViewport({ scale: 1.0 });
     state.defaultPageWidth = baseViewport.width;
@@ -3073,8 +3248,12 @@ async function openPdfFromArrayBuffer(arrayBuffer, { title, sourceUrl = '' }) {
     updatePdfStatusBadge();
     setupPdfObservers();
   } catch (err) {
-    if (loadToken !== state.docLoadToken) return;
-    showPdfError('無法解析此 PDF 文件', err?.message || 'PDF 檔案可能已損毀或受密碼保護。', Boolean(sourceUrl));
+    if (pdfDoc && pdfDoc !== state.pdfDoc) pdfDoc.destroy().catch(() => {});
+    if (openToken !== state.pdfOpenToken) return;
+    const detail = err?.name === 'PasswordException'
+      ? '這份 PDF 有密碼保護，需要正確的密碼才能開啟。'
+      : '檔案可能已損毀、不完整，或不是有效的 PDF。';
+    showPdfError('無法開啟這份 PDF', detail, Boolean(sourceUrl));
   }
 }
 
@@ -3171,9 +3350,32 @@ function showPdfError(title, detail, canRetry, openUrl = '') {
   if (dom.pdfOpenSourceBtn) {
     dom.pdfOpenSourceBtn.hidden = !safeOpenUrl;
   }
+  dom.pdfErrorBackBtn.hidden = !state.pdfDoc;
+}
+
+async function readResponseBytes(res, onProgress) {
+  if (!res.body?.getReader) return res.arrayBuffer();
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    onProgress();
+    chunks.push(value);
+    size += value.length;
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes.buffer;
 }
 
 async function loadPdfFromUrl(rawUrl) {
+  dom.pdfDialogUrlInput.value = String(rawUrl || '').trim();
   let parsed;
   try {
     parsed = new URL(String(rawUrl || '').trim());
@@ -3191,38 +3393,47 @@ async function loadPdfFromUrl(rawUrl) {
   const gdriveId = extractGoogleDriveFileId(originalUrl);
   const fetchUrl = resolveAssociatedPdfUrl(originalUrl) || resolvePdfSourceUrl(originalUrl);
 
+  capturePdfPosition();
   state.sourceUrl = originalUrl;
   showPdfStage('loading');
   dom.pdfLoadingTitle.textContent = '正在下載 PDF 文件...';
   dom.pdfLoadingSub.textContent = originalUrl;
 
+  state.pdfLoadController?.abort();
   const controller = new AbortController();
-  state.activeAbortControllers.add(controller);
+  state.pdfLoadController = controller;
   let timedOut = false;
-  const timerId = setTimeout(() => {
-    timedOut = true;
-    try {
+  let timerId = 0;
+  // Only a download that has stopped is given up, not a slow one
+  const restartIdleTimer = () => {
+    clearTimeout(timerId);
+    timerId = setTimeout(() => {
+      timedOut = true;
       controller.abort();
-    } catch (_) {}
-  }, PDF_FETCH_TIMEOUT_MS);
+    }, PDF_FETCH_TIMEOUT_MS);
+  };
+  restartIdleTimer();
 
   let buf;
   try {
-    const res = await fetch(fetchUrl, { signal: controller.signal });
+    // The Android app downloads for us, so other sites' CORS rules do not apply (MainActivity.kt)
+    const res = await fetch(isAndroidShell && parsed.origin !== location.origin ? `/remote-pdf?u=${encodeURIComponent(fetchUrl)}` : fetchUrl, {
+      signal: controller.signal
+    });
     if (!res.ok) {
       const httpErr = new Error(`HTTP ${res.status}`);
       httpErr.httpStatus = res.status;
       throw httpErr;
     }
-    buf = await res.arrayBuffer();
+    buf = await readResponseBytes(res, restartIdleTimer);
   } catch (err) {
     if (controller.signal.aborted && !timedOut) {
       return;
     }
     if (timedOut) {
       showPdfError(
-        '下載 PDF 逾時（超過 15 秒）',
-        '伺服器回應過慢或檔案較大導致下載逾時。\n請點擊「重試網址」，或點擊「在新分頁開啟 PDF」將檔案下載至裝置後，再選擇本機 PDF 檔案。',
+        '下載 PDF 時連線中斷',
+        '超過 15 秒沒有收到資料。\n請點擊「重試」，或點擊「在新分頁開啟 PDF」將檔案下載至裝置後，再選擇本機 PDF 檔案。',
         true,
         originalUrl
       );
@@ -3231,14 +3442,14 @@ async function loadPdfFromUrl(rawUrl) {
     const reason = err?.httpStatus ? `伺服器回應 HTTP ${err.httpStatus}` : '受網站 CORS 跨域限制或網路連線中斷影響';
     showPdfError(
       '無法直接從此網址下載 PDF',
-      `${reason}，瀏覽器無法直接讀取此檔案。\n請點擊下方「在新分頁開啟 PDF」，將 PDF 下載至手機或電腦後，再點擊「改選本機 PDF 檔案」即可進行原位翻譯。`,
+      `${reason}，瀏覽器無法直接讀取此檔案。\n請點擊下方「在新分頁開啟 PDF」，將 PDF 下載至手機或電腦後，再點擊「選擇檔案」即可進行原位翻譯。`,
       true,
       originalUrl
     );
     return;
   } finally {
     clearTimeout(timerId);
-    state.activeAbortControllers.delete(controller);
+    if (state.pdfLoadController === controller) state.pdfLoadController = null;
   }
 
   if (controller.signal.aborted && !timedOut) {
@@ -3283,6 +3494,10 @@ async function loadPdfFromUrl(rawUrl) {
 
 async function loadPdfFromFile(file) {
   if (!file) return;
+  state.pdfLoadController?.abort();
+  state.pdfLoadController = null;
+  dom.pdfDialogUrlInput.value = '';
+  capturePdfPosition();
   showPdfStage('loading');
   dom.pdfLoadingTitle.textContent = '正在讀取手機 PDF 檔案...';
   dom.pdfLoadingSub.textContent = file.name;
@@ -3301,6 +3516,15 @@ function stepPdfZoom(dir) {
   applyPdfZoom(ZOOM_STEPS[nextIdx]);
 }
 
+// A hidden panel reports an all-zero rect and may still carry an old isVisible flag. Its pages are
+// picked up by the IntersectionObserver once the PDF tab is shown again.
+function isPageNearViewport(pageRec) {
+  if (state.activeTab !== 'pdf') return false;
+  const rect = pageRec.rowEl.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return false;
+  return pageRec.isVisible || (rect.bottom >= -500 && rect.top <= (window.innerHeight || 800) + 500);
+}
+
 function applyPdfZoom(nextZoom) {
   state.zoom = nextZoom;
   dom.pdfZoomResetBtn.textContent = `${Math.round(state.zoom * 100)}%`;
@@ -3309,13 +3533,10 @@ function applyPdfZoom(nextZoom) {
   closeComparePopover();
   if (!state.pdfDoc) return;
   const nextScale = state.baseFitScale * state.zoom;
-  const vh = window.innerHeight || 800;
   for (const pageRec of state.pages.values()) {
     pageRec.sheetEl.style.width = `${Math.round(state.defaultPageWidth * nextScale)}px`;
     pageRec.sheetEl.style.height = `${Math.round(state.defaultPageHeight * nextScale)}px`;
-    const rect = pageRec.rowEl.getBoundingClientRect();
-    const nearViewport = pageRec.isVisible || (rect.bottom >= -500 && rect.top <= vh + 500);
-    if (nearViewport) {
+    if (isPageNearViewport(pageRec)) {
       renderAndTranslatePage(pageRec.pageNum, { forceCanvas: true });
     } else {
       pageRec.canvasEl.width = 0;
@@ -3362,15 +3583,14 @@ function resetAndRetranslatePdf() {
     pageRec.overlayById.clear();
     pageRec.splitBody.replaceChildren();
     pageRec.splitElById.clear();
-    if (pageRec.splitStatusEl) pageRec.splitStatusEl.textContent = '重新翻譯中...';
+    pageRec.incompleteRuns = 0;
+    if (pageRec.splitStatusEl) pageRec.splitStatusEl.textContent = '等待捲動至此頁...';
   }
   updatePdfStatusBadge();
 
-  const vh = window.innerHeight || 800;
   for (const pageRec of state.pages.values()) {
-    const rect = pageRec.rowEl.getBoundingClientRect();
-    const nearViewport = pageRec.isVisible || (rect.bottom >= -500 && rect.top <= vh + 500);
-    if (nearViewport) {
+    if (isPageNearViewport(pageRec)) {
+      if (pageRec.splitStatusEl) pageRec.splitStatusEl.textContent = '重新翻譯中...';
       renderAndTranslatePage(pageRec.pageNum, { forceCanvas: false });
     }
   }
@@ -3382,12 +3602,10 @@ function resumePdfAfterProviderSwitch() {
   state.lastErrorCode = '';
   state.lastErrorDetail = '';
   state.fallbackNotice = '';
+  for (const pageRec of state.pages.values()) pageRec.incompleteRuns = 0;
   updatePdfStatusBadge();
-  const vh = window.innerHeight || 800;
   for (const pageRec of state.pages.values()) {
-    const rect = pageRec.rowEl.getBoundingClientRect();
-    const nearViewport = pageRec.isVisible || (rect.bottom >= -500 && rect.top <= vh + 500);
-    if (nearViewport && pageRec.translatedEpoch !== state.translationEpoch) {
+    if (isPageNearViewport(pageRec) && pageRec.translatedEpoch !== state.translationEpoch) {
       renderAndTranslatePage(pageRec.pageNum, { forceCanvas: false });
     }
   }
@@ -3408,23 +3626,30 @@ function sanitizeSafeHttpUrl(rawUrl) {
   return '';
 }
 
+// "(target)" of a Markdown link or image, allowing one level of nested parentheses
+const MD_TARGET = String.raw`\((?:[^()\n]|\([^()\n]*\))*\)`;
+const MD_LINKED_IMAGE_RE = new RegExp(String.raw`\[\s*!\[[^\]]*\]${MD_TARGET}\s*\]${MD_TARGET}`, 'g');
+const MD_IMAGE_RE = new RegExp(String.raw`!\[[^\]]*\]${MD_TARGET}`, 'g');
+const MD_LINK_RE = new RegExp(String.raw`\[[^\]\n]*\]${MD_TARGET}`, 'g');
+const MD_SKIP_LINK_RE = new RegExp(String.raw`^\[?\s*skip\s+to\s+(?:main\s+)?content\s*\]?(?:${MD_TARGET})?$`, 'i');
+
 function stripMarkdownImages(line) {
   return String(line || '')
-    .replace(/\[\s*!\[[^\]]*\]\([^)\n]*\)\s*\]\([^)\n]*\)/g, '')
-    .replace(/!\[[^\]]*\]\([^)\n]*\)/g, '');
+    .replace(MD_LINKED_IMAGE_RE, '')
+    .replace(MD_IMAGE_RE, '');
 }
 
 function isNoiseReaderLine(rawTrimmed) {
   const s = String(rawTrimmed || '').trim();
   if (!s || /^[\s\u200B-\u200D\uFEFF]+$/.test(s)) return true;
   if (/^[-*_=]{3,}$/.test(s)) return true;
-  if (/^\[?\s*skip\s+to\s+(?:main\s+)?content\s*\]?(?:\([^)\n]*\))?$/i.test(s)) return true;
+  if (MD_SKIP_LINK_RE.test(s)) return true;
   if (/^(?:more_horiz|more_vert|menu|close|search|expand_more|expand_less|chevron_right|chevron_left|arrow_forward|arrow_back|keyboard_arrow_down|account_circle|notifications)$/i.test(s)) {
     return true;
   }
-  const links = s.match(/\[[^\]\n]*\]\([^)\n]*\)/g) || [];
+  const links = s.match(MD_LINK_RE) || [];
   if (links.length >= 2) {
-    const remainder = s.replace(/\[[^\]\n]*\]\([^)\n]*\)/g, '').replace(/[|/·•,;:\-—–\s]+/g, '');
+    const remainder = s.replace(MD_LINK_RE, '').replace(/[|/·•,;:\-—–\s]+/g, '');
     if (!remainder) return true;
   }
   return false;
@@ -3442,7 +3667,7 @@ function extractMarkdownInlineTokens(rawText) {
     return `[[${id}]]`;
   });
 
-  out = out.replace(/\[([^\]\n]+)\]\(([^)\n]+)\)/g, (_m, label, rawUrl) => {
+  out = out.replace(/\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g, (_m, label, rawUrl) => {
     const cleanLabel = String(label || '').trim();
     if (!cleanLabel) return '';
     const href = sanitizeSafeHttpUrl(rawUrl);
@@ -3552,7 +3777,9 @@ function renderInlineTokensIntoElement(container, text, tokens = null) {
   }
 }
 
-function parseMarkdownOrTextBlocks(rawText, fallbackTitle = '外文文章翻譯') {
+// fromReader: the text is r.jina.ai output, which starts with "Title:", "URL Source:" and similar
+// lines before "Markdown Content:". The same words in pasted text or in the article are content.
+function parseMarkdownOrTextBlocks(rawText, fallbackTitle = '外文文章翻譯', { fromReader = false } = {}) {
   const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
   let title = fallbackTitle;
   let titleTokens = null;
@@ -3563,6 +3790,8 @@ function parseMarkdownOrTextBlocks(rawText, fallbackTitle = '外文文章翻譯'
   let inCode = false;
   let codeLines = [];
   let paraLines = [];
+  let inReaderHeader = fromReader;
+  const hasContentMarker = lines.some((line) => /^Markdown Content:/i.test(line.trim()));
 
   const pushSemanticBlock = (kind, rawBody) => {
     const cleanBody = stripMarkdownImages(rawBody).replace(/\s+/g, ' ').trim();
@@ -3572,7 +3801,8 @@ function parseMarkdownOrTextBlocks(rawText, fallbackTitle = '外文文章翻譯'
     if (plainCheck.length < 2) return;
     const key = hashText(`${kind}:${text}`);
     if (key === lastBlockKey) return;
-    if (plainCheck.length < 60 && !/[.?!。？！]/.test(plainCheck)) {
+    // Headings and list items legitimately repeat (e.g. "Parameters" in API references)
+    if (kind !== 'heading' && kind !== 'li' && plainCheck.length < 60 && !/[.?!。？！]/.test(plainCheck)) {
       if (seenShortText.has(key)) return;
       seenShortText.add(key);
     }
@@ -3589,6 +3819,26 @@ function parseMarkdownOrTextBlocks(rawText, fallbackTitle = '外文文章翻譯'
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
+    if (inReaderHeader) {
+      if (/^Title:\s+/i.test(trimmed) && !hasExplicitTitle) {
+        const rawTitle = stripMarkdownImages(trimmed.replace(/^Title:\s+/i, '')).trim();
+        if (rawTitle) {
+          const tokTitle = extractMarkdownInlineTokens(rawTitle);
+          title = tokTitle.text || rawTitle;
+          titleTokens = tokTitle.tokens;
+          hasExplicitTitle = true;
+        }
+        continue;
+      }
+      if (/^Markdown Content:/i.test(trimmed)) {
+        inReaderHeader = false;
+        continue;
+      }
+      if (!trimmed || hasContentMarker || /^(?:URL Source|Final URL|Target URL|Published Time|Warning):/i.test(trimmed)) {
+        continue;
+      }
+      inReaderHeader = false;
+    }
     if (trimmed.startsWith('```')) {
       if (inCode) {
         blocks.push({ kind: 'code', text: codeLines.join('\n') });
@@ -3608,20 +3858,6 @@ function parseMarkdownOrTextBlocks(rawText, fallbackTitle = '外文文章翻譯'
       flushPara();
       continue;
     }
-    if (/^Title:\s+/i.test(trimmed) && !hasExplicitTitle) {
-      const rawTitle = stripMarkdownImages(trimmed.replace(/^Title:\s+/i, '')).trim();
-      if (rawTitle) {
-        const tokTitle = extractMarkdownInlineTokens(rawTitle);
-        title = tokTitle.text || rawTitle;
-        titleTokens = tokTitle.tokens;
-        hasExplicitTitle = true;
-      }
-      continue;
-    }
-    if (/^(?:URL Source|Final URL|Target URL|Markdown Content|Published Time|Warning):/i.test(trimmed)) {
-      continue;
-    }
-
     const noImgLine = stripMarkdownImages(trimmed).trim();
     if (!noImgLine || isNoiseReaderLine(noImgLine)) {
       continue;
@@ -3729,7 +3965,7 @@ async function fetchReadableArticleFromUrl(targetUrl, signal = null) {
       if (jinaRes.ok) {
         const txt = await jinaRes.text();
         if (txt && txt.trim().length > 80) {
-          return parseMarkdownOrTextBlocks(txt, parsedUrl.hostname);
+          return parseMarkdownOrTextBlocks(txt, parsedUrl.hostname, { fromReader: true });
         }
       }
     } catch (err) {
@@ -3764,9 +4000,9 @@ async function fetchReadableArticleFromUrl(targetUrl, signal = null) {
     }
     if (node.parentElement?.closest('li, blockquote, p')) continue;
     const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
-    if (txt.length < 8 || seenTexts.has(txt)) continue;
-    seenTexts.add(txt);
     const isH = /^H[1-4]$/.test(node.tagName);
+    if (txt.length < 8 || (!isH && node.tagName !== 'LI' && seenTexts.has(txt))) continue;
+    seenTexts.add(txt);
     const kind = isH
       ? 'heading'
       : node.tagName === 'LI'
@@ -3795,6 +4031,8 @@ async function renderAndStreamWebArticle({ title, titleTokens = null, sourceLabe
   state.webAbortController = controller;
 
   dom.webArticleCard.hidden = false;
+  dom.webArticleRetryBtn.hidden = true;
+  dom.webArticleProgress.title = '';
   dom.webArticleSource.textContent = sourceLabel || 'Reader';
   dom.webArticleTitle.replaceChildren();
   const titleOrigSpan = document.createElement('span');
@@ -3840,7 +4078,7 @@ async function renderAndStreamWebArticle({ title, titleTokens = null, sourceLabe
     renderInlineTokensIntoElement(origSpan, blk.text, blk.tokens || null);
 
     const transSpan = document.createElement('div');
-    transSpan.className = 'nr-web-trans';
+    transSpan.className = 'nr-web-trans is-untranslated';
     renderInlineTokensIntoElement(transSpan, blk.text, blk.tokens || null);
 
     wrap.append(origSpan, transSpan);
@@ -3857,6 +4095,7 @@ async function renderAndStreamWebArticle({ title, titleTokens = null, sourceLabe
 
   if (translatableItems.length === 0) {
     dom.webArticleProgress.textContent = '無需翻譯';
+    setGlobalStatus('done', '無需翻譯');
     return;
   }
 
@@ -3868,6 +4107,7 @@ async function renderAndStreamWebArticle({ title, titleTokens = null, sourceLabe
     const targets = transNodesByKey.get(key) || [];
     for (const target of targets) {
       renderInlineTokensIntoElement(target.node, zh, target.tokens);
+      target.node.classList.remove('is-untranslated');
     }
     doneCount += 1;
     dom.webArticleProgress.textContent = doneCount >= translatableItems.length
@@ -3880,14 +4120,21 @@ async function renderAndStreamWebArticle({ title, titleTokens = null, sourceLabe
   };
 
   try {
-    const batches = buildPageBatches(translatableItems);
     let fallbackLabel = '';
-    for (const batch of batches) {
-      if (controller.signal.aborted) return;
+    await translateItemsInParallel(translatableItems, async (batch) => {
+      if (controller.signal.aborted) return false;
       const res = await streamTranslateBatchWithCache(state.settings, batch, title, onItem, controller.signal);
       if (res?.fallbackUsed?.label) {
         fallbackLabel = res.fallbackUsed.label;
       }
+      return true;
+    });
+    if (controller.signal.aborted) return;
+    if (doneCount < translatableItems.length) {
+      dom.webArticleProgress.textContent = `已完成 ${doneCount} / ${translatableItems.length} 段`;
+      dom.webArticleRetryBtn.hidden = false;
+      setGlobalStatus('warn', `已譯 ${doneCount}/${translatableItems.length}`, '有段落沒有譯文，點一下重試');
+      return;
     }
     const suffix = fallbackLabel ? `（已改用備援 ${fallbackLabel}）` : '';
     setGlobalStatus('done', `已完成 ${doneCount} 段${suffix}`);
@@ -3896,7 +4143,18 @@ async function renderAndStreamWebArticle({ title, titleTokens = null, sourceLabe
     const fmt = formatApiError(err, err?.httpStatus, err?.errorCode);
     dom.webArticleProgress.textContent = fmt.shortMsg;
     dom.webArticleProgress.title = fmt.detailMsg;
+    dom.webArticleRetryBtn.hidden = false;
     setGlobalStatus('error', fmt.shortMsg, fmt.detailMsg);
+  }
+}
+
+function retryIncompleteTranslation() {
+  if (state.currentWebArticle && (state.activeTab === 'web' || !state.pdfDoc)) {
+    switchTab('web');
+    renderAndStreamWebArticle(state.currentWebArticle);
+  } else if (state.pdfDoc) {
+    switchTab('pdf');
+    resumePdfAfterProviderSwitch();
   }
 }
 
@@ -3956,14 +4214,14 @@ function renderQuickSetupCard() {
     dom.quickSetupCard.hidden = ready;
     if (!ready && dom.quickSetupDesc) {
       dom.quickSetupDesc.textContent = isStandalonePwa()
-        ? '偵測到獨立主畫面 App 尚未設定金鑰（主畫面 App 與瀏覽器的本機儲存空間彼此獨立）。請先點瀏覽器內的「複製同步連結」，再點下方「從剪貼簿匯入」或貼上即可立即使用！'
-        : '請用手機相機掃描電腦端「手機同步」QR Code，或貼上同步連結／手動填寫 API 金鑰，即可開始翻譯 PDF 與網頁。';
+        ? '主畫面上的 NativeRead 和瀏覽器不共用資料。請先在瀏覽器裡按「複製同步連結」，再回來按「從剪貼簿匯入」。'
+        : '在電腦版 NativeRead 的「手機同步」產生 QR Code，用手機相機掃描；或把同步連結貼在這裡。';
     }
   }
   if (!ready) {
-    setGlobalStatus('warn', '未設定金鑰', '點擊前往設定或匯入同步連結');
+    setGlobalStatus('warn', '未設定', '點擊前往設定或匯入同步連結');
   } else if (dom.globalStatusBadge?.dataset.state === 'warn') {
-    setGlobalStatus('idle', '就緒');
+    updatePdfStatusBadge();
   }
 }
 
@@ -3971,9 +4229,11 @@ function applyMobileBrowserHighlights() {
   const env = detectMobileBrowserEnv();
   if (dom.cardChromeGuide) {
     dom.cardChromeGuide.classList.toggle('is-recommended', env === 'android-chrome' || env === 'ios-chrome');
+    if (env === 'android-chrome' || env === 'ios-chrome') dom.cardChromeGuide.open = true;
   }
   if (dom.cardSafariGuide) {
     dom.cardSafariGuide.classList.toggle('is-recommended', env === 'ios-safari');
+    if (env === 'ios-safari') dom.cardSafariGuide.open = true;
   }
 }
 
@@ -4007,7 +4267,7 @@ function setupPwaInstallButton() {
     btn.hidden = true;
     if (statusEl) {
       statusEl.hidden = false;
-      statusEl.textContent = '✅ 已安裝 NativeRead 至手機主畫面！';
+      statusEl.textContent = '已安裝 NativeRead 至手機主畫面！';
     }
   });
 
@@ -4020,7 +4280,7 @@ function setupPwaInstallButton() {
         await navigator.install();
         if (statusEl) {
           statusEl.hidden = false;
-          statusEl.textContent = '✅ 已安裝或開啟 NativeRead 獨立應用程式。';
+          statusEl.textContent = '已安裝或開啟 NativeRead 獨立應用程式。';
         }
         btn.hidden = true;
       } else if (deferredInstallPrompt) {
@@ -4033,7 +4293,7 @@ function setupPwaInstallButton() {
           statusEl.hidden = false;
           statusEl.textContent =
             outcome === 'accepted'
-              ? '✅ 已安裝 NativeRead！之後在 Android Chrome 點「分享 → NativeRead」即可秒譯。'
+              ? '已安裝 NativeRead！之後在 Android Chrome 點「分享 → NativeRead」即可秒譯。'
               : '已取消安裝，您隨時可再點擊按鈕安裝。';
         }
         if (!deferredInstallPrompt) {
@@ -4056,6 +4316,8 @@ function setupPwaInstallButton() {
 
 let draftProfiles = {};
 let currentSettingsProviderId = 'gemini';
+// The user's choice, kept while the select cannot show it because that provider is open in the form
+let selectedFallbackProviderId = '';
 
 function getFormProviderProfileSnapshot() {
   const pid = currentSettingsProviderId || dom.setProvider.value || 'custom';
@@ -4117,32 +4379,37 @@ function renderGlobalProviderSelect() {
 
   const manageOpt = document.createElement('option');
   manageOpt.value = '__manage__';
-  manageOpt.textContent = '⚙ 管理供應商與金鑰...';
+  manageOpt.textContent = '管理服務商…';
   dom.globalProviderSelect.appendChild(manageOpt);
 
   dom.globalProviderSelect.value = activeId;
 }
 
+// Saved providers plus unsaved form edits. "Active" always means the stored provider, not the one
+// being viewed in the form.
+function listFormProviders(fallbackProviderId) {
+  const { providerId, profile } = getFormProviderProfileSnapshot();
+  const activeId = PROVIDER_PRESETS[state.settings.providerId] ? state.settings.providerId : 'custom';
+  return listSavedProviders({
+    ...profile,
+    providerId,
+    providerProfiles: buildDraftProfilesFromForm()
+  }).map((item) => ({
+    ...item,
+    isActive: item.providerId === activeId,
+    isFallback: item.providerId === fallbackProviderId && item.providerId !== activeId
+  }));
+}
+
 function renderSavedProvidersRow() {
   if (!dom.savedProvidersRow) return;
   dom.savedProvidersRow.replaceChildren();
-  const { providerId, profile } = getFormProviderProfileSnapshot();
-  const profiles = buildDraftProfilesFromForm();
-  const fallbackVal = dom.setFallbackProvider?.value || '';
-  const list = listSavedProviders({
-    providerId,
-    protocol: profile.protocol,
-    baseUrl: profile.baseUrl,
-    apiKey: profile.apiKey,
-    model: profile.model,
-    providerProfiles: profiles,
-    fallbackProviderId: fallbackVal
-  });
+  const list = listFormProviders(dom.setFallbackProvider?.value || '');
 
   if (!list.length) {
     const empty = document.createElement('span');
     empty.className = 'nr-field-hint';
-    empty.textContent = '尚未儲存供應商（請在下方填入 API Key 後儲存）';
+    empty.textContent = '還沒有設定任何服務商';
     dom.savedProvidersRow.appendChild(empty);
     return;
   }
@@ -4193,11 +4460,12 @@ function renderSavedProvidersRow() {
       rmBtn.setAttribute('aria-label', `移除 ${item.label}`);
       rmBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (item.providerId === state.settings.providerId) return;
         delete draftProfiles[item.providerId];
-        if (dom.setFallbackProvider && dom.setFallbackProvider.value === item.providerId) {
-          dom.setFallbackProvider.value = '';
-        }
+        if (selectedFallbackProviderId === item.providerId) selectedFallbackProviderId = '';
         state.settings = saveSettings(removeProviderProfile(state.settings, item.providerId));
+        // Clear the form too when it shows this provider, or its fields would bring the key back
+        if (item.providerId === currentSettingsProviderId) updateProviderPresetUI(item.providerId, true);
         renderGlobalProviderSelect();
         renderSavedProvidersRow();
         renderFallbackProviderSelect();
@@ -4212,9 +4480,8 @@ function renderSavedProvidersRow() {
 
 function renderFallbackProviderSelect(preferredValue) {
   if (!dom.setFallbackProvider) return;
-  const { providerId, profile } = getFormProviderProfileSnapshot();
-  const profiles = buildDraftProfilesFromForm();
-  const prevVal = preferredValue !== undefined ? preferredValue : dom.setFallbackProvider.value;
+  if (preferredValue !== undefined) selectedFallbackProviderId = preferredValue;
+  const prevVal = selectedFallbackProviderId;
   dom.setFallbackProvider.replaceChildren();
 
   const offOpt = document.createElement('option');
@@ -4222,15 +4489,9 @@ function renderFallbackProviderSelect(preferredValue) {
   offOpt.textContent = '停用（僅手動切換）';
   dom.setFallbackProvider.appendChild(offOpt);
 
-  const candidates = listSavedProviders({
-    providerId,
-    protocol: profile.protocol,
-    baseUrl: profile.baseUrl,
-    apiKey: profile.apiKey,
-    model: profile.model,
-    providerProfiles: profiles,
-    fallbackProviderId: prevVal
-  }).filter((p) => !p.isActive && p.isReady);
+  const candidates = listFormProviders(prevVal)
+    // Saving makes the provider shown in the form the active one, so it cannot be its own fallback
+    .filter((p) => p.providerId !== currentSettingsProviderId && p.isReady);
 
   for (const cand of candidates) {
     const opt = document.createElement('option');
@@ -4249,12 +4510,13 @@ function switchActiveProviderFromUi(targetProviderId) {
   const baseWithDraft = { ...prev, providerProfiles: stashedProfiles };
   const switched = switchActiveProviderSettings(baseWithDraft, targetProviderId);
   state.settings = saveSettings(switched);
-  populateSettingsForm();
+  // Only the provider fields: glossary, language and other unsaved edits stay as typed
+  populateProviderFields();
   renderGlobalProviderSelect();
   const label = PROVIDER_PRESETS[state.settings.providerId]?.label || state.settings.providerId;
   renderInstallSyncCard();
   renderQuickSetupCard();
-  showSyncBanner(`✓ 已切換供應商為 ${label}${state.settings.model ? ` (${state.settings.model})` : ''}`);
+  showSyncBanner(`已切換服務商為 ${label}${state.settings.model ? ` (${state.settings.model})` : ''}`);
 
   if (state.pdfDoc) {
     if (hadPdfError) {
@@ -4285,6 +4547,17 @@ function populateSettingsForm() {
     opt.textContent = preset.label;
     providerGroups.get(groupLabel).appendChild(opt);
   }
+  dom.setTargetLang.value = TARGET_LANGUAGES[s.targetLang] ? s.targetLang : 'zh-TW';
+  dom.customLangField.hidden = dom.setTargetLang.value !== 'custom';
+  dom.setCustomTargetLang.value = s.customTargetLang || '';
+  dom.setThinkingEffort.value = s.thinkingEffort || 'fastest';
+  dom.setTypographyMatch.value = s.typographyMatch || 'native';
+  dom.setGlossary.value = s.customGlossary ?? DEFAULT_GLOSSARY;
+  populateProviderFields();
+}
+
+function populateProviderFields() {
+  const s = state.settings;
   const activePid = PROVIDER_PRESETS[s.providerId] ? s.providerId : 'custom';
   const activePreset = PROVIDER_PRESETS[activePid] || PROVIDER_PRESETS.custom;
   currentSettingsProviderId = activePid;
@@ -4294,12 +4567,6 @@ function populateSettingsForm() {
   dom.setApiKey.value = s.apiKey || '';
   dom.setModel.value = s.model || '';
   dom.setBaseUrl.value = s.baseUrl || '';
-  dom.setTargetLang.value = TARGET_LANGUAGES[s.targetLang] ? s.targetLang : 'zh-TW';
-  dom.customLangField.hidden = dom.setTargetLang.value !== 'custom';
-  dom.setCustomTargetLang.value = s.customTargetLang || '';
-  dom.setThinkingEffort.value = s.thinkingEffort || 'fastest';
-  dom.setTypographyMatch.value = s.typographyMatch || 'native';
-  dom.setGlossary.value = s.customGlossary ?? DEFAULT_GLOSSARY;
 
   updateProviderPresetUI(dom.setProvider.value, false);
   renderFallbackProviderSelect(s.fallbackProviderId || '');
@@ -4362,18 +4629,18 @@ function renderInstallSyncCard() {
   dom.installSyncStatusCard.dataset.ready = hasCreds ? 'true' : 'false';
   if (hasCreds) {
     const modelLabel = s.model || preset?.defaultModel || '已設定模型';
-    if (dom.installSyncStatusBadge) dom.installSyncStatusBadge.textContent = '✓ 已備妥電腦端設定';
+    if (dom.installSyncStatusBadge) dom.installSyncStatusBadge.textContent = '已設定';
     if (dom.installSyncStatusTitle) dom.installSyncStatusTitle.textContent = `${label} · ${modelLabel}`;
     if (dom.installSyncStatusDesc) {
       dom.installSyncStatusDesc.textContent =
-        '裝好 Userscript 或 Android 擴充包後，按下「我已裝好外掛，立即同步設定」或直接重新整理本頁，設定會自動套用；若在另一個瀏覽器使用，可點右側複製同步連結。';
+        '裝好外掛後按「同步到已安裝的外掛」。要用在另一個瀏覽器，請複製同步連結。';
     }
   } else {
-    if (dom.installSyncStatusBadge) dom.installSyncStatusBadge.textContent = '尚未偵測到設定';
-    if (dom.installSyncStatusTitle) dom.installSyncStatusTitle.textContent = '等待同步電腦端 API 金鑰與模型';
+    if (dom.installSyncStatusBadge) dom.installSyncStatusBadge.textContent = '尚未設定';
+    if (dom.installSyncStatusTitle) dom.installSyncStatusTitle.textContent = '還沒有翻譯設定';
     if (dom.installSyncStatusDesc) {
       dom.installSyncStatusDesc.textContent =
-        '請用目標手機瀏覽器掃描電腦端的同步 QR Code，或先到下方「模型設定」分頁貼上同步連結／填寫 API 金鑰。';
+        '先帶入翻譯設定，安裝後就能直接使用。';
     }
   }
   if (dom.btnInstallApplySync) {
@@ -4402,12 +4669,61 @@ async function updateCacheCountUI() {
   dom.cacheCountLabel.textContent = String(cnt);
 }
 
+// Reload every view from storage after an import, then continue whatever was waiting for a key
+function showImportedSettings() {
+  refreshAllPwaSettingsViews();
+  const pid = PROVIDER_PRESETS[state.settings.providerId] ? state.settings.providerId : 'custom';
+  const label = PROVIDER_PRESETS[pid]?.label || pid;
+  showSyncBanner(`已匯入 ${label}${state.settings.model ? ` · ${state.settings.model}` : ''}，現在即可直接使用！`);
+
+  if (state.pdfDoc) {
+    resumePdfAfterProviderSwitch();
+  }
+  if (state.currentWebArticle) {
+    renderAndStreamWebArticle(state.currentWebArticle);
+  } else if (state.activeTab === 'web' && dom.webRawInput?.value.trim()) {
+    const parsed = parseMarkdownOrTextBlocks(dom.webRawInput.value.trim(), '外文段落翻譯');
+    renderAndStreamWebArticle({
+      title: parsed.title,
+      titleTokens: parsed.titleTokens,
+      sourceLabel: 'Mobile Share',
+      blocks: parsed.blocks
+    });
+  } else if (state.activeTab === 'web' && dom.webUrlInput?.value.trim()) {
+    dom.webUrlForm?.requestSubmit();
+  }
+}
+
+function openSyncConfirmDialog() {
+  if (!pendingNrSyncPatch || dom.syncConfirmDialog.open) return;
+  dom.syncConfirmHost.textContent = new URL(pendingNrSyncPatch.baseUrl).host;
+  dom.syncConfirmDialog.returnValue = '';
+  dom.syncConfirmDialog.showModal();
+}
+
+function handleNrSyncHashChange() {
+  if (!String(window.location.hash || '').includes('nr_sync=')) return;
+  if (checkAndApplyNrSyncHash()) showImportedSettings();
+  else if (pendingNrSyncPatch) openSyncConfirmDialog();
+  else showSyncBanner('同步連結無效，請重新複製。', 'error');
+}
+
 // ============================================================
 // 10. Event Bindings & Startup
 // ============================================================
 function bindEvents() {
   dom.syncBannerClose.addEventListener('click', () => {
     dom.syncBanner.hidden = true;
+  });
+
+  window.addEventListener('hashchange', handleNrSyncHashChange);
+  // Escape and the cancel button both close without 'import'
+  dom.syncConfirmDialog.addEventListener('close', () => {
+    const patch = pendingNrSyncPatch;
+    pendingNrSyncPatch = null;
+    if (!patch || dom.syncConfirmDialog.returnValue !== 'import') return;
+    commitNrSyncPatch(patch);
+    showImportedSettings();
   });
 
   for (const btn of dom.navButtons) {
@@ -4428,8 +4744,17 @@ function bindEvents() {
   // Global target language change
   dom.globalLangSelect.addEventListener('change', () => {
     const nextLang = dom.globalLangSelect.value;
+    if (nextLang === 'custom' && !String(state.settings.customTargetLang || '').trim()) {
+      dom.globalLangSelect.value = TARGET_LANGUAGES[state.settings.targetLang] ? state.settings.targetLang : 'zh-TW';
+      switchTab('settings');
+      dom.setTargetLang.value = 'custom';
+      dom.customLangField.hidden = false;
+      dom.setCustomTargetLang.focus();
+      return;
+    }
     state.settings = saveSettings({ targetLang: nextLang });
     dom.setTargetLang.value = nextLang;
+    dom.customLangField.hidden = nextLang !== 'custom';
     applyRootLanguageFonts(state.settings);
     if (state.pdfDoc) {
       resetAndRetranslatePdf();
@@ -4479,7 +4804,28 @@ function bindEvents() {
     dom.pdfFileInput.value = '';
     dom.pdfFileInput.click();
   };
-  dom.pdfOpenFileTopBtn.addEventListener('click', openFilePicker);
+  dom.pdfOpenFileTopBtn.addEventListener('click', () => dom.pdfOpenDialog.showModal());
+  dom.pdfErrorUrlBtn.addEventListener('click', () => {
+    dom.pdfOpenDialog.showModal();
+    dom.pdfDialogUrlInput.focus();
+    dom.pdfDialogUrlInput.select();
+  });
+  dom.pdfErrorBackBtn.addEventListener('click', () => {
+    showPdfStage('pages');
+    restorePdfPosition();
+  });
+  dom.pdfDialogCloseBtn.addEventListener('click', () => dom.pdfOpenDialog.close());
+  dom.pdfDialogFileBtn.addEventListener('click', () => {
+    dom.pdfOpenDialog.close();
+    openFilePicker();
+  });
+  dom.pdfDialogUrlForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const val = dom.pdfDialogUrlInput.value.trim();
+    if (!val) return;
+    dom.pdfOpenDialog.close();
+    loadPdfFromUrl(val);
+  });
   dom.pdfEmptyOpenBtn.addEventListener('click', openFilePicker);
   dom.pdfErrorOpenFileBtn.addEventListener('click', openFilePicker);
 
@@ -4563,8 +4909,15 @@ function bindEvents() {
   // Header status badge & Quick Setup onboarding actions
   dom.globalStatusBadge?.addEventListener('click', () => {
     const st = dom.globalStatusBadge.dataset.state;
-    if (st === 'warn' || st === 'error') {
+    if (st === 'warn' && hasReadyProvider()) {
+      retryIncompleteTranslation();
+    } else if (st === 'warn' || st === 'error') {
       switchTab('settings');
+      if (st === 'error') {
+        // The header cuts the text off, and touch users cannot open the tooltip
+        const { textContent: text, title: detail } = dom.globalStatusText;
+        showSyncBanner(detail && detail !== text ? `${text}\n${detail}` : text, 'error');
+      }
     }
   });
 
@@ -4580,29 +4933,9 @@ function bindEvents() {
     if (inputEl) inputEl.value = '';
     if (statusEl) {
       statusEl.hidden = false;
-      statusEl.textContent = '✅ 已成功匯入電腦端設定並同步至本機。';
+      statusEl.textContent = '已成功匯入電腦端設定並同步至本機。';
     }
-    refreshAllPwaSettingsViews();
-    const pid = PROVIDER_PRESETS[state.settings.providerId] ? state.settings.providerId : 'custom';
-    const label = PROVIDER_PRESETS[pid]?.label || pid;
-    showSyncBanner(`✅ 已匯入 ${label}${state.settings.model ? ` · ${state.settings.model}` : ''}，現在即可直接使用！`);
-
-    if (state.pdfDoc) {
-      resumePdfAfterProviderSwitch();
-    }
-    if (state.currentWebArticle) {
-      renderAndStreamWebArticle(state.currentWebArticle);
-    } else if (state.activeTab === 'web' && dom.webRawInput?.value.trim()) {
-      const parsed = parseMarkdownOrTextBlocks(dom.webRawInput.value.trim(), '外文段落翻譯');
-      renderAndStreamWebArticle({
-        title: parsed.title,
-        titleTokens: parsed.titleTokens,
-        sourceLabel: 'Mobile Share',
-        blocks: parsed.blocks
-      });
-    } else if (state.activeTab === 'web' && dom.webUrlInput?.value.trim()) {
-      dom.webUrlForm?.requestSubmit();
-    }
+    showImportedSettings();
     return true;
   };
 
@@ -4644,6 +4977,7 @@ function bindEvents() {
     dom.webArticleCard.dataset.webmode = btn.dataset.webmode;
     for (const b of dom.webModeSegmented.querySelectorAll('.nr-seg-btn')) {
       b.classList.toggle('is-active', b === btn);
+      b.setAttribute('aria-pressed', String(b === btn));
     }
   });
 
@@ -4653,6 +4987,7 @@ function bindEvents() {
     dom.webArticleCard.dataset.webfont = btn.dataset.webfont;
     for (const b of dom.webFontSegmented.querySelectorAll('.nr-seg-btn')) {
       b.classList.toggle('is-active', b === btn);
+      b.setAttribute('aria-pressed', String(b === btn));
     }
   });
 
@@ -4670,9 +5005,21 @@ function bindEvents() {
     if (state.webFetchController) {
       try { state.webFetchController.abort(); } catch (_) {}
     }
+    // Stop the previous article too, or it keeps using quota and overwrites this one's status
+    state.webAbortController?.abort();
+    state.webAbortController = null;
+    state.currentWebArticle = null;
     const fetchCtrl = new AbortController();
     state.webFetchController = fetchCtrl;
+    let hostname = '';
+    try {
+      hostname = new URL(url).hostname;
+    } catch (_) {}
+    setGlobalStatus('streaming', '擷取網頁中');
     dom.webArticleCard.hidden = false;
+    dom.webArticleRetryBtn.hidden = true;
+    dom.webArticleSource.textContent = hostname;
+    dom.webArticleProgress.title = '';
     dom.webArticleTitle.textContent = '正在擷取網頁正文...';
     dom.webArticleProgress.textContent = url;
     dom.webArticleBody.replaceChildren();
@@ -4682,11 +5029,12 @@ function bindEvents() {
       await renderAndStreamWebArticle({
         title: parsed.title,
         titleTokens: parsed.titleTokens,
-        sourceLabel: new URL(url).hostname,
+        sourceLabel: hostname,
         blocks: parsed.blocks
       });
     } catch (err) {
       if (fetchCtrl.signal.aborted && state.webFetchController !== fetchCtrl) return;
+      setGlobalStatus('error', '擷取失敗');
       dom.webArticleTitle.textContent = '無法直接擷取該網址';
       dom.webArticleProgress.textContent = err?.message || '請改展開上方「直接貼上外文段落」進行翻譯';
       if (dom.webPasteDetails) dom.webPasteDetails.open = true;
@@ -4695,6 +5043,11 @@ function bindEvents() {
         state.webFetchController = null;
       }
     }
+  });
+
+  // Paragraphs that already have a translation come back from the cache, so only the rest is requested
+  dom.webArticleRetryBtn.addEventListener('click', () => {
+    if (state.currentWebArticle) renderAndStreamWebArticle(state.currentWebArticle);
   });
 
   dom.webTranslateRawBtn.addEventListener('click', () => {
@@ -4734,17 +5087,17 @@ function bindEvents() {
     if (!url) {
       if (statusEl) {
         statusEl.hidden = false;
-        statusEl.textContent = '請先設定非 localhost 的有效供應商、API Key 與模型名稱，再複製同步連結。';
+        statusEl.textContent = '請先設定非 localhost 的有效服務商、API Key 與模型名稱，再複製同步連結。';
       } else {
-        showSyncBanner('⚠️ 請先在「模型設定」填寫 API Key 與模型名稱。');
+        showSyncBanner('請先在「設定」填寫 API Key 與模型名稱。', 'error');
       }
       return;
     }
     const ok = await copyFeedback(btn, url);
     if (ok) {
-      showSyncBanner('✅ 已複製同步連結！可在其他瀏覽器、iOS 主畫面 App 或外掛設定中一鍵貼上匯入。');
+      showSyncBanner('已複製同步連結！可在其他瀏覽器、iOS 主畫面 App 或外掛設定中一鍵貼上匯入。');
     } else {
-      showSyncBanner('⚠️ 瀏覽器阻擋剪貼簿寫入，請改至下方設定欄手動複製同步連結。');
+      showSyncBanner('瀏覽器不允許寫入剪貼簿，沒有複製成功。', 'error');
     }
   };
 
@@ -4767,7 +5120,7 @@ function bindEvents() {
   dom.btnCopyShortcutPrefix?.addEventListener('click', async () => {
     const ok = await copyFeedback(dom.btnCopyShortcutPrefix, SHORTCUT_URL_PREFIX);
     if (ok) {
-      showSyncBanner('✅ 已複製 iOS 捷徑網址前綴，請貼到 iPhone「捷徑」App 的「URL」動作中。');
+      showSyncBanner('已複製 iOS 捷徑網址前綴，請貼到 iPhone「捷徑」App 的「URL」動作中。');
     }
   });
 
@@ -4791,6 +5144,7 @@ function bindEvents() {
   dom.setModel.addEventListener('input', syncDraftProviderInputs);
   dom.setBaseUrl.addEventListener('input', syncDraftProviderInputs);
   dom.setFallbackProvider?.addEventListener('change', () => {
+    selectedFallbackProviderId = dom.setFallbackProvider.value;
     renderSavedProvidersRow();
   });
 
@@ -4806,7 +5160,7 @@ function bindEvents() {
       if (hint) { hint.hidden = false; hint.textContent = keyCheck.error; }
       return;
     }
-    if (!cleanKey && !isLocalEndpoint(candidate.baseUrl) && !preset?.publicModelList) {
+    if (!cleanKey && !allowsEmptyApiKey(candidate.providerId, candidate.baseUrl) && !preset?.publicModelList) {
       if (hint) { hint.hidden = false; hint.textContent = '請先填寫 API Key 再取得模型清單'; }
       return;
     }
@@ -4840,7 +5194,7 @@ function bindEvents() {
       if (hint) {
         hint.textContent = ids.length
           ? `已取得 ${ids.length} 個可用模型，點選模型欄位即可挑選`
-          : '供應商未回傳任何可用模型';
+          : '服務商未回傳任何可用模型';
       }
     } catch (err) {
       const fmt = formatApiError(err, err?.httpStatus, err?.errorCode);
@@ -4914,7 +5268,12 @@ function bindEvents() {
     const collected = collectFormSettings();
     const validationErr = validateCandidateSettings(collected);
     if (validationErr) {
-      showSyncBanner(`⚠️ ${validationErr}`);
+      showSyncBanner(validationErr, 'error');
+      return;
+    }
+    if (collected.targetLang === 'custom' && !collected.customTargetLang) {
+      showSyncBanner('請填寫自訂語言名稱', 'error');
+      dom.setCustomTargetLang.focus();
       return;
     }
     const prev = state.settings;
@@ -4929,7 +5288,7 @@ function bindEvents() {
     applyRootLanguageFonts(state.settings);
     renderInstallSyncCard();
     renderQuickSetupCard();
-    showSyncBanner('✅ 設定已儲存至本機！');
+    showSyncBanner('設定已儲存至本機！');
     if (state.pdfDoc && prev) {
       const langChanged =
         state.settings.targetLang !== prev.targetLang ||
@@ -4959,7 +5318,7 @@ function bindEvents() {
     if (validationErr) {
       dom.settingsTestResult.hidden = false;
       dom.settingsTestResult.dataset.status = 'error';
-      dom.settingsTestResult.textContent = `❌ ${validationErr}`;
+      dom.settingsTestResult.textContent = validationErr;
       return;
     }
     dom.testApiBtn.disabled = true;
@@ -4977,13 +5336,14 @@ function bindEvents() {
         null,
         { allowFallback: false }
       );
+      if (!translated.trim()) throw new Error('模型沒有回傳譯文，請確認模型名稱或改用其他模型');
       const ms = Math.round(performance.now() - t0);
       dom.settingsTestResult.dataset.status = 'ok';
-      dom.settingsTestResult.textContent = `✅ 連線成功 (${ms} ms)\n測試譯文：${translated}`;
+      dom.settingsTestResult.textContent = `連線成功 (${ms} ms)\n測試譯文：${translated}`;
     } catch (err) {
       const fmt = formatApiError(err, err?.httpStatus, err?.errorCode);
       dom.settingsTestResult.dataset.status = 'error';
-      dom.settingsTestResult.textContent = `❌ 連線失敗：${fmt.detailMsg}`;
+      dom.settingsTestResult.textContent = `連線失敗：${fmt.detailMsg}`;
     } finally {
       dom.testApiBtn.disabled = false;
     }
@@ -4992,11 +5352,37 @@ function bindEvents() {
   dom.clearCacheBtn.addEventListener('click', async () => {
     await cacheClear();
     await updateCacheCountUI();
-    showSyncBanner('🧹 已清除所有 IndexedDB 翻譯快取');
+    showSyncBanner('已清除翻譯快取');
   });
 }
 
+function trimSharedUrl(rawUrl) {
+  let url = rawUrl;
+  while (/[),.;:!?'"\]>]$/.test(url)) {
+    const close = url.slice(-1);
+    const open = close === ')' ? '(' : close === ']' ? '[' : '';
+    // Keep a closing bracket that belongs to the URL, e.g. /wiki/Python_(programming_language)
+    if (open && url.split(open).length >= url.split(close).length) break;
+    url = url.slice(0, -1);
+  }
+  return url;
+}
+
+function resolveSharedUrl(urlParam, freeText = '') {
+  const exact = String(urlParam || '').trim();
+  // new URL() would encode spaces, so "address plus text" has to be ruled out first
+  if (/^https?:\/\/\S+$/i.test(exact)) {
+    try {
+      new URL(exact);
+      return exact;
+    } catch (_) {}
+  }
+  const found = (exact || String(freeText || '')).match(/https?:\/\/\S+/i);
+  return found ? trimSharedUrl(found[0]) : '';
+}
+
 async function init() {
+  const openedWithSyncHash = String(window.location.hash || '').includes('nr_sync=');
   const syncedFromDesktop = checkAndApplyNrSyncHash();
   state.settings = loadSettings();
   populateLanguageDropdowns();
@@ -5022,45 +5408,57 @@ async function init() {
     const pid = PROVIDER_PRESETS[state.settings.providerId] ? state.settings.providerId : 'custom';
     const label = PROVIDER_PRESETS[pid]?.label || pid;
     showSyncBanner(
-      `✅ 已匯入電腦端設定（${label} · ${state.settings.model || '請確認模型'}），現在即可直接翻譯！若要安裝手機瀏覽器外掛請點下方「瀏覽器外掛」。`
+      `已匯入電腦端設定（${label} · ${state.settings.model || '請確認模型'}），可以開始翻譯了。`
     );
+  } else if (pendingNrSyncPatch) {
+    openSyncConfirmDialog();
+  } else if (openedWithSyncHash) {
+    showSyncBanner('同步連結無效，請重新複製。', 'error');
   } else if (postInstallSynced) {
     switchTab('install');
-    showSyncBanner('✅ 已重新載入並廣播電腦端設定！安裝好外掛後，前往任意外文網頁即可直接使用。');
+    showSyncBanner('已重新載入並廣播電腦端設定！安裝好外掛後，前往任意外文網頁即可直接使用。');
   }
 
-  // Register PWA Service Worker
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  // Register PWA Service Worker (the Android app serves these files itself)
+  if (!isAndroidShell && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     const hadController = Boolean(navigator.serviceWorker.controller);
     let updateBannerShown = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (hadController && !updateBannerShown) {
         updateBannerShown = true;
-        showSyncBanner('已更新到最新版本，重新整理頁面即可套用。');
+        showSyncBanner('已更新到最新版本，重新整理頁面即可套用。', 'notice');
       }
     });
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
+  // Inside the Android app: its own tabs handle web pages, settings and updates (see MainActivity.kt)
+  if (isAndroidShell) {
+    window.addEventListener('nativeread:native-settings', () => {
+      state.settings = loadSettings();
+      refreshAllPwaSettingsViews();
+      resumePdfAfterProviderSwitch();
+    });
+  }
+
   // Handle query parameters (?src= for PDF, ?url= / ?text= / ?title= for Web Share Target)
   const params = new URLSearchParams(window.location.search);
   const srcPdf = params.get('src');
-  const rawShare = params.get('url') || params.get('text') || params.get('title');
+  const sharedUrl = resolveSharedUrl(params.get('url'), params.get('text') || params.get('title'));
   const sharedText = String(params.get('text') || '').trim();
 
   if (srcPdf && srcPdf.trim()) {
     switchTab('pdf');
     dom.pdfUrlInput.value = srcPdf.trim();
     await loadPdfFromUrl(srcPdf.trim());
-  } else if (rawShare && /https?:\/\/\S+/i.test(rawShare.trim())) {
-    const cleanUrl = rawShare.trim().match(/https?:\/\/\S+/i)[0].replace(/[),.;:!?'"\]>]+$/, '');
-    if (resolveAssociatedPdfUrl(cleanUrl)) {
+  } else if (sharedUrl) {
+    if (resolveAssociatedPdfUrl(sharedUrl)) {
       switchTab('pdf');
-      dom.pdfUrlInput.value = cleanUrl;
-      await loadPdfFromUrl(cleanUrl);
+      dom.pdfUrlInput.value = sharedUrl;
+      await loadPdfFromUrl(sharedUrl);
     } else {
       switchTab('web');
-      dom.webUrlInput.value = cleanUrl;
+      dom.webUrlInput.value = sharedUrl;
       dom.webUrlForm.requestSubmit();
     }
   } else if (sharedText && sharedText.length >= 4) {

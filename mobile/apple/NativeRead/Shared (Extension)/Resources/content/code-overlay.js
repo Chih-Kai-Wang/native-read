@@ -40,9 +40,93 @@
     return -1;
   }
 
-  function isCommentOffsetInPythonLine(lineText, targetOffset) {
+  // Which comment markers are real in each editor language. Anything not listed here is unknown and
+  // gets the strict rules below, because a wrong guess covers source code with a translation.
+  const HASH_LANGUAGES = 'python ipython shell shellscript bash sh zsh fish yaml toml dockerfile ruby perl r makefile cmake julia elixir powershell coffeescript coffee graphql properties ini tcl nix';
+  const SLASH_LANGUAGES = 'javascript javascriptreact typescript typescriptreact jsx tsx c cpp csharp java go rust swift kotlin scala dart objective-c scss less groovy proto protobuf solidity sol json jsonc json5';
+  const COMMENT_SYNTAX = new Map([
+    ...HASH_LANGUAGES.split(' ').map((id) => [id, { hash: true, slash: false, block: false }]),
+    ...SLASH_LANGUAGES.split(' ').map((id) => [id, { hash: false, slash: true, block: true }]),
+    ...['php', 'hcl', 'terraform'].map((id) => [id, { hash: true, slash: true, block: true }]),
+    ...['css', 'sql', 'mysql', 'pgsql', 'redshift'].map((id) => [id, { hash: false, slash: false, block: true }]),
+    ...['html', 'xml', 'markdown', 'restructuredtext'].map((id) => [id, { hash: false, slash: false, block: false }])
+  ]);
+  const UNKNOWN_SYNTAX = { hash: true, slash: true, block: true, strict: true };
+
+  function getCommentSyntax(ed) {
+    const id = ed.querySelector('.cm-content[data-language]')?.getAttribute('data-language') ||
+      (ed.closest('[data-mode-id]') || ed.querySelector('[data-mode-id]'))?.getAttribute('data-mode-id') || '';
+    return COMMENT_SYNTAX.get(id.toLowerCase()) || UNKNOWN_SYNTAX;
+  }
+
+  function isHashComment(lineText, index, syntax) {
+    if (index > 0 && !/\s/.test(lineText[index - 1])) return false; // $#, ${x#y}, url#hash
+    return !syntax.strict || /^#+\s/.test(lineText.slice(index)); // not #ffffff, #header, #include
+  }
+
+  // Unknown language: a comment token starts with its marker, so a trailing marker only counts when
+  // the editor gave it a span of its own (Python's `total // size` stays inside the code span).
+  function spanStartsAt(entry, index, marker) {
+    let acc = 0;
+    for (const span of entry.leafSpans) {
+      const text = String(span.textContent || '');
+      if (index < acc + text.length) return text.slice(0, index - acc).trim() === '' && index >= acc && text.length > marker.length ? span : null;
+      acc += text.length;
+    }
+    return null;
+  }
+
+  function isSlashComment(entry, index, syntax) {
+    if (!syntax.strict) return true;
+    const { rawText } = entry;
+    if (rawText[index - 1] === ':' || !/^\/\/+(?:\s|$)/.test(rawText.slice(index))) return false;
+    return rawText.slice(0, index).trim() === '' || spanStartsAt(entry, index, '//') !== null;
+  }
+
+  // Is the /* at `index` of line `lineIdx` really a comment, or a glob such as `rm -rf build/*`?
+  function isBlockCommentOpen(lines, lineIdx, index, syntax) {
+    if (!syntax.strict) return true;
+    const entry = lines[lineIdx];
+    const { rawText } = entry;
+    if (index > 0 && !/[\s;{}(),]/.test(rawText[index - 1])) return false;
+    if (/[./]/.test(rawText[index + 2] || '')) return false;
+    if (rawText.indexOf('*/', index + 2) !== -1) return true;
+    const rest = lines.slice(lineIdx + 1);
+    if (rest.some((line) => line.rawText.includes('*/'))) return true;
+    // Closed below the viewport: every following line must then be drawn as the same comment token.
+    const openSpan = spanStartsAt(entry, index, '/');
+    return Boolean(openSpan) && rest.every((line) => line.leafSpans.every((span) => (
+      span.className === openSpan.className || !String(span.textContent || '').trim()
+    )));
+  }
+
+  // Quote that is still open after `lineText` when it is a Python triple quote, else null.
+  function openTripleQuoteAfter(lineText, initialQuote) {
+    let quote = initialQuote;
+    for (let i = 0; i < lineText.length; i++) {
+      const ch = lineText[i];
+      const tri = lineText.slice(i, i + 3);
+      if (quote) {
+        if (ch === '\\') i += 1;
+        else if (quote.length === 3 ? tri === quote : ch === quote) {
+          i += quote.length - 1;
+          quote = null;
+        }
+      } else if (ch === '#') {
+        break;
+      } else if (tri === "'''" || tri === '"""') {
+        quote = tri;
+        i += 2;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+      }
+    }
+    return quote && quote.length === 3 ? quote : null;
+  }
+
+  function isCommentOffsetInPythonLine(lineText, targetOffset, initialQuote = null) {
     if (targetOffset < 0) return false;
-    let quote = null;
+    let quote = initialQuote;
     for (let i = 0; i < targetOffset; i++) {
       const ch = lineText[i];
       if (quote) {
@@ -74,7 +158,7 @@
     return quote === null;
   }
 
-  function findOutsideQuoteToken(lineText, tokens, startIndex = 0) {
+  function findOutsideQuoteToken(lineText, tokens, accept) {
     const str = String(lineText || '');
     let quote = null;
     for (let i = 0; i < str.length; i++) {
@@ -87,11 +171,9 @@
         if (ch === quote) quote = null;
         continue;
       }
-      if (i >= startIndex) {
-        for (const tok of tokens) {
-          if (str.startsWith(tok, i)) {
-            return { index: i, token: tok };
-          }
+      for (const tok of tokens) {
+        if (str.startsWith(tok, i) && accept(i, tok)) {
+          return { index: i, token: tok };
         }
       }
       if (ch === "'" || ch === '"' || ch === '`') {
@@ -101,8 +183,40 @@
     return null;
   }
 
-  function findSingleLineCommentStart(lineText) {
-    return findOutsideQuoteToken(lineText, ['//', '#'], 0);
+  function findSingleLineCommentStart(entry, syntax) {
+    const markers = [...(syntax.slash ? ['//'] : []), ...(syntax.hash ? ['#'] : [])];
+    return findOutsideQuoteToken(entry.rawText, markers, (index, marker) => (
+      marker === '#' ? isHashComment(entry.rawText, index, syntax) : isSlashComment(entry, index, syntax)
+    ));
+  }
+
+  function findBlockCommentStart(lines, lineIdx, syntax) {
+    if (!syntax.block) return null;
+    return findOutsideQuoteToken(lines[lineIdx].rawText, ['/*'], (index) => isBlockCommentOpen(lines, lineIdx, index, syntax));
+  }
+
+  // # comments of a CodeMirror 6 editor: the element to cover and the parsed comment.
+  function findCmComments(ed, targetLangId) {
+    const syntax = getCommentSyntax(ed);
+    if (!syntax.hash) return [];
+    const found = [];
+    let openQuote = null;
+    for (const line of ed.querySelectorAll('.cm-line')) {
+      const lineText = line.textContent || '';
+      const lineQuote = openQuote;
+      openQuote = openTripleQuoteAfter(lineText, lineQuote);
+      if (!lineText.includes('#')) continue;
+      const leafSpans = Array.from(line.querySelectorAll('span')).filter((s) => s.children.length === 0);
+      for (const target of leafSpans.length > 0 ? leafSpans : [line]) {
+        const info = parseTranslatableComment(target.textContent, targetLangId, false);
+        if (!info) continue;
+        const offset = (target === line ? 0 : getTextOffsetInParent(line, target)) + info.leadWs.length;
+        if (!isCommentOffsetInPythonLine(lineText, offset, lineQuote)) continue;
+        if (!isHashComment(lineText, offset, syntax)) continue;
+        found.push({ target, info });
+      }
+    }
+    return found;
   }
 
   function parseTranslatableComment(rawText, targetLangId = 'zh-TW', allowSlash = false) {
@@ -255,20 +369,22 @@
       })
       .sort((a, b) => a.top - b.top);
 
+    const syntax = getCommentSyntax(ed);
+
     // Pre-scan: detect scrolled-in multi-line /* ... */ comment when opening /* is above viewport
     let inBlockComment = false;
     let firstOpenIdx = -1;
     let firstCloseIdx = -1;
     for (let i = 0; i < parsedLines.length; i++) {
       const txt = parsedLines[i].rawText;
-      if (firstOpenIdx === -1 && findOutsideQuoteToken(txt, ['/*'], 0)) {
+      if (firstOpenIdx === -1 && findBlockCommentStart(parsedLines, i, syntax)) {
         firstOpenIdx = i;
       }
       if (firstCloseIdx === -1 && txt.includes('*/')) {
         firstCloseIdx = i;
       }
     }
-    if (firstCloseIdx !== -1 && (firstOpenIdx === -1 || firstCloseIdx < firstOpenIdx)) {
+    if (syntax.block && firstCloseIdx !== -1 && (firstOpenIdx === -1 || firstCloseIdx < firstOpenIdx)) {
       const closeSpan = parsedLines[firstCloseIdx].leafSpans.find((s) => (s.textContent || '').includes('*/'));
       const closeCls = closeSpan?.className || '';
       const prefixLines = parsedLines.slice(0, firstCloseIdx + 1).filter((l) => l.rawText.trim().length > 0);
@@ -364,7 +480,7 @@
     const cleanBlockLineText = (rawSegment) =>
       String(rawSegment || '').replace(/^\s*\*+\s?/, '').trim();
 
-    for (const entry of parsedLines) {
+    for (const [lineIdx, entry] of parsedLines.entries()) {
       const { rawText, top, height } = entry;
 
       if (inBlockComment) {
@@ -382,8 +498,8 @@
         continue;
       }
 
-      const openTok = findOutsideQuoteToken(rawText, ['/*'], 0);
-      const lineTok = findSingleLineCommentStart(rawText);
+      const openTok = findBlockCommentStart(parsedLines, lineIdx, syntax);
+      const lineTok = findSingleLineCommentStart(entry, syntax);
 
       // Handle whichever comment delimiter appears first on this line
       if (openTok && (!lineTok || openTok.index < lineTok.index)) {
@@ -529,23 +645,11 @@
     const editors = document.querySelectorAll('.cm-editor');
     for (const ed of editors) {
       if (ed.closest('.jp-MarkdownCell') || !isElementVisible(ed)) continue;
-      const lines = ed.querySelectorAll('.cm-line');
-      for (const line of lines) {
-        const lineText = line.textContent || '';
-        if (!lineText.includes('#')) continue;
-        const leafSpans = Array.from(line.querySelectorAll('span')).filter((s) => s.children.length === 0);
-        const targets = leafSpans.length > 0 ? leafSpans : [line];
-        for (const t of targets) {
-          const info = parseTranslatableComment(t.textContent, targetLangId, false);
-          if (!info) continue;
-          const spanOffset = t === line ? info.leadWs.length : getTextOffsetInParent(line, t) + info.leadWs.length;
-          if (!isCommentOffsetInPythonLine(lineText, spanOffset)) continue;
-          const cached = state.commentCacheByBody.get(info.body);
-          if (cached) {
-            activeSpans.add(t);
-            renderCmCommentOverlay(ed, t, `${info.leadWs}${info.hashes}${info.midWs}${cached}`, state);
-          }
-        }
+      for (const { target, info } of findCmComments(ed, targetLangId)) {
+        const cached = state.commentCacheByBody.get(info.body);
+        if (!cached) continue;
+        activeSpans.add(target);
+        renderCmCommentOverlay(ed, target, `${info.leadWs}${info.hashes}${info.midWs}${cached}`, state);
       }
     }
 
@@ -631,64 +735,26 @@
     for (const ed of cmEditors) {
       if (ed.closest('.jp-MarkdownCell')) continue;
       if (!isElementVisible(ed)) continue;
-      const lines = ed.querySelectorAll('.cm-line');
-      for (const line of lines) {
-        const lineText = line.textContent || '';
-        if (!lineText.includes('#')) continue;
-
-        const leafSpans = Array.from(line.querySelectorAll('span')).filter((s) => s.children.length === 0);
-        if (leafSpans.length > 0) {
-          for (const span of leafSpans) {
-            if (seen.has(span)) continue;
-            const info = parseTranslatableComment(span.textContent, targetLangId, false);
-            if (!info) continue;
-
-            const spanOffset = getTextOffsetInParent(line, span);
-            const hashOffset = spanOffset + info.leadWs.length;
-            if (!isCommentOffsetInPythonLine(lineText, hashOffset)) continue;
-
-            seen.add(span);
-            const cachedTrans = state.commentCacheByBody.get(info.body);
-            if (cachedTrans) {
-              renderCmCommentOverlay(ed, span, `${info.leadWs}${info.hashes}${info.midWs}${cachedTrans}`, state);
-              state.commentState.set(span, 'done');
-              continue;
-            }
-            if (state.commentState.has(span)) continue;
-
-            state.commentState.set(span, 'queued');
-            items.push({
-              kind: 'comment',
-              cmEditor: ed,
-              el: span,
-              key: hashText(`COMMENT::${info.body}`),
-              text: `# ${info.body}`,
-              commentInfo: info
-            });
-          }
-        } else if (!seen.has(line)) {
-          const info = parseTranslatableComment(lineText, targetLangId, false);
-          if (info) {
-            seen.add(line);
-            const cachedTrans = state.commentCacheByBody.get(info.body);
-            if (cachedTrans) {
-              renderCmCommentOverlay(ed, line, `${info.leadWs}${info.hashes}${info.midWs}${cachedTrans}`, state);
-              state.commentState.set(line, 'done');
-              continue;
-            }
-            if (state.commentState.has(line)) continue;
-
-            state.commentState.set(line, 'queued');
-            items.push({
-              kind: 'comment',
-              cmEditor: ed,
-              el: line,
-              key: hashText(`COMMENT::${info.body}`),
-              text: `# ${info.body}`,
-              commentInfo: info
-            });
-          }
+      for (const { target, info } of findCmComments(ed, targetLangId)) {
+        if (seen.has(target)) continue;
+        seen.add(target);
+        const cachedTrans = state.commentCacheByBody.get(info.body);
+        if (cachedTrans) {
+          renderCmCommentOverlay(ed, target, `${info.leadWs}${info.hashes}${info.midWs}${cachedTrans}`, state);
+          state.commentState.set(target, 'done');
+          continue;
         }
+        if (state.commentState.has(target)) continue;
+
+        state.commentState.set(target, 'queued');
+        items.push({
+          kind: 'comment',
+          cmEditor: ed,
+          el: target,
+          key: hashText(`COMMENT::${info.body}`),
+          text: `# ${info.body}`,
+          commentInfo: info
+        });
       }
     }
 

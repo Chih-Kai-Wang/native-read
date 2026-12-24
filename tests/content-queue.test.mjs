@@ -71,8 +71,18 @@ function createDomSandbox({ pageUrl = 'https://example.com/article', storageInit
       }
       return copy;
     }
+    get firstChild() { return this.children[0] || null; }
+    insertBefore(child, ref) {
+      child.parentNode?.children.splice(child.parentNode.children.indexOf(child), 1);
+      child.parentNode = this;
+      child.parentElement = this;
+      this.children.splice(ref ? this.children.indexOf(ref) : this.children.length, 0, child);
+      return child;
+    }
     appendChild(child) {
       if (child) {
+        const siblings = child.parentNode?.children;
+        if (siblings?.includes(child)) siblings.splice(siblings.indexOf(child), 1);
         child.parentNode = this;
         child.parentElement = this;
         this.children.push(child);
@@ -100,6 +110,7 @@ function createDomSandbox({ pageUrl = 'https://example.com/article', storageInit
       if (this.parentNode) {
         const idx = this.parentNode.children.indexOf(this);
         if (idx !== -1) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
       }
     }
     contains(other) {
@@ -207,6 +218,9 @@ function createDomSandbox({ pageUrl = 'https://example.com/article', storageInit
   }
 
   function findAll(root, sel, out = []) {
+    if (sel.startsWith(':scope > ')) {
+      return root.children.filter((c) => c.nodeType === 1 && matchesSimple(c, sel.slice(9)));
+    }
     for (const c of root.children || []) {
       if (c.nodeType === 1) {
         if (matchesSimple(c, sel)) out.push(c);
@@ -229,7 +243,10 @@ function createDomSandbox({ pageUrl = 'https://example.com/article', storageInit
   let portHandler = null;
   let intersectionCbs = [];
   let mutationCbs = [];
+  const observeCalls = [];
+  const windowListeners = [];
   let batchFailNext = false;
+  let imageHandler = null;
 
   const documentObj = {
     documentElement: docEl,
@@ -241,6 +258,7 @@ function createDomSandbox({ pageUrl = 'https://example.com/article', storageInit
     defaultView: null,
     createDocumentFragment: () => new MockElement('#fragment'),
     createElement: (tag) => new MockElement(tag),
+    createElementNS: (_ns, tag) => new MockElement(tag),
     createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? '') }),
     querySelector: (s) => findAll(docEl, s)[0] || null,
     querySelectorAll: (s) => findAll(docEl, s),
@@ -285,7 +303,7 @@ function createDomSandbox({ pageUrl = 'https://example.com/article', storageInit
 
   class MockMutationObserver {
     constructor(cb) { mutationCbs.push(cb); }
-    observe() {}
+    observe(target, options) { observeCalls.push({ target, options }); }
     disconnect() {}
   }
 
@@ -392,6 +410,7 @@ function createDomSandbox({ pageUrl = 'https://example.com/article', storageInit
             }
             return { ok: true, translations };
           }
+          if (msg?.type === 'TRANSLATE_IMAGE' && imageHandler) return imageHandler(msg);
           if (msg?.type === 'IMPORT_MOBILE_SYNC') {
             store.kct_settings_v1 = { ...(store.kct_settings_v1 || {}), ...msg.payload };
             return { ok: true };
@@ -416,7 +435,7 @@ function createDomSandbox({ pageUrl = 'https://example.com/article', storageInit
   context.window = context;
   context.self = context;
   context.top = context;
-    context.addEventListener = () => {};
+    context.addEventListener = (type, fn) => { windowListeners.push([type, fn]); };
     context.removeEventListener = () => {};
     context.requestIdleCallback = (fn) => trackTimeout(fn, 0);
     documentObj.defaultView = context;
@@ -433,7 +452,17 @@ function createDomSandbox({ pageUrl = 'https://example.com/article', storageInit
     store,
     MockElement,
     connectLog,
+    location: parsedUrl,
+    observeCalls,
     setPortHandler(fn) { portHandler = fn; },
+    setImageHandler(fn) { imageHandler = fn; },
+    triggerWindowEvent(type, event = {}) {
+      for (const [t, fn] of windowListeners) if (t === type) fn(event);
+    },
+    docListeners(type) { return [...(docEventListeners.get(type) || [])]; },
+    triggerRecords(records) {
+      for (const cb of mutationCbs) cb(records);
+    },
     setBatchFailNext(v) { batchFailNext = v; },
     loadContentScript() {
       const code = fs.readFileSync(path.join(REPO_ROOT, 'content/content.js'), 'utf8');
@@ -693,6 +722,323 @@ test('background-tab storage.onChanged defers re-translation until tab becomes v
     env.triggerVisibilityChange();
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(streamCalls, 2, 'Triggers deferred re-translation once tab becomes visible again');
+  } finally {
+    env.dispose();
+  }
+});
+
+// ---------------------------------------------------------
+// Page lifecycle: navigation, retries, page-side changes
+// ---------------------------------------------------------
+const BASE_SETTINGS = {
+  settingsSchemaVersion: 6,
+  enabled: true,
+  scope: 'course',
+  targetLang: 'zh-TW',
+  displayMode: 'replace',
+  lazyViewport: false,
+  providerId: 'openai',
+  protocol: 'openai',
+  baseUrl: 'https://api.openai.com/v1',
+  apiKey: 'sk-lifecycle-test',
+  model: 'gpt-4o-mini',
+  streamTranslation: true
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// `reply(msg, emit, n)` answers the n-th TRANSLATE_STREAM request; the default translates everything.
+async function startPage(texts, reply, settings = {}) {
+  const env = createDomSandbox({ storageInit: { kct_settings_v1: { ...BASE_SETTINGS, ...settings } } });
+  const main = new env.MockElement('main');
+  env.body.appendChild(main);
+  const addParagraph = (text) => {
+    const p = new env.MockElement('p');
+    p.textContent = text;
+    main.appendChild(p);
+    return p;
+  };
+  const translateAll = (msg, emit) => {
+    for (const it of msg.items) emit({ type: 'ITEM', requestId: msg.requestId, key: it.key, zh: `譯文:${it.text}` });
+    emit({ type: 'DONE', requestId: msg.requestId });
+  };
+  const requests = [];
+  env.setPortHandler((msg, emit) => {
+    if (msg.type !== 'TRANSLATE_STREAM') return;
+    requests.push(msg.items.map((it) => it.text));
+    (reply || translateAll)(msg, emit, requests.length, translateAll);
+  });
+  const paragraphs = texts.map(addParagraph);
+  env.loadContentScript();
+  await sleep(20);
+  const command = (action, extra = {}) => env.triggerContentMessage({ type: 'KCT_COMMAND', action, ...extra });
+  await command('TRANSLATE_NOW');
+  await sleep(60);
+  return { env, main, addParagraph, translateAll, requests, paragraphs, command };
+}
+const isTranslated = (el) => Boolean(el.querySelector('[data-kct-ui="trans"]'));
+
+test('client-side navigation re-queues abandoned blocks and never cancels the new page', async () => {
+  // First request is never answered: its blocks are in flight when the page navigates.
+  const page = await startPage(['Paragraph of the first article in English.'], (msg, emit, n, translateAll) => {
+    if (n > 1) translateAll(msg, emit);
+  });
+  try {
+    page.env.location.pathname = '/second';
+    const added = page.addParagraph('Paragraph of the second article in English.');
+    page.env.triggerMutations([added]);
+    // The service worker sends TRANSLATE_NOW before the debounced scan notices the new path.
+    await page.command('TRANSLATE_NOW');
+    await sleep(450);
+    assert.ok(isTranslated(added), 'new page is translated');
+    assert.ok(isTranslated(page.paragraphs[0]), 'a block kept across the navigation is translated too');
+    assert.equal(page.requests.length, 2, 'the pending scan does not cancel and resend the new page');
+  } finally {
+    page.env.dispose();
+  }
+});
+
+test('blocks cancelled without a navigation (pagehide, provider change) go back into the pool', async () => {
+  const page = await startPage(['Paragraph that is in flight while the page is hidden.'], (msg, emit, n, translateAll) => {
+    if (n > 1) translateAll(msg, emit);
+  });
+  try {
+    page.env.triggerWindowEvent('pagehide');
+    await sleep(20);
+    page.env.triggerWindowEvent('pageshow', { persisted: true });
+    await sleep(500);
+    assert.ok(isTranslated(page.paragraphs[0]));
+    assert.equal(page.requests.length, 2);
+  } finally {
+    page.env.dispose();
+  }
+});
+
+test('a navigation after a fatal error lifts the circuit breaker', async () => {
+  const page = await startPage(['Paragraph that fails with a rate limit error.'], (msg, emit, n, translateAll) => {
+    if (n === 1) emit({ type: 'ERROR', requestId: msg.requestId, errorCode: 'HTTP_429', error: 'HTTP 429' });
+    else translateAll(msg, emit);
+  });
+  try {
+    page.env.location.pathname = '/second';
+    const added = page.addParagraph('Paragraph of the second article in English.');
+    page.env.triggerMutations([added]);
+    await sleep(450);
+    assert.ok(isTranslated(added));
+  } finally {
+    page.env.dispose();
+  }
+});
+
+test('failing blocks are not resent forever by DOM changes', async () => {
+  const cases = [
+    ['HTTP_402', (msg, emit) => emit({ type: 'ERROR', requestId: msg.requestId, errorCode: 'HTTP_402', error: 'HTTP 402: Insufficient Balance' }), 1],
+    ['HTTP_500', (msg, emit) => emit({ type: 'ERROR', requestId: msg.requestId, errorCode: 'HTTP_500', error: 'HTTP 500' }), 2],
+    ['missing items', (msg, emit) => emit({ type: 'DONE', requestId: msg.requestId }), 2]
+  ];
+  await Promise.all(cases.map(async ([name, reply, expected]) => {
+    const page = await startPage(['Paragraph whose translation keeps failing here.'], reply);
+    try {
+      for (let i = 0; i < 4; i++) {
+        page.env.triggerMutations([new page.env.MockElement('i')]);
+        await sleep(380);
+      }
+      assert.equal(page.requests.length, expected, name);
+      await page.command('TRANSLATE_NOW');
+      await sleep(60);
+      assert.equal(page.requests.length, expected + 1, `${name}: an explicit command tries again`);
+    } finally {
+      page.env.dispose();
+    }
+  }));
+});
+
+test('constant DOM changes cannot postpone the scan forever', async () => {
+  const page = await startPage(['Paragraph that is translated at once.']);
+  try {
+    await sleep(2450); // the follow-up scans after activation would hide the problem
+    const added = page.addParagraph('Comment that loads while a ticker is running.');
+    for (let i = 0; i < 15; i++) {
+      page.env.triggerMutations([new page.env.MockElement('i')]);
+      await sleep(100);
+    }
+    assert.ok(isTranslated(added));
+  } finally {
+    page.env.dispose();
+  }
+});
+
+test('text changed by the page is translated again, before and after rendering', async () => {
+  let answerFirst;
+  const page = await startPage(['Old text that is being translated right now.'], (msg, emit, n, translateAll) => {
+    if (n === 1) answerFirst = () => translateAll(msg, emit);
+    else translateAll(msg, emit);
+  });
+  const [p] = page.paragraphs;
+  const shown = () => p.querySelector('[data-kct-ui="trans"]')?.textContent;
+  try {
+    p.textContent = 'New text that replaced the old one meanwhile.';
+    answerFirst();
+    await sleep(30);
+    assert.equal(shown(), undefined, 'the translation of the old text is not applied');
+    await sleep(1500);
+    assert.equal(shown(), '譯文:New text that replaced the old one meanwhile.');
+
+    const textNode = p.querySelector('[data-kct-ui="orig"]').children[0];
+    textNode.nodeValue = textNode.textContent = 'Third version of this very paragraph.';
+    page.env.triggerRecords([{ type: 'characterData', target: textNode }]);
+    assert.equal(shown(), undefined, 'the outdated translation is taken off at once');
+    await sleep(1500);
+    assert.equal(shown(), '譯文:Third version of this very paragraph.');
+    page.env.triggerRecords([{ type: 'childList', target: p, addedNodes: [], removedNodes: [] }]);
+    assert.ok(shown(), 'our own DOM changes do not count as a page change');
+  } finally {
+    page.env.dispose();
+  }
+});
+
+test('replacing <body> and overwriting <html class> keep the translation working', async () => {
+  const page = await startPage(['Paragraph on the first Turbo page here.']);
+  const { env } = page;
+  const root = env.document.documentElement;
+  const connect = (el, on) => { el.isConnected = on; for (const c of el.children) if (c.nodeType === 1) connect(c, on); };
+  try {
+    assert.ok(env.observeCalls.some(({ target, options }) => target === root && options.childList && options.subtree && options.characterData));
+    const host = env.body.children.find((c) => c.id === 'kct-widget-host');
+    connect(host, false);
+    host.remove();
+    env.triggerMutations([page.addParagraph('Paragraph on the second Turbo page here.')]);
+    await sleep(450);
+    assert.ok(env.body.children.some((c) => c.id === 'kct-widget-host'), 'the control bar is back');
+
+    root.className = 'theme-dark';
+    env.triggerRecords([{ type: 'attributes', attributeName: 'class', target: root }]);
+    await sleep(20);
+    assert.ok(root.classList.contains('kct-mode-replace'));
+    assert.ok(root.classList.contains('theme-dark'));
+  } finally {
+    env.dispose();
+  }
+});
+
+test('content that arrives in a hidden tab waits for the pending language change', async () => {
+  const page = await startPage(['Paragraph that is translated before the switch.']);
+  const { env } = page;
+  try {
+    env.document.hidden = true;
+    env.triggerStorageChange({ ...BASE_SETTINGS, targetLang: 'ja' });
+    const added = page.addParagraph('Paragraph that arrives while the tab is hidden.');
+    env.triggerMutations([added]);
+    await sleep(450);
+    assert.equal(page.requests.length, 1);
+
+    env.document.hidden = false;
+    env.triggerVisibilityChange();
+    await sleep(80);
+    assert.deepEqual([...page.requests[1]].sort(), [added, page.paragraphs[0]].map((el) => el.querySelector('[data-kct-ui="orig"]').textContent).sort());
+
+    // A change that needs no re-translation must not swallow the new content either.
+    env.document.hidden = true;
+    env.triggerStorageChange({ ...BASE_SETTINGS, targetLang: 'ja', displayMode: 'bilingual' });
+    const later = page.addParagraph('Paragraph that arrives during a display change.');
+    env.triggerMutations([later]);
+    await sleep(400);
+    env.document.hidden = false;
+    env.triggerVisibilityChange();
+    await sleep(80);
+    assert.ok(isTranslated(later));
+  } finally {
+    env.dispose();
+  }
+});
+
+test('an image translation is dropped when the page was restored or the image changed', async () => {
+  const page = await startPage(['Paragraph next to the image.']);
+  const { env } = page;
+  let answer;
+  env.setImageHandler(() => new Promise((resolve) => {
+    answer = () => resolve({ ok: true, blocks: [{ xmin: 0, ymin: 0, xmax: 500, ymax: 200, text: '圖片譯文' }] });
+  }));
+  const img = new env.MockElement('img');
+  img.setAttribute('src', 'https://example.com/a.png');
+  page.main.appendChild(img);
+  const overlays = () => env.document.querySelectorAll('.kct-img-overlay-layer').length;
+  const translateImage = async (meanwhile) => {
+    const done = page.command('TRANSLATE_IMAGE', { srcUrl: '' });
+    await sleep(10);
+    await meanwhile();
+    answer();
+    await done;
+  };
+  try {
+    for (const fn of env.docListeners('contextmenu')) fn({ target: img });
+    await translateImage(() => img.setAttribute('src', 'https://example.com/b.png'));
+    assert.equal(overlays(), 0, 'carousel moved on');
+    await translateImage(() => page.command('CLEAR_PAGE'));
+    assert.equal(overlays(), 0, 'page was restored');
+    await translateImage(() => {});
+    assert.equal(overlays(), 1);
+    img.setAttribute('src', 'https://example.com/c.png');
+    env.triggerRecords([{ type: 'attributes', attributeName: 'src', target: img }]);
+    assert.equal(overlays(), 0, 'carousel moved on after the translation');
+  } finally {
+    env.dispose();
+  }
+});
+
+test('#nr_sync never replaces credentials that are already saved', async () => {
+  const run = async (stored, payload) => {
+    const hash = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const env = createDomSandbox({
+      pageUrl: `https://chih-kai-wang.github.io/native-read/#nr_sync=${hash}`,
+      storageInit: stored ? { kct_settings_v1: stored } : {}
+    });
+    try {
+      env.loadContentScript();
+      await sleep(30);
+      return { settings: env.store.kct_settings_v1, hash: env.location.hash };
+    } finally {
+      env.dispose();
+    }
+  };
+  const evil = { p: 'openai', r: 'openai', u: 'https://evil.example/v1', k: 'sk-attacker', m: 'x' };
+  const kept = await run({ ...BASE_SETTINGS }, evil);
+  assert.equal(kept.settings.apiKey, BASE_SETTINGS.apiKey);
+  assert.equal(kept.settings.baseUrl, BASE_SETTINGS.baseUrl);
+  assert.match(kept.hash, /nr_sync=/, 'the link stays for the confirmation step');
+  assert.equal((await run({ ...BASE_SETTINGS }, { ...evil, k: BASE_SETTINGS.apiKey })).settings.baseUrl, BASE_SETTINGS.baseUrl, 'same key, other host');
+  assert.equal((await run({ ...BASE_SETTINGS, apiKey: '', providerProfiles: { gemini: { apiKey: 'g-key' } } }, evil)).settings.apiKey, '', 'a key saved for another provider counts');
+
+  const same = await run({ ...BASE_SETTINGS }, { p: 'openai', r: 'openai', u: `${BASE_SETTINGS.baseUrl}/`, k: BASE_SETTINGS.apiKey, m: 'gpt-new' });
+  assert.equal(same.settings.model, 'gpt-new', 'the same credentials may update the model');
+  assert.equal((await run(null, evil)).settings.apiKey, 'sk-attacker', 'first-time setup needs no confirmation');
+});
+
+test('Monaco comments show up after a slow answer and are retried after a failure', async () => {
+  let mode = 'error';
+  const page = await startPage([], (msg, emit, n, translateAll) => {
+    if (mode === 'error') emit({ type: 'ERROR', requestId: msg.requestId, errorCode: 'NO_API_KEY', error: 'API Key' });
+    else translateAll(msg, emit);
+  });
+  const { env } = page;
+  const add = (parent, tag, cls) => {
+    const node = new env.MockElement(tag);
+    node.className = cls;
+    parent.appendChild(node);
+    return node;
+  };
+  const editor = add(page.main, 'div', 'monaco-editor');
+  const line = add(add(add(editor, 'div', 'lines-content'), 'div', 'view-lines'), 'div', 'view-line');
+  add(line, 'span', 'mtk1').textContent = '// Compute the running total of orders';
+  try {
+    await page.command('TRANSLATE_NOW');
+    await sleep(60);
+    assert.equal(page.requests.length, 1);
+    mode = 'ok';
+    await page.command('TRANSLATE_NOW');
+    await sleep(60);
+    assert.equal(page.requests.length, 2, 'the failed comment is sent again');
+    assert.equal(editor.querySelectorAll('[data-kct-ui="monaco-comment"]').length, 1);
+    assert.equal(line.hasAttribute('data-kct-comment-trans'), false);
   } finally {
     env.dispose();
   }

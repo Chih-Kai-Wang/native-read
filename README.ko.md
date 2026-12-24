@@ -2,7 +2,7 @@
 
 [English](README.md) · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · **한국어** · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-**NativeRead (v2.9.2)**는 웹 페이지, PDF, 코드 주석, 내장 인포그래픽을 원본 페이지의 타이포그래피와 레이아웃을 유지한 채 번역하는 Manifest V3 브라우저 확장 프로그램이자 네이티브 iOS/macOS Safari 확장 앱·Android 네이티브 APK·모바일 PWA입니다. 기본적으로는 아무 동작도 하지 않으며, 사용자의 LLM API 키를 이용해 필요할 때만 실행되고 읽기 흐름을 방해하지 않도록 문단 단위로 스트리밍 번역합니다.
+**NativeRead (v3.0.0)**는 웹 페이지, PDF, 코드 주석, 내장 인포그래픽을 원본 페이지의 타이포그래피와 레이아웃을 유지한 채 번역하는 Manifest V3 브라우저 확장 프로그램이자 네이티브 iOS/macOS Safari 확장 앱·Android 네이티브 APK·모바일 PWA입니다. 기본적으로는 아무 동작도 하지 않으며, 사용자의 LLM API 키를 이용해 필요할 때만 실행되고 읽기 흐름을 방해하지 않도록 문단 단위로 스트리밍 번역합니다.
 
 ---
 
@@ -83,13 +83,14 @@ Chromium 119 이상(Chrome, Edge, Brave 또는 호환 브라우저)이 필요합
 - **모바일 PWA (`https://chih-kai-wang.github.io/native-read/`)**: iOS Safari 및 Android Chrome의 홈 화면에 설치할 수 있습니다. 모바일 PDF.js 리더(오버레이 / 분할 / 원본, Google Drive 링크 해석, 15 s 전체 다운로드 타임아웃, "새 탭에서 PDF 열기" 폴백 버튼 포함), 웹 URL 및 직접 붙여넣기 문서 번역기, Claude를 포함한 지원 제공자 스트리밍 번역, 오프라인 앱 셸(`docs/sw.js`), 로컬 IndexedDB 캐싱을 포함합니다.
 - **범용 유저스크립트 (`https://chih-kai-wang.github.io/native-read/nativeread.user.js`)**: iOS Safari(*Stay* 또는 *Userscripts* 경유) 및 Android 브라우저(*Tampermonkey*, *Lemur*, *Kiwi*, *Firefox*)에서 실행됩니다. 드래그 가능한 Shadow DOM `NR` 가장자리 탭을 주입하며 엄격한 페이지 CSP가 `fetch`를 차단할 경우 `GM_xmlhttpRequest`로 폴백합니다.
 - **Android 확장 ZIP (`https://chih-kai-wang.github.io/native-read/nativeread-android-extension.zip`)**: Chromium 기반 Android 브라우저(*Lemur*, *Kiwi*, *Quetta*, *Edge Android*)용 전체 MV3 패키지로 터치 선택 번역(`touchend` / `selectionchange`)을 지원합니다.
-- **로컬 QR 코드 `#nr_sync` 동기화**: 데스크톱 옵션 페이지에서 동기화 링크와 QR 코드를 생성합니다. 모바일에서 스캔하면 제공자, API 키, 모델, 환경설정이 PWA, 유저스크립트 또는 Android 확장 프로그램으로 가져와지며 URL 프래그먼트는 즉시 삭제됩니다.
+- **로컬 QR 코드 `#nr_sync` 동기화**: 데스크톱 옵션 페이지에서 동기화 링크와 QR 코드를 생성합니다. 모바일에서 스캔하면 제공자, API 키, 모델, 환경설정이 PWA, 유저스크립트 또는 Android 확장 프로그램으로 가져와지며 URL 프래그먼트는 즉시 삭제됩니다. 동기화 링크가 이미 저장된 자격 증명을 대체하는 경우, 대상 호스트를 표시하고 먼저 확인을 요청합니다.
 
 ### 업데이트
 
 - **유저스크립트**: `@updateURL`(`docs/nativeread.meta.js`), `@downloadURL`(`docs/nativeread.user.js`), `@homepageURL`, `@supportURL`이 포함되어 있어 Tampermonkey, Violentmonkey, Stay가 자동으로 업데이트할 수 있습니다.
 - **모바일 PWA**: 버전이 지정된 Service Worker 캐시(`nativeread-pwa-v<version>`)를 사용합니다. 새 Service Worker가 열린 페이지를 제어하게 되면 업데이트 배너가 나타나며 새로고침하면 새 버전이 적용됩니다.
 - **데스크톱 확장 프로그램(압축해제) 및 Android 확장 ZIP**: 팝업을 열면 GitHub Pages의 `version.json`을 확인합니다(24시간당 최대 1회, 옵션의 `checkForUpdates`로 전환 가능). 새 버전이 있으면 GitHub README로 연결되는 `有新版本 vX（目前 vY）/ 查看更新`를 표시합니다. 이러한 설치는 웹 스토어에서 관리되지 않으므로 업데이트 시에는 수동 재설치(최신 저장소를 pull하여 다시 로드하거나 업데이트된 Android ZIP을 다시 가져오기)가 필요합니다.
+- **자동 업데이트(macOS, git clone 설치)**: 복제한 폴더에서 `sh scripts/auto-update.sh install`을 한 번 실행하세요. 이후 매시간 로컬 변경이 없는 `main`을 GitHub 검사를 통과한 최신 버전으로 업데이트합니다. 확장 프로그램은 번역 중인 페이지나 열린 PDF가 없을 때 새 버전으로 전환되며, 팝업의 `立即更新`로 바로 적용할 수도 있습니다. `uninstall`로 끌 수 있습니다. 개발자 모드는 켜져 있어야 합니다. Android ZIP은 여전히 수동으로 다시 가져와야 합니다.
 
 ---
 
@@ -207,6 +208,7 @@ NativeRead는 브라우저에서 PDF가 렌더링되는 방식에 맞춘 두 가
 native-read/
 ├── manifest.json                 # MV3 매니페스트, 버전 단일 진실 공급원, 권한, Alt+T 명령
 ├── shared/
+│   ├── ui.css                    # 모든 화면이 공유하는 디자인 토큰과 기본 컨트롤
 │   ├── config.js                 # Schema v5 설정, 32개 제공자 레지스트리(PROVIDER_PRESETS), 사고 설정, URL/PDF 도우미
 │   ├── cache-db.js               # IndexedDB kct_cache_db_v2 20,000개 항목 LRU 캐시
 │   └── pdf-layout.mjs            # 순수 PDF 기하 레이아웃, 수식/LaTeX 보호, Computer Modern 세리프 감지 및 에코 방지 모듈
@@ -223,7 +225,8 @@ native-read/
 ├── options/                      # 설정 페이지, 제공자/모델 구성, 용어집, 로컬 QR 동기화, 캐시 제어
 ├── icons/                        # 확장 프로그램 아이콘 (16 / 48 / 128 px)
 ├── scripts/
-│   └── build-mobile.js           # 버전 스탬핑; 유저스크립트, meta.js, version.json, Android ZIP, PDF.js/아이콘 생성
+│   ├── build-mobile.js           # 버전 스탬핑; 유저스크립트, meta.js, version.json, Android ZIP, PDF.js/아이콘 생성
+│   └── userscript/runtime.js      # build-mobile.js가 결합하는 Userscript 런타임
 ├── docs/                         # GitHub Pages 모바일 PWA(index.html, app.js, app.css, sw.js, 생성된 providers.js 및 번들)
 ├── tests/                        # 오프라인 회귀 테스트 픽스처(링크/강조 보존용 tests/fixtures/inline-structure/ 포함)
 ├── LICENSE                       # MIT 라이선스

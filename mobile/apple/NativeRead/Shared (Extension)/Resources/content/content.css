@@ -2,12 +2,11 @@
 /* Note: Floating control pill & selection popover are encapsulated in Shadow DOM. */
 
 :root {
-  --kct-accent: #0284c7;
-  --kct-accent-soft: rgba(2, 132, 199, 0.08);
-  --kct-hairline: rgba(148, 163, 184, 0.45);
+  --kct-accent: #1f3fae;
+  --kct-accent-soft: rgba(31, 63, 174, 0.07);
+  --kct-hairline: rgba(110, 126, 170, 0.5);
   --kct-border: rgba(15, 23, 42, 0.12);
   --kct-text: #1e293b;
-  --kct-bilingual-ink: #475569;
   --kct-bg: rgba(255, 255, 255, 0.9);
 
   /* Default target language: Traditional Chinese (zh-TW) */
@@ -45,12 +44,11 @@ body[data-jp-theme-light="false"],
 html[data-theme="dark"],
 html.dark,
 body.theme-dark {
-  --kct-accent: #38bdf8;
-  --kct-accent-soft: rgba(56, 189, 248, 0.12);
-  --kct-hairline: rgba(148, 163, 184, 0.34);
+  --kct-accent: #adc1ff;
+  --kct-accent-soft: rgba(173, 193, 255, 0.14);
+  --kct-hairline: rgba(173, 193, 255, 0.36);
   --kct-border: rgba(255, 255, 255, 0.16);
   --kct-text: #f1f5f9;
-  --kct-bilingual-ink: #cbd5e1;
   --kct-bg: rgba(15, 23, 42, 0.9);
 }
 
@@ -91,7 +89,6 @@ html.kct-mode-bilingual .kct-trans-wrap [data-kct-atomic="box"] {
 html.kct-mode-replace [data-kct-has-trans="1"] {
   line-break: strict;
   font-kerning: normal;
-  text-wrap: pretty;
   text-autospace: normal;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -154,7 +151,9 @@ html.kct-mode-bilingual .kct-orig-wrap {
 
 html.kct-mode-bilingual .kct-trans-wrap {
   display: block;
-  color: var(--kct-bilingual-ink);
+  /* A softer version of the text's own colour, so it stays readable on dark or coloured sections too */
+  color: inherit;
+  color: color-mix(in srgb, currentcolor 80%, transparent);
   margin-top: 0.35em;
   padding-left: 10px;
   border-left: 2px solid var(--kct-hairline);
@@ -163,7 +162,6 @@ html.kct-mode-bilingual .kct-trans-wrap {
   font-weight: 400;
   line-break: strict;
   font-kerning: normal;
-  text-wrap: pretty;
   text-autospace: normal;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -203,6 +201,39 @@ html.kct-mode-bilingual [data-kct-inline-layout="1"] > .kct-trans-wrap {
   margin-left: 0.45em;
   padding-left: 0.45em;
   border-left: 1px solid var(--kct-hairline);
+}
+
+html.kct-mode-bilingual [data-kct-inline-layout="1"][data-kct-bidi="ltr"] > .kct-trans-wrap {
+  margin-right: 0.45em;
+  margin-left: 0;
+  padding-right: 0.45em;
+  padding-left: 0;
+  border-right: 1px solid var(--kct-hairline);
+  border-left: 0;
+}
+
+/* Translation written the other way round than the page (Arabic page -> Chinese): each paragraph takes
+   its direction from its text, while the page's own direction (list markers, layout) stays. */
+html.kct-mode-replace [data-kct-bidi],
+html.kct-mode-bilingual [data-kct-bidi] > .kct-trans-wrap {
+  unicode-bidi: plaintext;
+}
+
+html.kct-mode-replace [data-kct-bidi-align="right"],
+html.kct-mode-bilingual [data-kct-bidi-align="right"] > .kct-trans-wrap {
+  text-align: right;
+}
+
+html.kct-mode-replace [data-kct-bidi-align="left"],
+html.kct-mode-bilingual [data-kct-bidi-align="left"] > .kct-trans-wrap {
+  text-align: left;
+}
+
+html.kct-mode-bilingual [data-kct-bidi="ltr"] > .kct-trans-wrap {
+  padding-right: 10px;
+  padding-left: 0;
+  border-right: 2px solid var(--kct-hairline);
+  border-left: 0;
 }
 
 /* =========================================================
@@ -308,23 +339,21 @@ html:not(.kct-comments-on) .kct-monaco-layer {
   color: var(--kct-accent);
   border: 1px solid var(--kct-border);
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
-  opacity: 0.85;
-  transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease;
 }
 
 .kct-output-btn:hover {
   opacity: 1;
-  background: var(--kct-accent);
-  color: #ffffff;
-  border-color: transparent;
+  background: var(--kct-accent-soft);
+  color: var(--kct-accent);
+  border-color: var(--kct-accent);
 }
 
 .kct-output-trans {
   font-family: var(--kct-font-sans);
   color: var(--kct-text);
   background: var(--kct-accent-soft);
-  border-left: 2px solid var(--kct-accent);
-  border-radius: 0 6px 6px 0;
+  border-radius: 6px;
   padding: 8px 12px;
   margin-top: 8px;
   font-size: 13px;
@@ -407,7 +436,7 @@ html.kct-active.kct-mode-bilingual [data-kct-pdf-layer="1"] > p[data-kct-pdf-blo
   opacity: 0.76 !important;
   margin-bottom: 6px !important;
   padding-bottom: 6px !important;
-  border-bottom: 1px dashed rgba(148, 163, 184, 0.45) !important;
+  border-bottom: 1px dashed rgba(110, 126, 170, 0.5) !important;
 }
 
 /* =========================================================
@@ -490,6 +519,10 @@ html.kct-mode-original .kct-img-overlay-layer,
   display: none !important;
 }
 
+.kct-img-overlay-host:has(> picture > img[data-kct-img-mode="original"]) > .kct-img-overlay-layer {
+  display: none !important;
+}
+
 .kct-img-overlay-block {
   position: absolute;
   box-sizing: border-box;
@@ -537,7 +570,8 @@ html.kct-mode-replace [data-kct-structure-fallback="1"] > .kct-orig-wrap {
 
 html.kct-mode-replace [data-kct-structure-fallback="1"] > .kct-trans-wrap {
   display: block;
-  color: var(--kct-bilingual-ink);
+  color: inherit;
+  color: color-mix(in srgb, currentcolor 80%, transparent);
   margin-top: 0.35em;
   padding-left: 10px;
   border-left: 2px solid var(--kct-hairline);
@@ -546,7 +580,6 @@ html.kct-mode-replace [data-kct-structure-fallback="1"] > .kct-trans-wrap {
   font-weight: 400;
   line-break: strict;
   font-kerning: normal;
-  text-wrap: pretty;
   text-autospace: normal;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;

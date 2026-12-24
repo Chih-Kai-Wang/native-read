@@ -28,7 +28,7 @@ jobs:
       - name: Rebuild mobile/docs assets & verify text parity
         run: |
           node scripts/build-mobile.js
-          git diff --exit-code -- docs/providers.js docs/nativeread.user.js docs/nativeread.meta.js docs/version.json docs/sw.js docs/index.html docs/pdf-layout.mjs
+          git diff --exit-code -- docs/providers.js docs/tuning.js docs/nativeread.user.js docs/nativeread.meta.js docs/version.json docs/sw.js docs/index.html docs/pdf-layout.mjs
 
       - name: Verify Android extension ZIP allowlist
         run: |

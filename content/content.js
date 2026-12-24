@@ -12,7 +12,12 @@
     SETTINGS_KEY,
     isHostWhitelisted,
     toggleHostWhitelist,
-    formatApiError
+    formatApiError,
+    getMaxParallelRequests,
+    noteRequest,
+    loadRateLimits,
+    rememberRateLimit,
+    planBatchCount
   } = globalThis.KCTConfig;
 
   const SiteAnalyzer = globalThis.KCTSiteAnalyzer;
@@ -20,8 +25,6 @@
   const Renderer = globalThis.KCTRenderer;
 
   const {
-    SKIP_ANCESTOR_SELECTOR,
-    NAV_EXCLUDE_SELECTOR,
     isTopFrame,
     isElementVisible,
     classifyPage,
@@ -32,7 +35,10 @@
     collectUniversalCandidateElements
   } = SiteAnalyzer;
 
-  const MAX_CONCURRENT_BATCHES = 3;
+  // Text this far below the screen is translated ahead of time.
+  const prefetchMargin = () => Math.max(600, window.innerHeight || 800);
+  const MAX_AUTO_FAILURES = 2;
+  const DISPLAY_MODE_CLASSES = ['kct-mode-replace', 'kct-mode-bilingual', 'kct-mode-original'];
 
   // Shared mutable runtime state passed to renderer & notebook adapter
   const state = {
@@ -57,9 +63,21 @@
   let pageInfo = classifyPage();
   let lastPageKey = location.origin + location.pathname;
   let scanTimer = null;
+  let firstScheduledAt = 0;
+  let lastScanMs = 0;
+  let revealTimer = null;
   let hydrationTimers = [];
   let isProcessingQueue = false;
   let activeRequests = 0;
+  let slowedUntil = 0; // the provider answered "too many requests"
+  let resumesAt = 0; // when the request waiting for that limit goes out again
+
+  const failureCounts = new Map(); // item key -> failed attempts; automatic scans give up at MAX_AUTO_FAILURES
+  const sourceChanges = Renderer.createSourceChangeTracker(state, () => {
+    if (pageActive) scheduleScan(0);
+  });
+  state.onSourceChanged = sourceChanges.onStale;
+  const imageSourceKeys = new WeakMap(); // translated <img> -> source it was translated from
 
   const subframeStats = new Map(); // frameId -> { totalDetected, totalTranslated, isBusy, lastErrorMsg }
 
@@ -106,6 +124,8 @@
   }
 
   function isDarkPageHint() {
+    // Set by the renderer from the page's real background color.
+    if (document.documentElement?.classList.contains('kct-page-dark')) return true;
     if (document.body?.dataset?.jpThemeLight === 'false') return true;
     const html = document.documentElement;
     if (html?.getAttribute('data-theme') === 'dark' || html?.classList.contains('dark')) return true;
@@ -171,6 +191,11 @@
             }
             continue;
           }
+          if (hasGivenUp(job)) {
+            state.elementState.delete(el);
+            if (el.hasAttribute('data-kct-run')) SiteAnalyzer.rejectTextRun(el);
+            continue;
+          }
           state.elementState.set(el, 'queued');
           newlyVisible.push(job);
         }
@@ -183,7 +208,7 @@
           processQueue();
         }
       },
-      { rootMargin: '600px 0px', threshold: 0 }
+      { rootMargin: `${prefetchMargin()}px 0px`, threshold: 0 }
     );
     return lazyObserver;
   }
@@ -192,25 +217,30 @@
     const settings = state.settings;
     if (!settings || (!settings.enabled && !force)) return [];
 
+    SiteAnalyzer.resetHiddenSkipped();
     const roots = findContentRoots(settings.scope);
     const targetLangId = settings.targetLang || 'zh-TW';
     const useLazy = settings.lazyViewport !== false;
     const vh = window.innerHeight || 800;
 
     const immediate = [];
-    const candidates = collectUniversalCandidateElements(roots, settings.scope, state.elementState);
+    const candidates = collectUniversalCandidateElements(roots, settings.scope, state.elementState, targetLangId);
 
     for (const el of candidates) {
-      const { text, placeholders, nestedListEl } = extractBlockContent(el);
-      if (!shouldTranslateText(text, targetLangId)) continue;
+      const { text, placeholders, nestedListEl } = extractBlockContent(el, targetLangId);
+      if (!shouldTranslateText(text, targetLangId, SiteAnalyzer.getSourceLang(el))) continue;
 
-      const typo = probeTypography(el);
       const key = hashText(text);
+      if (!force && hasGivenUp({ key })) {
+        if (el.hasAttribute('data-kct-run')) SiteAnalyzer.rejectTextRun(el);
+        continue;
+      }
+      const typo = probeTypography(el);
       const job = { kind: 'block', el, key, text, placeholders, nestedListEl, typo };
 
       if (useLazy) {
         const rect = el.getBoundingClientRect();
-        const nearViewport = rect.bottom >= -200 && rect.top <= vh + 600;
+        const nearViewport = rect.bottom >= -200 && rect.top <= vh + prefetchMargin();
         if (nearViewport) {
           state.elementState.set(el, 'queued');
           immediate.push(job);
@@ -228,16 +258,17 @@
     return immediate;
   }
 
+  // What the reader is looking at first, then what comes next on the way down, then the rest.
   function sortViewportFirst(items) {
     const vh = window.innerHeight || 800;
-    return items.sort((a, b) => {
-      const ra = a.el.getBoundingClientRect();
-      const rb = b.el.getBoundingClientRect();
-      const aVis = ra.bottom >= -200 && ra.top <= vh + 500;
-      const bVis = rb.bottom >= -200 && rb.top <= vh + 500;
-      if (aVis !== bVis) return aVis ? -1 : 1;
-      return ra.top - rb.top;
+    const ranked = items.map((item) => {
+      const { top, bottom } = item.el.getBoundingClientRect();
+      const rank = bottom > 0 && top < vh ? 0 : (top >= vh ? 1 : 2);
+      return { item, rank, order: rank === 2 ? -bottom : top };
     });
+    ranked.sort((x, y) => x.rank - y.rank || x.order - y.order);
+    ranked.forEach(({ item }, i) => { items[i] = item; });
+    return items;
   }
 
   // =========================================================
@@ -252,6 +283,30 @@
         CodeOverlay.syncCmOverlays(state);
       }
     });
+  }
+
+  function buildRenderJob(item, zh, epoch) {
+    return {
+      kind: item.kind || 'block',
+      cmEditor: item.cmEditor,
+      monacoEditor: item.monacoEditor,
+      monacoBlock: item.monacoBlock,
+      el: item.el,
+      text: item.text,
+      zh,
+      placeholders: item.placeholders,
+      nestedListEl: item.nestedListEl,
+      commentInfo: item.commentInfo,
+      typo: item.typo,
+      epoch
+    };
+  }
+
+  async function renderJobs(jobs) {
+    await Renderer.renderJobsWithRAF(jobs, state.settings, CodeOverlay, state);
+    // The editor may have scrolled or changed since extraction: realign overlays with its current lines.
+    if (jobs.some((job) => job.monacoEditor)) scheduleCmSync();
+    updateWidgetUI();
   }
 
   function scheduleStreamRenderFlush() {
@@ -276,10 +331,7 @@
 
       const jobs = streamRenderBuffer.splice(0, streamRenderBuffer.length);
       renderChain = renderChain
-        .then(async () => {
-          await Renderer.renderJobsWithRAF(jobs, state.settings, CodeOverlay, state);
-          updateWidgetUI();
-        })
+        .then(() => renderJobs(jobs))
         .catch(() => {})
         .finally(resolveFlush);
     };
@@ -318,6 +370,14 @@
     }
 
     if (msg.type === 'HEARTBEAT') {
+      if (msg.stage === 'backoff' && (msg.status === 429 || msg.status === 503 || msg.status === 529)) {
+        slowedUntil = Date.now() + 90000; // same period as the service worker
+        if (msg.status === 429) {
+          rememberRateLimit(state.settings?.baseUrl);
+          resumesAt = Date.now() + Number(msg.waitMs || 0);
+          showLimitCountdown();
+        }
+      }
       return;
     }
 
@@ -327,17 +387,7 @@
       if (matchedItems && msg.zh) {
         req.receivedKeys.add(msg.key);
         for (const item of matchedItems) {
-          streamRenderBuffer.push({
-            kind: item.kind || 'block',
-            cmEditor: item.cmEditor,
-            el: item.el,
-            zh: msg.zh,
-            placeholders: item.placeholders,
-            nestedListEl: item.nestedListEl,
-            commentInfo: item.commentInfo,
-            typo: item.typo,
-            epoch: req.epoch
-          });
+          streamRenderBuffer.push(buildRenderJob(item, msg.zh, req.epoch));
         }
         scheduleStreamRenderFlush();
       }
@@ -356,6 +406,8 @@
     }
 
     if (msg.type === 'ERROR') {
+      // A daily quota never reaches the back-off above, and is saved by larger requests as well
+      if (/^(?:QUOTA_EXCEEDED|RATE_LIMITED)$/.test(msg.errorCode || '')) rememberRateLimit(state.settings?.baseUrl);
       if (req.timer) clearTimeout(req.timer);
       activeStreamRequests.delete(msg.requestId);
       req.reject({
@@ -428,13 +480,30 @@
     });
   }
 
-  function releaseUnreceivedItems(batch, receivedKeys) {
+  function hasGivenUp(item) {
+    return (failureCounts.get(item.key) || 0) >= MAX_AUTO_FAILURES;
+  }
+
+  function releaseItem(item) {
+    if (item.monacoBlock) {
+      state.monacoQueuedKeys?.get(item.monacoEditor)?.delete(item.monacoBlock.blockKey);
+    }
+    if (item.kind === 'comment') state.commentState.delete(item.el);
+    else state.elementState.delete(item.el);
+    if (item.el.hasAttribute?.('data-kct-run')) SiteAnalyzer.unwrapTextRun(item.el);
+  }
+
+  function releaseUnreceivedItems(batch, receivedKeys, { countFailure = false } = {}) {
     let missingCount = 0;
+    const missingKeys = new Set();
     for (const item of batch) {
       if (receivedKeys && receivedKeys.has(item.key)) continue;
-      if (item.kind === 'comment') state.commentState.delete(item.el);
-      else state.elementState.delete(item.el);
+      releaseItem(item);
+      missingKeys.add(item.key);
       missingCount += 1;
+    }
+    if (countFailure) {
+      for (const key of missingKeys) failureCounts.set(key, (failureCounts.get(key) || 0) + 1);
     }
     if (missingCount > 0) {
       state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - missingCount);
@@ -445,6 +514,19 @@
     if (!Array.isArray(state.pendingItems) || state.pendingItems.length === 0) return;
     const leftover = state.pendingItems.splice(0, state.pendingItems.length);
     releaseUnreceivedItems(leftover, null);
+  }
+
+  // The request was cancelled but the page stayed the same (page hidden, provider changed): put the
+  // blocks that never got rendered back into the pool, otherwise they would stay 'queued' forever.
+  async function recoverCancelledBatch(batch, batchEpoch) {
+    if (batchEpoch !== state.translationEpoch) return;
+    await waitForAllRenders();
+    if (batchEpoch !== state.translationEpoch) return;
+    releaseUnreceivedItems(batch.filter((item) => (
+      item.monacoBlock ||
+      (item.kind === 'comment' ? state.commentState : state.elementState).get(item.el) === 'queued'
+    )), null);
+    if (pageActive) scheduleScan();
   }
 
   function isCircuitBreakingError(errorCode, msg) {
@@ -458,7 +540,10 @@
       'RATE_LIMIT',
       'OVERLOADED',
       'AUTH_ERROR',
+      'LOCAL_FORBIDDEN',
+      'HTTP_400',
       'HTTP_401',
+      'HTTP_402',
       'HTTP_403',
       'HTTP_404',
       'HTTP_429',
@@ -468,7 +553,7 @@
       return true;
     }
     const txt = String(msg || '');
-    return /\bHTTP\s+(?:401|403|404|429|503|529)\b|high demand|quota|API Key/i.test(txt);
+    return /\bHTTP\s+(?:400|401|402|403|404|429|503|529)\b|high demand|quota|API Key/i.test(txt);
   }
 
   async function translateBatchViaFallback(batch, uniqueItems, pageContext, batchEpoch) {
@@ -482,7 +567,7 @@
 
     if (!response?.ok) {
       state.lastErrorMsg = response?.error || '翻譯失敗';
-      releaseUnreceivedItems(batch, null);
+      releaseUnreceivedItems(batch, null, { countFailure: true });
       if (isCircuitBreakingError(response?.errorCode, response?.error)) {
         state.haltedByError = true;
         releasePendingItems();
@@ -502,27 +587,14 @@
       const hit = results[item.key];
       if (hit?.zh) {
         matchedKeys.add(item.key);
-        jobs.push({
-          kind: item.kind || 'block',
-          cmEditor: item.cmEditor,
-          el: item.el,
-          zh: hit.zh,
-          placeholders: item.placeholders,
-          nestedListEl: item.nestedListEl,
-          commentInfo: item.commentInfo,
-          typo: item.typo,
-          epoch: batchEpoch
-        });
+        jobs.push(buildRenderJob(item, hit.zh, batchEpoch));
       }
     }
-    releaseUnreceivedItems(batch, matchedKeys);
+    releaseUnreceivedItems(batch, matchedKeys, { countFailure: true });
 
     if (jobs.length > 0 && batchEpoch === state.translationEpoch) {
       renderChain = renderChain
-        .then(async () => {
-          await Renderer.renderJobsWithRAF(jobs, state.settings, CodeOverlay, state);
-          updateWidgetUI();
-        })
+        .then(() => renderJobs(jobs))
         .catch(() => {});
       await renderChain;
     }
@@ -530,153 +602,52 @@
   }
 
   function takeNextBatch() {
-    const maxCount = Number(state.settings?.batchSize || 20);
-    const maxChars = Number(state.settings?.maxBatchChars || 5500);
-    const batch = [];
-    let chars = 0;
-
-    while (state.pendingItems.length > 0 && batch.length < maxCount) {
-      const next = state.pendingItems[0];
-      if (!next.el || !next.el.isConnected) {
-        state.pendingItems.shift();
-        state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
-        continue;
-      }
-      if (batch.length > 0 && chars + next.text.length > maxChars) {
-        break;
-      }
-      state.pendingItems.shift();
-      batch.push(next);
-      chars += next.text.length;
+    // Drop what the page removed while it was waiting.
+    const waiting = state.pendingItems.filter((item) => {
+      if (item.el?.isConnected) return true;
+      if (item.monacoBlock) releaseItem(item); // editors recycle line nodes; the comment is still there
+      state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
+      return false;
+    });
+    state.pendingItems.splice(0, state.pendingItems.length, ...waiting);
+    sortViewportFirst(state.pendingItems); // the reader may have scrolled since they were queued
+    const count = planBatchCount(state.pendingItems, {
+      baseUrl: state.settings?.baseUrl,
+      freeSlots: maxParallel() - activeRequests,
+      maxCount: Number(state.settings?.batchSize || 20),
+      maxChars: Number(state.settings?.maxBatchChars || 5500),
+      slowed: Date.now() < slowedUntil
+    });
+    const batch = state.pendingItems.splice(0, count);
+    if (batch.length > 0) noteRequest(state.settings?.baseUrl);
+    // The same words elsewhere on the page share this answer instead of being paid for again.
+    const keys = new Set(batch.map((item) => item.key));
+    for (let i = state.pendingItems.length - 1; i >= 0; i--) {
+      if (keys.has(state.pendingItems[i].key)) batch.push(...state.pendingItems.splice(i, 1));
     }
     return batch;
   }
 
+  function maxParallel() {
+    return Date.now() < slowedUntil ? 1 : getMaxParallelRequests(state.settings?.baseUrl);
+  }
+
+  const queueWorkers = new Set();
+
   async function processQueue() {
-    if (isProcessingQueue || state.haltedByError) return;
+    if (state.haltedByError) return;
+    if (isProcessingQueue) {
+      addQueueWorkers(); // text that just scrolled into view must not wait for a running batch
+      return;
+    }
     isProcessingQueue = true;
     state.lastErrorMsg = '';
     state.fallbackNotice = '';
     updateWidgetUI();
 
     try {
-      const workers = [];
-      const spawnWorker = async () => {
-        while (state.pendingItems.length > 0 && pageActive && !state.haltedByError) {
-          const batch = takeNextBatch();
-          if (batch.length === 0) break;
-
-          const uniqueMap = new Map();
-          const itemsByKey = new Map();
-          for (const item of batch) {
-            if (!uniqueMap.has(item.key)) {
-              uniqueMap.set(item.key, {
-                key: item.key,
-                text: item.text,
-                kind: item.kind || 'block'
-              });
-              itemsByKey.set(item.key, []);
-            }
-            itemsByKey.get(item.key).push(item);
-          }
-
-          const uniqueItems = Array.from(uniqueMap.values());
-          const pageContext = getPageContext();
-          const batchEpoch = state.translationEpoch;
-          const useStream = state.settings?.streamTranslation !== false;
-
-          activeRequests += 1;
-          updateWidgetUI();
-
-          try {
-            if (useStream) {
-              const receivedKeys = new Set();
-              let needFallback = false;
-              let streamErrObj = null;
-
-              try {
-                const res = await sendBatchOverStreamPort(
-                  itemsByKey,
-                  uniqueItems,
-                  pageContext,
-                  batchEpoch,
-                  receivedKeys
-                );
-                if (res?.cancelled || batchEpoch !== state.translationEpoch) {
-                  continue;
-                }
-                if (res?.fallbackUsed?.label) {
-                  state.fallbackNotice = `已改用備援 ${res.fallbackUsed.label}`;
-                }
-                // Wait for any buffered rAF renders to complete before counting missing keys
-                await waitForAllRenders();
-                releaseUnreceivedItems(batch, receivedKeys);
-              } catch (errObj) {
-                streamErrObj = errObj;
-                if (batchEpoch !== state.translationEpoch) continue;
-                await waitForAllRenders();
-                if (errObj?.portFallback) {
-                  needFallback = true;
-                } else {
-                  state.lastErrorMsg = errObj?.error || '翻譯失敗';
-                  releaseUnreceivedItems(batch, receivedKeys);
-                  if (isCircuitBreakingError(errObj?.errorCode, errObj?.error)) {
-                    state.haltedByError = true;
-                    releasePendingItems();
-                    resetLazyObserver();
-                    break;
-                  }
-                }
-              }
-
-              if (needFallback && batchEpoch === state.translationEpoch && !state.haltedByError) {
-                const remainingBatch = batch.filter((it) => !receivedKeys.has(it.key));
-                const remainingUnique = uniqueItems.filter((it) => !receivedKeys.has(it.key));
-                if (remainingUnique.length > 0) {
-                  try {
-                    await translateBatchViaFallback(remainingBatch, remainingUnique, pageContext, batchEpoch);
-                  } catch (fbErr) {
-                    if (batchEpoch !== state.translationEpoch) continue;
-                    state.lastErrorMsg = fbErr?.message || streamErrObj?.error || '通訊失敗';
-                    releaseUnreceivedItems(remainingBatch, null);
-                    if (isCircuitBreakingError(fbErr?.errorCode, state.lastErrorMsg)) {
-                      state.haltedByError = true;
-                      releasePendingItems();
-                      resetLazyObserver();
-                      break;
-                    }
-                  }
-                }
-              }
-            } else {
-              await translateBatchViaFallback(batch, uniqueItems, pageContext, batchEpoch);
-            }
-          } catch (err) {
-            if (batchEpoch !== state.translationEpoch) continue;
-            state.lastErrorMsg = err?.message || '通訊失敗';
-            releaseUnreceivedItems(batch, null);
-            if (isCircuitBreakingError(err?.errorCode, state.lastErrorMsg)) {
-              state.haltedByError = true;
-              releasePendingItems();
-              resetLazyObserver();
-              break;
-            }
-          } finally {
-            activeRequests -= 1;
-            updateWidgetUI();
-          }
-        }
-      };
-
-      const batchTarget = Math.max(1, Number(state.settings?.batchSize || 20));
-      const concurrency = Math.min(
-        MAX_CONCURRENT_BATCHES,
-        Math.max(1, Math.ceil(state.pendingItems.length / batchTarget))
-      );
-      for (let i = 0; i < concurrency; i++) {
-        workers.push(spawnWorker());
-      }
-      await Promise.all(workers);
+      addQueueWorkers();
+      while (queueWorkers.size > 0) await Promise.all(queueWorkers);
       await waitForAllRenders();
     } finally {
       isProcessingQueue = false;
@@ -688,15 +659,141 @@
     }
   }
 
+  // One worker per request in flight. A new worker takes its batch at once, so the loop sees the queue shrink.
+  function addQueueWorkers() {
+    while (state.pendingItems.length > 0 && queueWorkers.size < maxParallel() && pageActive && !state.haltedByError) {
+      const worker = runQueueWorker().catch(() => {}).finally(() => queueWorkers.delete(worker));
+      queueWorkers.add(worker);
+    }
+  }
+
+  async function runQueueWorker() {
+    while (state.pendingItems.length > 0 && pageActive && !state.haltedByError) {
+      if (queueWorkers.size > maxParallel()) break; // the provider started limiting requests
+      const batch = takeNextBatch();
+      if (batch.length === 0) break;
+
+      const uniqueMap = new Map();
+      const itemsByKey = new Map();
+      for (const item of batch) {
+        if (!uniqueMap.has(item.key)) {
+          uniqueMap.set(item.key, {
+            key: item.key,
+            text: item.text,
+            kind: item.kind || 'block'
+          });
+          itemsByKey.set(item.key, []);
+        }
+        itemsByKey.get(item.key).push(item);
+      }
+
+      const uniqueItems = Array.from(uniqueMap.values());
+      const pageContext = getPageContext();
+      const batchEpoch = state.translationEpoch;
+      const useStream = state.settings?.streamTranslation !== false;
+
+      activeRequests += 1;
+      updateWidgetUI();
+
+      try {
+        if (useStream) {
+          const receivedKeys = new Set();
+          let needFallback = false;
+          let streamErrObj = null;
+
+          try {
+            const res = await sendBatchOverStreamPort(
+              itemsByKey,
+              uniqueItems,
+              pageContext,
+              batchEpoch,
+              receivedKeys
+            );
+            if (res?.cancelled || batchEpoch !== state.translationEpoch) {
+              await recoverCancelledBatch(batch, batchEpoch);
+              continue;
+            }
+            if (res?.fallbackUsed?.label) {
+              state.fallbackNotice = `已改用備援 ${res.fallbackUsed.label}`;
+            }
+            // Wait for any buffered rAF renders to complete before counting missing keys
+            await waitForAllRenders();
+            releaseUnreceivedItems(batch, receivedKeys, { countFailure: true });
+          } catch (errObj) {
+            streamErrObj = errObj;
+            if (batchEpoch !== state.translationEpoch) continue;
+            await waitForAllRenders();
+            if (errObj?.portFallback) {
+              needFallback = true;
+            } else {
+              state.lastErrorMsg = errObj?.error || '翻譯失敗';
+              releaseUnreceivedItems(batch, receivedKeys, { countFailure: true });
+              if (isCircuitBreakingError(errObj?.errorCode, errObj?.error)) {
+                state.haltedByError = true;
+                releasePendingItems();
+                resetLazyObserver();
+                break;
+              }
+            }
+          }
+
+          if (needFallback && batchEpoch === state.translationEpoch && !state.haltedByError) {
+            const remainingBatch = batch.filter((it) => !receivedKeys.has(it.key));
+            const remainingUnique = uniqueItems.filter((it) => !receivedKeys.has(it.key));
+            if (remainingUnique.length > 0) {
+              try {
+                await translateBatchViaFallback(remainingBatch, remainingUnique, pageContext, batchEpoch);
+              } catch (fbErr) {
+                if (batchEpoch !== state.translationEpoch) continue;
+                state.lastErrorMsg = fbErr?.message || streamErrObj?.error || '通訊失敗';
+                releaseUnreceivedItems(remainingBatch, null, { countFailure: true });
+                if (isCircuitBreakingError(fbErr?.errorCode, state.lastErrorMsg)) {
+                  state.haltedByError = true;
+                  releasePendingItems();
+                  resetLazyObserver();
+                  break;
+                }
+              }
+            }
+          }
+        } else {
+          await translateBatchViaFallback(batch, uniqueItems, pageContext, batchEpoch);
+        }
+      } catch (err) {
+        if (batchEpoch !== state.translationEpoch) continue;
+        state.lastErrorMsg = err?.message || '通訊失敗';
+        releaseUnreceivedItems(batch, null, { countFailure: true });
+        if (isCircuitBreakingError(err?.errorCode, state.lastErrorMsg)) {
+          state.haltedByError = true;
+          releasePendingItems();
+          resetLazyObserver();
+          break;
+        }
+      } finally {
+        activeRequests -= 1;
+        updateWidgetUI();
+      }
+    }
+  }
+
   function scanAndTranslate(force = false) {
     if (!state.settings || !pageActive) return;
     if (state.haltedByError && !force) return;
+    // A hidden tab whose settings changed is re-translated as a whole once it becomes visible.
+    if (pendingVisibilitySync && !force) return;
+    const scanStart = Date.now();
+    createFloatingWidget(); // only acts when the page threw the previous one away
     CodeOverlay.injectOutputTranslateButtons(state.settings, getPageContext());
     if (!state.settings.enabled && !force) return;
     lastAppliedSettings = snapshotRenderSettings(state.settings);
 
     const newBlocks = collectCandidateBlocks(force);
-    const newComments = CodeOverlay.collectCodeComments(force, state.settings, state);
+    const newComments = CodeOverlay.collectCodeComments(force, state.settings, state).filter((item) => {
+      if (force || !hasGivenUp(item)) return true;
+      releaseItem(item);
+      return false;
+    });
+    lastScanMs = Date.now() - scanStart;
     const newItems = [...newBlocks, ...newComments];
 
     if (newItems.length > 0 || state.pendingItems.length > 0) {
@@ -712,31 +809,53 @@
     }
   }
 
+  // Client-side navigation: drop everything that belongs to the previous page. Rendered blocks that
+  // survive the navigation stay translated (they carry data-kct-has-trans).
+  function syncPageKey() {
+    const curKey = location.origin + location.pathname;
+    if (curKey === lastPageKey) return;
+    lastPageKey = curKey;
+    pageInfo = classifyPage();
+    cancelAllActiveStreams();
+    resetLazyObserver();
+    state.translationEpoch += 1;
+    state.elementState = new WeakMap();
+    state.commentState = new WeakMap();
+    state.monacoQueuedKeys = new WeakMap();
+    state.totalDetected = 0;
+    state.totalTranslated = 0;
+    state.pendingItems.length = 0;
+    state.lastErrorMsg = '';
+    state.fallbackNotice = '';
+    state.haltedByError = false;
+    resetRetryLimits();
+    if (isTopFrame()) subframeStats.clear();
+  }
+
+  function resetRetryLimits() {
+    failureCounts.clear();
+    SiteAnalyzer.resetRejectedRuns();
+    sourceChanges.reset();
+  }
+
   function scheduleScan(delay = 300) {
+    const now = Date.now();
     if (scanTimer) clearTimeout(scanTimer);
+    else firstScheduledAt = now;
+    // Debounce, but never starve: a ticker that mutates the DOM non-stop must not postpone the scan forever.
+    const maxWait = Math.max(1000, lastScanMs * 10);
+    const wait = Math.min(delay, Math.max(0, firstScheduledAt + maxWait - now));
     scanTimer = setTimeout(() => {
-      const curKey = location.origin + location.pathname;
-      if (curKey !== lastPageKey) {
-        lastPageKey = curKey;
-        pageInfo = classifyPage();
-        cancelAllActiveStreams();
-        resetLazyObserver();
-        state.translationEpoch += 1;
-        state.totalDetected = 0;
-        state.totalTranslated = 0;
-        state.pendingItems.length = 0;
-        state.lastErrorMsg = '';
-        state.fallbackNotice = '';
-        state.haltedByError = false;
-        if (isTopFrame()) subframeStats.clear();
-      }
+      scanTimer = null;
+      syncPageKey();
       if (!pageActive || state.haltedByError) return;
       scanAndTranslate(false);
-    }, delay);
+    }, wait);
   }
 
   function resetAndClearPage(deactivate = false) {
     state.haltedByError = false;
+    resetRetryLimits();
     clearHydrationTimers();
     cancelAllActiveStreams();
     resetLazyObserver();
@@ -801,124 +920,106 @@
   const WIDGET_SHADOW_CSS = `
     :host {
       all: initial;
-      color-scheme: light dark;
+      color-scheme: light;
       position: fixed;
       right: max(12px, env(safe-area-inset-right, 12px));
       bottom: max(14px, env(safe-area-inset-bottom, 14px));
       z-index: 2147483000;
       pointer-events: none;
-      --kct-accent: #0284c7;
-      --kct-accent-soft: rgba(2, 132, 199, 0.12);
-      --kct-star: #f59e0b;
-      --kct-border: rgba(15, 23, 42, 0.12);
-      --kct-text: #0f172a;
-      --kct-muted: #64748b;
-      --kct-bg: rgba(255, 255, 255, 0.88);
-      --kct-pill-bg: rgba(15, 23, 42, 0.06);
-      --kct-pill-active: #ffffff;
-      --kct-shadow: 0 10px 30px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.08);
-      --kct-font: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", "Segoe UI", sans-serif;
-    }
-
-    @media (prefers-color-scheme: dark) {
-      :host {
-        --kct-accent: #38bdf8;
-        --kct-accent-soft: rgba(56, 189, 248, 0.16);
-        --kct-border: rgba(255, 255, 255, 0.15);
-        --kct-text: #f1f5f9;
-        --kct-muted: #94a3b8;
-        --kct-bg: rgba(15, 23, 42, 0.88);
-        --kct-pill-bg: rgba(255, 255, 255, 0.1);
-        --kct-pill-active: rgba(255, 255, 255, 0.18);
-        --kct-shadow: 0 10px 32px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
-      }
+      --kct-accent: #1f3fae;
+      --kct-accent-soft: #e0e8f8;
+      --kct-on-accent: #ffffff;
+      --kct-error: #a92f2b;
+      --kct-border: rgba(18, 26, 51, 0.2);
+      --kct-text: #121a33;
+      --kct-muted: #46526f;
+      --kct-bg: #ffffff;
+      --kct-shadow: 0 8px 24px rgba(18, 26, 51, 0.18), 0 1px 3px rgba(18, 26, 51, 0.1);
+      --kct-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
     }
 
     :host(.kct-dark) {
       color-scheme: dark;
-      --kct-accent: #38bdf8;
-      --kct-accent-soft: rgba(56, 189, 248, 0.16);
-      --kct-border: rgba(255, 255, 255, 0.15);
-      --kct-text: #f1f5f9;
-      --kct-muted: #94a3b8;
-      --kct-bg: rgba(15, 23, 42, 0.88);
-      --kct-pill-bg: rgba(255, 255, 255, 0.1);
-      --kct-pill-active: rgba(255, 255, 255, 0.18);
-      --kct-shadow: 0 10px 32px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
+      --kct-accent: #adc1ff;
+      --kct-accent-soft: #2b3b74;
+      --kct-on-accent: #101b45;
+      --kct-error: #ffb0a8;
+      --kct-border: rgba(200, 214, 250, 0.26);
+      --kct-text: #ecf0fa;
+      --kct-muted: #bcc7e2;
+      --kct-bg: #18244f;
+      --kct-shadow: 0 10px 28px rgba(4, 8, 28, 0.55);
+    }
+
+    button {
+      all: unset;
+      box-sizing: border-box;
+      cursor: pointer;
+      font-family: var(--kct-font);
+    }
+
+    button:focus-visible,
+    select:focus-visible {
+      outline: 2px solid var(--kct-accent);
+      outline-offset: 1px;
     }
 
     .kct-pill {
       pointer-events: auto;
-      font-family: var(--kct-font);
-      color: var(--kct-text);
-      background: var(--kct-bg);
-      backdrop-filter: blur(18px) saturate(165%);
-      -webkit-backdrop-filter: blur(18px) saturate(165%);
-      border: 1px solid var(--kct-border);
-      border-radius: 999px;
-      box-shadow: var(--kct-shadow);
-      padding: 5px 8px;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      font-size: 12px;
+      gap: 4px;
+      box-sizing: border-box;
+      height: 42px;
+      padding: 0 5px;
+      border: 1px solid var(--kct-border);
+      border-radius: 10px;
+      background: var(--kct-bg);
+      box-shadow: var(--kct-shadow);
+      color: var(--kct-text);
+      font-family: var(--kct-font);
+      font-size: 13px;
       line-height: 1.2;
       user-select: none;
-      box-sizing: border-box;
-      transition: opacity 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
-    }
-
-    .kct-pill.kct-collapsed {
-      padding: 5px 10px;
     }
 
     .kct-brand {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      font-weight: 700;
-      color: var(--kct-text);
-      cursor: pointer;
-      padding: 3px 6px;
-      border-radius: 999px;
-      border: none;
-      background: transparent;
-      font-family: inherit;
-      font-size: 12px;
+      gap: 7px;
+      height: 32px;
+      padding: 0 8px;
+      border-radius: 6px;
+      font-weight: 600;
       touch-action: none;
     }
 
-    .kct-brand:hover {
-      background: var(--kct-pill-bg);
-    }
-
     .kct-dot {
+      flex: none;
       width: 7px;
       height: 7px;
       border-radius: 50%;
-      background: #0ea5e9;
-      flex-shrink: 0;
+      background: var(--kct-accent);
     }
 
     .kct-dot.kct-busy {
-      background: #f59e0b;
-      animation: kct-pulse 1.1s infinite ease-in-out;
+      animation: kct-pulse 1.2s infinite ease-in-out;
     }
 
     .kct-dot.kct-err {
-      background: #ef4444;
+      background: var(--kct-error);
     }
 
     @keyframes kct-pulse {
-      0%, 100% { transform: scale(1); opacity: 1; }
-      50% { transform: scale(1.38); opacity: 0.55; }
+      50% { opacity: 0.25; }
     }
 
     .kct-status {
-      color: var(--kct-muted);
-      font-size: 11px;
-      max-width: 118px;
+      max-width: 150px;
+      padding-right: 6px;
       overflow: hidden;
+      color: var(--kct-muted);
+      font-variant-numeric: tabular-nums;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
@@ -926,19 +1027,13 @@
     .kct-controls {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
+      gap: 2px;
     }
 
     .kct-pill.kct-collapsed .kct-controls,
-    .kct-pill.kct-collapsed .kct-status {
-      display: none;
-    }
-
+    .kct-pill.kct-collapsed .kct-status,
+    .kct-pill.kct-collapsed .kct-brand-full,
     .kct-brand-compact {
-      display: none;
-    }
-
-    .kct-pill.kct-collapsed .kct-brand-full {
       display: none;
     }
 
@@ -948,103 +1043,115 @@
 
     .kct-seg {
       display: inline-flex;
-      background: var(--kct-pill-bg);
-      border-radius: 999px;
-      padding: 2px;
-      gap: 2px;
-    }
-
-    button {
-      all: unset;
-      box-sizing: border-box;
-      cursor: pointer;
-      padding: 4px 8px;
-      border-radius: 999px;
-      font-family: var(--kct-font);
-      font-size: 12px;
-      line-height: 1.2;
-      color: var(--kct-muted);
-      transition: background 0.15s ease, color 0.15s ease;
-    }
-
-    button:hover {
-      background: var(--kct-pill-bg);
-      color: var(--kct-text);
+      height: 30px;
+      margin-right: 4px;
+      overflow: hidden;
+      border: 1px solid var(--kct-border);
+      border-radius: 6px;
     }
 
     .kct-seg button {
-      background: transparent;
-      padding: 4px 9px;
-      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      padding: 0 10px;
+      color: var(--kct-muted);
+    }
+
+    .kct-seg button + button {
+      border-left: 1px solid var(--kct-border);
     }
 
     .kct-seg button.kct-active {
-      background: var(--kct-pill-active);
+      background: var(--kct-accent-soft);
       color: var(--kct-accent);
       font-weight: 600;
-      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+    }
+
+    .kct-seg button:focus-visible {
+      outline-offset: -3px;
     }
 
     .kct-lang-select {
       appearance: none;
       -webkit-appearance: none;
-      border: 1px solid transparent;
-      background: var(--kct-pill-bg);
-      color: var(--kct-text);
-      font-family: var(--kct-font);
-      font-size: 11px;
-      font-weight: 500;
-      padding: 4px 8px;
-      border-radius: 999px;
-      cursor: pointer;
-      outline: none;
+      height: 30px;
       max-width: 92px;
+      padding: 0 8px;
+      border: 1px solid var(--kct-border);
+      border-radius: 6px;
+      background: var(--kct-bg);
+      color: var(--kct-text);
+      font: inherit;
+      cursor: pointer;
     }
 
-    .kct-lang-select:hover,
-    .kct-lang-select:focus {
-      border-color: var(--kct-border);
+    .kct-lang-select option {
+      background: var(--kct-bg);
+      color: var(--kct-text);
     }
 
     .kct-icon-btn {
-      padding: 4px 7px;
-      font-size: 13px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
+      display: inline-grid;
+      flex: none;
+      place-items: center;
+      width: 32px;
+      height: 32px;
+      border-radius: 6px;
+      color: var(--kct-muted);
+    }
+
+    .kct-icon-btn svg {
+      display: block;
+      width: 18px;
+      height: 18px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.6;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .kct-brand:hover,
+    .kct-icon-btn:hover {
+      background: var(--kct-accent-soft);
+      color: var(--kct-accent);
     }
 
     .kct-star-btn.kct-starred {
-      color: var(--kct-star);
+      color: var(--kct-accent);
     }
 
-    .kct-close-btn:hover {
-      color: #ef4444;
+    .kct-star-btn.kct-starred svg {
+      fill: currentColor;
     }
 
     @media (max-width: 640px) {
       .kct-pill {
         max-width: calc(100vw - 24px);
+        height: 48px;
         overflow-x: auto;
-        padding: 6px 10px;
-        gap: 6px;
         scrollbar-width: none;
       }
+
       .kct-pill::-webkit-scrollbar {
         display: none;
       }
-      .kct-brand,
-      .kct-seg button,
-      .kct-lang-select,
-      .kct-icon-btn {
-        min-height: 32px;
-        padding: 5px 10px;
-        font-size: 12px;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
+
+      .kct-pill > *,
+      .kct-controls > * {
         flex-shrink: 0;
       }
+
+      .kct-seg,
+      .kct-lang-select,
+      .kct-icon-btn,
+      .kct-brand {
+        height: 40px;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .kct-dot { animation: none !important; }
     }
   `;
 
@@ -1056,8 +1163,31 @@
     }
   }
 
+  const WIDGET_ICONS = {
+    star: ['M10 2.8l2.2 4.6 5 .7-3.6 3.5.9 5L10 14.2l-4.5 2.4.9-5L2.8 8.1l5-.7z'],
+    rescan: ['M16 10a6 6 0 1 1-1.8-4.3', 'M16.2 2.8v3.4h-3.4'],
+    settings: ['M3 6h7M14 6h3M3 14h3M10 14h7', 'M14 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0', 'M10 14a2 2 0 1 1-4 0 2 2 0 0 1 4 0'],
+    close: ['M5 5l10 10M15 5L5 15']
+  };
+
+  function setWidgetIcon(btn, name, label) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 20 20');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const d of WIDGET_ICONS[name]) {
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', d);
+      svg.appendChild(path);
+    }
+    btn.replaceChildren(svg);
+    btn.setAttribute('aria-label', label);
+  }
+
   function createFloatingWidget() {
-    if (!isTopFrame() || widgetHostEl) return;
+    if (!isTopFrame() || widgetHostEl?.isConnected) return;
+    widgetHostEl = null;
+    widgetShadow = null;
     if (state.settings && state.settings.showFloatingBall === false) return;
     if (!document.body) return;
 
@@ -1080,7 +1210,7 @@
     const brand = document.createElement('button');
     brand.type = 'button';
     brand.className = 'kct-brand';
-    brand.title = 'NativeRead — 點擊展開或收起翻譯控制列';
+    brand.title = '展開或收起控制列';
 
     const dot = document.createElement('span');
     dot.className = 'kct-dot';
@@ -1137,9 +1267,9 @@
     const seg = document.createElement('div');
     seg.className = 'kct-seg';
     const modes = [
-      { id: 'replace', label: '譯文', title: '以原版排版風格呈現譯文' },
-      { id: 'original', label: '原文', title: '瞬間切回網頁原文' },
-      { id: 'bilingual', label: '雙語', title: '簡潔雙語對照模式' }
+      { id: 'replace', label: '譯文', title: '只顯示譯文' },
+      { id: 'original', label: '原文', title: '只顯示原文' },
+      { id: 'bilingual', label: '雙語', title: '原文與譯文對照' }
     ];
     for (const m of modes) {
       const btn = document.createElement('button');
@@ -1158,7 +1288,8 @@
     // Target language selector
     const langSelect = document.createElement('select');
     langSelect.className = 'kct-lang-select';
-    langSelect.title = '切換目標翻譯語言';
+    langSelect.title = '翻譯成';
+    langSelect.setAttribute('aria-label', '翻譯成');
     for (const lang of Object.values(TARGET_LANGUAGES)) {
       const opt = document.createElement('option');
       opt.value = lang.id;
@@ -1181,7 +1312,7 @@
     const starBtn = document.createElement('button');
     starBtn.type = 'button';
     starBtn.className = 'kct-icon-btn kct-star-btn';
-    starBtn.textContent = '☆';
+    setWidgetIcon(starBtn, 'star', '自動翻譯這個網站');
     starBtn.addEventListener('click', async () => {
       if (typeof toggleHostWhitelist !== 'function') return;
       try {
@@ -1197,8 +1328,8 @@
     const rescanBtn = document.createElement('button');
     rescanBtn.type = 'button';
     rescanBtn.className = 'kct-icon-btn';
-    rescanBtn.textContent = '↻';
-    rescanBtn.title = '重新掃描並翻譯目前頁面（含程式碼註解與內嵌框架）';
+    setWidgetIcon(rescanBtn, 'rescan', '重新掃描並翻譯');
+    rescanBtn.title = '重新掃描並翻譯';
     rescanBtn.addEventListener('click', async () => {
       try {
         await chrome.runtime.sendMessage({
@@ -1214,8 +1345,8 @@
     const optBtn = document.createElement('button');
     optBtn.type = 'button';
     optBtn.className = 'kct-icon-btn';
-    optBtn.textContent = '⚙';
-    optBtn.title = '開啟翻譯引擎、API Key、排版與白名單設定';
+    setWidgetIcon(optBtn, 'settings', '設定');
+    optBtn.title = '設定';
     optBtn.addEventListener('click', async () => {
       try {
         await chrome.runtime.sendMessage({ type: 'OPEN_OPTIONS' });
@@ -1226,8 +1357,8 @@
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'kct-icon-btn kct-close-btn';
-    closeBtn.textContent = '✕';
-    closeBtn.title = '還原網頁原文並關閉翻譯工具列';
+    setWidgetIcon(closeBtn, 'close', '還原原文並關閉');
+    closeBtn.title = '還原原文並關閉';
     closeBtn.addEventListener('click', async () => {
       try {
         await chrome.runtime.sendMessage({
@@ -1246,6 +1377,11 @@
     widgetHostEl = host;
     widgetShadow = shadow;
     updateWidgetUI();
+  }
+
+  function showLimitCountdown() {
+    updateWidgetUI();
+    if (Date.now() < resumesAt) setTimeout(showLimitCountdown, 1000);
   }
 
   function updateWidgetUI() {
@@ -1278,16 +1414,18 @@
       status.title = fmt ? fmt.detailMsg : agg.lastErrorMsg;
     } else if (agg.isBusy) {
       dot.classList.add('kct-busy');
-      const label = state.settings?.streamTranslation !== false ? '串流中' : '翻譯中';
-      status.textContent = `${label} ${agg.totalTranslated}/${agg.totalDetected}`;
+      const waitSec = Math.ceil((resumesAt - Date.now()) / 1000);
+      status.textContent = waitSec > 1
+        ? `已達請求上限，${waitSec} 秒後繼續`
+        : `翻譯中 ${agg.totalTranslated}/${agg.totalDetected}`;
       status.title = status.textContent;
     } else if (!hasKey) {
       dot.classList.add('kct-err');
       status.textContent = '未設定 API Key';
-      status.title = '請點選「⚙」填寫大模型 API Key';
+      status.title = '請到設定填寫 API Key';
     } else if (!state.settings?.enabled) {
       status.textContent = agg.totalTranslated > 0 ? `已譯 ${agg.totalTranslated} 項（已暫停）` : '已暫停';
-      status.title = '全域翻譯開關已關閉，點擊「↻」可啟用並翻譯';
+      status.title = '翻譯已暫停，按「重新掃描並翻譯」即可繼續';
     } else if (agg.totalTranslated > 0) {
       const suffix = agg.fallbackNotice ? `（${agg.fallbackNotice}）` : '';
       status.textContent = `已譯 ${agg.totalTranslated} 項${suffix}`;
@@ -1299,7 +1437,9 @@
 
     const curMode = state.settings?.displayMode || 'replace';
     for (const btn of modeBtns) {
-      btn.classList.toggle('kct-active', btn.dataset.mode === curMode);
+      const active = btn.dataset.mode === curMode;
+      btn.classList.toggle('kct-active', active);
+      btn.setAttribute('aria-pressed', String(active));
     }
 
     if (langSel && state.settings?.targetLang) {
@@ -1310,11 +1450,11 @@
       const whitelisted = typeof isHostWhitelisted === 'function'
         ? isHostWhitelisted(location.hostname, state.settings)
         : false;
-      starBtn.textContent = whitelisted ? '★' : '☆';
       starBtn.classList.toggle('kct-starred', whitelisted);
       starBtn.title = whitelisted
-        ? `已加入自動翻譯白名單（${location.hostname}），點擊移除`
-        : `將 ${location.hostname} 加入自動翻譯白名單`;
+        ? `停止自動翻譯 ${location.hostname}`
+        : `自動翻譯 ${location.hostname}`;
+      starBtn.setAttribute('aria-pressed', String(whitelisted));
     }
   }
 
@@ -1324,118 +1464,111 @@
   const SELECTION_SHADOW_CSS = `
     :host {
       all: initial;
-      color-scheme: light dark;
+      color-scheme: light;
       position: fixed;
       inset: 0;
       z-index: 2147483002;
       pointer-events: none;
-      --kct-accent: #0284c7;
-      --kct-accent-hover: #0369a1;
-      --kct-border: rgba(15, 23, 42, 0.12);
-      --kct-text: #0f172a;
-      --kct-muted: #64748b;
-      --kct-bg: rgba(255, 255, 255, 0.92);
-      --kct-pill-bg: rgba(15, 23, 42, 0.06);
-      --kct-font: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", "Segoe UI", sans-serif;
-    }
-
-    @media (prefers-color-scheme: dark) {
-      :host {
-        --kct-accent: #38bdf8;
-        --kct-accent-hover: #0ea5e9;
-        --kct-border: rgba(255, 255, 255, 0.16);
-        --kct-text: #f1f5f9;
-        --kct-muted: #94a3b8;
-        --kct-bg: rgba(15, 23, 42, 0.92);
-        --kct-pill-bg: rgba(255, 255, 255, 0.1);
-      }
+      --kct-accent: #1f3fae;
+      --kct-accent-soft: #e0e8f8;
+      --kct-on-accent: #ffffff;
+      --kct-error: #a92f2b;
+      --kct-border: rgba(18, 26, 51, 0.2);
+      --kct-text: #121a33;
+      --kct-muted: #46526f;
+      --kct-bg: #ffffff;
+      --kct-shadow: 0 8px 24px rgba(18, 26, 51, 0.18), 0 1px 3px rgba(18, 26, 51, 0.1);
+      --kct-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
     }
 
     :host(.kct-dark) {
       color-scheme: dark;
-      --kct-accent: #38bdf8;
-      --kct-accent-hover: #0ea5e9;
-      --kct-border: rgba(255, 255, 255, 0.16);
-      --kct-text: #f1f5f9;
-      --kct-muted: #94a3b8;
-      --kct-bg: rgba(15, 23, 42, 0.92);
-      --kct-pill-bg: rgba(255, 255, 255, 0.1);
+      --kct-accent: #adc1ff;
+      --kct-accent-soft: #2b3b74;
+      --kct-on-accent: #101b45;
+      --kct-error: #ffb0a8;
+      --kct-border: rgba(200, 214, 250, 0.26);
+      --kct-text: #ecf0fa;
+      --kct-muted: #bcc7e2;
+      --kct-bg: #18244f;
+      --kct-shadow: 0 10px 28px rgba(4, 8, 28, 0.55);
+    }
+
+    button {
+      all: unset;
+      box-sizing: border-box;
+      cursor: pointer;
+      font-family: var(--kct-font);
+    }
+
+    button:focus-visible,
+    select:focus-visible {
+      outline: 2px solid var(--kct-accent);
+      outline-offset: 1px;
     }
 
     .kct-sel-btn {
       pointer-events: auto;
       position: fixed;
-      font-family: var(--kct-font);
+      display: grid;
+      place-items: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
       background: var(--kct-accent);
-      color: #ffffff;
-      border: none;
-      border-radius: 999px;
-      padding: 4px 11px;
-      font-size: 12px;
+      box-shadow: var(--kct-shadow);
+      color: var(--kct-on-accent);
+      font-size: 15px;
       font-weight: 600;
-      cursor: pointer;
-      box-shadow: 0 6px 18px rgba(2, 132, 199, 0.36);
-      transition: background 0.15s ease, transform 0.15s ease;
-    }
-
-    .kct-sel-btn:hover {
-      background: var(--kct-accent-hover);
-      transform: translateY(-1px);
     }
 
     .kct-sel-popover {
       pointer-events: auto;
       position: fixed;
+      box-sizing: border-box;
       width: min(390px, calc(100vw - 24px));
       max-height: 300px;
+      padding: 6px 18px 18px;
       overflow-y: auto;
-      font-family: var(--kct-font);
-      background: var(--kct-bg);
-      backdrop-filter: blur(16px) saturate(160%);
-      -webkit-backdrop-filter: blur(16px) saturate(160%);
-      color: var(--kct-text);
       border: 1px solid var(--kct-border);
       border-radius: 12px;
-      padding: 10px 13px;
-      box-shadow: 0 14px 36px rgba(15, 23, 42, 0.22);
-      font-size: 13px;
-      line-height: 1.68;
-      box-sizing: border-box;
+      background: var(--kct-bg);
+      box-shadow: var(--kct-shadow);
+      color: var(--kct-text);
+      font-family: var(--kct-font);
+      font-size: 15px;
+      line-height: 1.7;
     }
 
     .kct-pop-head {
       display: flex;
-      justify-content: space-between;
       align-items: center;
-      margin-bottom: 6px;
-      font-size: 12px;
-      color: var(--kct-accent);
-      font-weight: 600;
+      justify-content: space-between;
+      margin-right: -10px;
+      color: var(--kct-muted);
+      font-size: 13px;
     }
 
     .kct-pop-actions {
       display: flex;
-      gap: 6px;
     }
 
     .kct-pop-actions button {
-      all: unset;
-      cursor: pointer;
-      color: var(--kct-muted);
-      font-size: 12px;
-      padding: 2px 7px;
+      min-width: 32px;
+      height: 32px;
+      padding: 0 8px;
       border-radius: 6px;
-      font-family: var(--kct-font);
+      color: var(--kct-accent);
+      text-align: center;
     }
 
     .kct-pop-actions button:hover {
-      background: var(--kct-pill-bg);
-      color: var(--kct-text);
+      background: var(--kct-accent-soft);
     }
 
     .kct-pop-body {
+      overflow-wrap: anywhere;
       white-space: pre-wrap;
-      word-break: break-word;
     }
   `;
 
@@ -1501,7 +1634,7 @@
     const head = document.createElement('div');
     head.className = 'kct-pop-head';
     const title = document.createElement('span');
-    title.textContent = 'NativeRead 劃詞翻譯';
+    title.textContent = '選取翻譯';
 
     const actions = document.createElement('div');
     actions.className = 'kct-pop-actions';
@@ -1511,7 +1644,8 @@
     copyBtn.textContent = '複製';
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.textContent = '✕';
+    closeBtn.textContent = '×';
+    closeBtn.setAttribute('aria-label', '關閉');
     closeBtn.addEventListener('click', removeSelectionUI);
 
     actions.append(copyBtn, closeBtn);
@@ -1741,22 +1875,16 @@
       .kct-img-btn {
         pointer-events: auto;
         cursor: pointer;
-        border: 1px solid rgba(255, 255, 255, 0.22);
-        background: rgba(15, 23, 42, 0.82);
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
-        color: #f8fafc;
-        font-size: 12px;
-        font-weight: 600;
-        line-height: 1;
-        padding: 6px 10px;
-        border-radius: 999px;
-        box-shadow: 0 4px 12px rgba(15, 23, 42, 0.25);
-        transition: background 0.15s ease, transform 0.12s ease;
+        border: 1px solid rgba(255, 255, 255, 0.4);
+        background: #1f3fae;
+        color: #ffffff;
+        font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", sans-serif;
+        padding: 8px 12px;
+        border-radius: 8px;
+        box-shadow: 0 4px 12px rgba(18, 26, 51, 0.25);
       }
       .kct-img-btn:hover {
-        background: #0284c7;
-        transform: translateY(-1px);
+        background: #17318c;
       }
       .kct-img-btn[disabled] {
         opacity: 0.75;
@@ -1824,12 +1952,36 @@
     }
   }
 
+  // Identity of what an <img> shows. Attributes first: currentSrc also changes when the browser picks
+  // another srcset candidate for the very same picture.
+  function getImageSourceKey(img) {
+    const parts = [img.getAttribute('src'), img.getAttribute('srcset')];
+    if (img.closest('picture')) {
+      for (const source of img.closest('picture').querySelectorAll('source')) parts.push(source.getAttribute('srcset'));
+    }
+    return parts.some(Boolean) ? JSON.stringify(parts) : (img.currentSrc || '');
+  }
+
+  function dropOutdatedImageOverlay(node) {
+    const img = node.tagName === 'IMG' ? node : node.closest('picture')?.querySelector('img');
+    if (!img || !imageSourceKeys.has(img) || imageSourceKeys.get(img) === getImageSourceKey(img)) return;
+    imageSourceKeys.delete(img);
+    Renderer.clearImageVisionOverlay(img);
+    if (currentHoveredImg === img) updateImageHoverPillLabel(img);
+  }
+
   async function translateSingleImageElement(imgEl, fallbackSrcUrl = '') {
     if (!imgEl || busyVisionImages.has(imgEl)) return;
     const srcUrl = (imgEl.currentSrc || imgEl.src || fallbackSrcUrl || '').trim();
     const dataUrl = (!/^https?:\/\//i.test(srcUrl) || srcUrl.startsWith('blob:'))
       ? extractLocalImageDataUrl(imgEl)
       : '';
+
+    const epoch = state.translationEpoch;
+    const sourceKey = getImageSourceKey(imgEl);
+    const isOutdated = () => (
+      !pageActive || epoch !== state.translationEpoch || !imgEl.isConnected || sourceKey !== getImageSourceKey(imgEl)
+    );
 
     busyVisionImages.add(imgEl);
     if (currentHoveredImg === imgEl) updateImageHoverPillLabel(imgEl);
@@ -1844,6 +1996,7 @@
         pageContext: getPageContext()
       });
 
+      if (isOutdated()) return;
       if (!res?.ok) {
         state.lastErrorMsg = res?.error || '圖片翻譯失敗';
         updateWidgetUI();
@@ -1852,11 +2005,13 @@
 
       if (Array.isArray(res.blocks) && res.blocks.length > 0 && Renderer.renderImageVisionOverlay) {
         Renderer.renderImageVisionOverlay(imgEl, res.blocks);
+        imageSourceKeys.set(imgEl, sourceKey);
       } else {
         state.lastErrorMsg = '圖片中未偵測到需翻譯的外文段落';
         updateWidgetUI();
       }
     } catch (err) {
+      if (isOutdated()) return;
       state.lastErrorMsg = err?.message || '圖片翻譯失敗';
       updateWidgetUI();
     } finally {
@@ -1924,16 +2079,52 @@
   // =========================================================
   // Observers & SPA Lifecycle
   // =========================================================
+  // Blocks hidden at scan time (tab panels, accordions) are remembered by the analyzer. After a
+  // class/style change, look whether one of them became visible instead of rescanning every time.
+  function scheduleRevealCheck() {
+    if (revealTimer) return;
+    revealTimer = setTimeout(() => {
+      revealTimer = null;
+      if (pageActive && !state.haltedByError && SiteAnalyzer.hasRevealedContent()) scheduleScan(0);
+    }, 250);
+  }
+
+  // Page scripts rewrote a block that is already translated: restore it and translate the new text.
+  function refreshChangedHosts(hosts) {
+    for (const host of hosts) {
+      if (!sourceChanges.refresh(host)) continue;
+      state.totalTranslated = Math.max(0, state.totalTranslated - 1);
+      state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
+    }
+  }
+
   function setupObservers() {
     const observer = new MutationObserver((mutations) => {
-      if (!pageActive || state.haltedByError) return;
+      if (!pageActive) return;
+      const changedHosts = new Set();
+      for (const m of mutations) {
+        if (m.type === 'attributes') {
+          if (m.attributeName === 'src' || m.attributeName === 'srcset') dropOutdatedImageOverlay(m.target);
+          continue;
+        }
+        const node = m.target?.nodeType === Node.TEXT_NODE ? m.target.parentElement : m.target;
+        const host = node?.closest?.('[data-kct-has-trans]');
+        if (host && !node.closest('[data-kct-ui="trans"]')) changedHosts.add(host);
+      }
+      refreshChangedHosts(changedHosts);
+      if (state.haltedByError && location.origin + location.pathname === lastPageKey) return;
       let hasExternalNodes = false;
       for (const m of mutations) {
+        if (m.type === 'characterData' || m.attributeName === 'src' || m.attributeName === 'srcset') continue;
+        if (m.target === document.head) continue; // CSS-in-JS keeps adding <style> here
         if (m.target && m.target.closest && m.target.closest('[data-kct-ui]')) continue;
         if (m.type === 'attributes') {
           const target = m.target;
           if (!target || target.nodeType !== Node.ELEMENT_NODE) continue;
-          if (target === document.documentElement || target === document.body) continue;
+          if (target === document.documentElement || target === document.body) {
+            scheduleRevealCheck();
+            continue;
+          }
           if (target.hasAttribute && target.hasAttribute('data-kct-has-trans')) continue;
           if (m.attributeName === 'open') {
             hasExternalNodes = true;
@@ -1947,13 +2138,15 @@
             isElementVisible(target)
           ) {
             hasExternalNodes = true;
+          } else {
+            scheduleRevealCheck();
           }
           if (hasExternalNodes) break;
           continue;
         }
         if (m.addedNodes && m.addedNodes.length > 0) {
           for (const n of m.addedNodes) {
-            if (n.nodeType === Node.ELEMENT_NODE && !n.matches('[data-kct-ui]')) {
+            if (n.nodeType === Node.ELEMENT_NODE && !n.matches('[data-kct-ui], [data-kct-run]')) {
               hasExternalNodes = true;
               break;
             }
@@ -1966,14 +2159,47 @@
       }
     });
 
-    if (document.body) {
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['class', 'style', 'hidden', 'open', 'aria-hidden', 'aria-modal']
+    // Observe the root, not <body>: Turbo / pjax replace the whole body element.
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden', 'open', 'aria-hidden', 'aria-modal', 'src', 'srcset']
+    });
+
+    // Sites that overwrite <html class> (theme switches) wipe the display mode classes.
+    let modeSyncQueued = false;
+    new MutationObserver(() => {
+      if (!pageActive || modeSyncQueued) return;
+      modeSyncQueued = true;
+      requestAnimationFrame(() => {
+        modeSyncQueued = false;
+        if (!pageActive) return;
+        const { classList } = document.documentElement;
+        if (DISPLAY_MODE_CLASSES.some((cls) => classList.contains(cls))) Renderer.syncPageDarkClass();
+        else Renderer.applyDisplayModeClass(state.settings);
       });
-    }
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] });
+
+    // In replace mode the original anchor is hidden with the original text: scroll to its block instead.
+    const scrollToHiddenAnchor = () => {
+      if (!pageActive || location.hash.length < 2) return;
+      let id = location.hash.slice(1);
+      try {
+        id = decodeURIComponent(id);
+      } catch (_) {}
+      const target = document.getElementById(id) || document.getElementsByName(id)[0];
+      if (!target || !target.closest('.kct-orig-wrap') || target.getClientRects().length > 0) return;
+      target.closest('[data-kct-has-trans]')?.scrollIntoView();
+    };
+    window.addEventListener('hashchange', scrollToHiddenAnchor);
+    document.addEventListener('click', (e) => {
+      if (!pageActive || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      const link = e.target?.closest?.('a[href]');
+      // Clicking the same #anchor again does not fire hashchange.
+      if (link && link.hash && link.href === location.href) requestAnimationFrame(scrollToHiddenAnchor);
+    });
 
     window.addEventListener('resize', () => {
       if (!pageActive) return;
@@ -1985,8 +2211,12 @@
 
     window.addEventListener('popstate', () => scheduleScan(400));
     window.addEventListener('hashchange', () => scheduleScan(400));
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted && pageActive) scheduleScan();
+    });
     window.addEventListener('pagehide', () => {
       cancelAllActiveStreams();
+      releasePendingItems();
       if (streamPort) {
         try {
           streamPort.disconnect();
@@ -2033,6 +2263,7 @@
   // =========================================================
   async function activateAndTranslate() {
     state.settings = await getSettings();
+    syncPageKey();
     const patch = {};
     if (!state.settings.enabled) patch.enabled = true;
     if (state.settings.displayMode === 'original') patch.displayMode = 'replace';
@@ -2044,6 +2275,11 @@
     }
     state.haltedByError = false;
     state.lastErrorMsg = '';
+    resetRetryLimits();
+    if (pendingVisibilitySync) {
+      pendingVisibilitySync = false;
+      applySettingsTransition(lastAppliedSettings, state.settings);
+    }
     pageActive = true;
     pageInfo = classifyPage();
     Renderer.applyDisplayModeClass(state.settings);
@@ -2056,7 +2292,7 @@
     clearHydrationTimers();
     for (const delay of [900, 2400]) {
       const id = setTimeout(() => {
-        if (pageActive && !state.haltedByError) scanAndTranslate(false);
+        if (pageActive && !state.haltedByError) scheduleScan(0);
       }, delay);
       hydrationTimers.push(id);
     }
@@ -2086,8 +2322,8 @@
         tag: el.tagName,
         text: (el.innerText || '').slice(0, 50),
         state: state.elementState.get(el) || null,
-        skipAncestor: Boolean(el.closest(SKIP_ANCESTOR_SELECTOR)),
-        navExclude: Boolean(el.closest(NAV_EXCLUDE_SELECTOR)),
+        skipAncestor: SiteAnalyzer.isInsideSkippedAncestor(el),
+        navExclude: SiteAnalyzer.isInsideExcludedChrome(el),
         visible: isElementVisible(el),
         inRoots: roots.some((r) => r.contains(el))
       }));
@@ -2141,6 +2377,7 @@
 
           case 'TOGGLE_OR_TRANSLATE': {
             if (!isTopFrame()) break;
+            syncPageKey();
             const agg = getAggregatedStats();
             if (agg.totalTranslated > 0) {
               const nextMode = state.settings.displayMode === 'original' ? 'replace' : 'original';
@@ -2233,6 +2470,7 @@
       prev.protocol !== next.protocol
     );
 
+    if (nonProviderChanged || providerChanged) resetRetryLimits();
     if (nonProviderChanged) {
       state.haltedByError = false;
       resetAndClearPage(false);
@@ -2259,6 +2497,7 @@
     if (!document.hidden && pendingVisibilitySync && pageActive && state.settings?.enabled) {
       pendingVisibilitySync = false;
       applySettingsTransition(lastAppliedSettings, state.settings);
+      scheduleScan(0); // content that arrived while the scans were on hold
     }
   });
 
@@ -2273,7 +2512,7 @@
     if (isTopFrame()) {
       if (state.settings.showFloatingBall === false && widgetHostEl) {
         removeFloatingWidget();
-      } else if (pageActive && state.settings.showFloatingBall !== false && !widgetHostEl) {
+      } else if (pageActive && state.settings.showFloatingBall !== false && !widgetHostEl?.isConnected) {
         createFloatingWidget();
       }
     }
@@ -2294,6 +2533,26 @@
 
     updateWidgetUI();
   });
+
+  // Anyone can link to #nr_sync, so it may only fill in empty credentials or repeat the current ones.
+  // Everything else is left in the URL for the service worker, which asks the user first.
+  function wouldReplaceCredentials(patch) {
+    const cur = state.settings || {};
+    const trimUrl = (url) => String(url || '').trim().replace(/\/+$/, '');
+    const presetUrl = PROVIDER_PRESETS?.[cur.providerId]?.baseUrl;
+    const isConfigured = (
+      Boolean(cur.apiKey) ||
+      Object.values(cur.providerProfiles || {}).some((profile) => profile?.apiKey) ||
+      (Boolean(cur.baseUrl) && trimUrl(cur.baseUrl) !== trimUrl(presetUrl))
+    );
+    if (!isConfigured) return false;
+    return !(
+      patch.apiKey === cur.apiKey &&
+      trimUrl(patch.baseUrl) === trimUrl(cur.baseUrl) &&
+      (patch.providerId || cur.providerId) === cur.providerId &&
+      (patch.protocol || cur.protocol) === cur.protocol
+    );
+  }
 
   async function tryImportMobileSyncHash() {
     if (!isTopFrame()) return false;
@@ -2397,6 +2656,7 @@
       }
 
       if (Object.keys(patch).length === 0) return false;
+      if (wouldReplaceCredentials(patch)) return false;
 
       try {
         history.replaceState(null, '', location.pathname + location.search);
@@ -2420,6 +2680,7 @@
 
   async function init() {
     state.settings = await getSettings();
+    void loadRateLimits();
     await tryImportMobileSyncHash();
     pageInfo = classifyPage();
     Renderer.applyDisplayModeClass(state.settings);

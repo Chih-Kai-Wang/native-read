@@ -475,3 +475,31 @@ test('Title-Case author lists are not flagged as echoes, and isOverlayNoOp avoid
   assert.equal(isOverlayNoOp('Jakob Uszkoreit∗', 'Jakob Uszkoreit*'), true);
   assert.equal(isOverlayNoOp('University of Toronto', '多倫多大學'), false);
 });
+
+test('protectInlineMath never cuts a word in half before a relation sign', () => {
+  const untouched = [
+    'We use a batch size = 32 and train',
+    'Patients aged ≥ 65 were enrolled',
+    'The learning rate = 0.001 is fixed',
+    'Click File → Open to continue',
+    'a size = 32, a rate = 0.5 and a score ≥ 65',
+    'Die Größe = 5 bleibt gleich',
+    'The count n is ≥ 10 here'
+  ];
+  for (const src of untouched) {
+    const { text, placeholders } = protectInlineMath(src);
+    assert.equal(text, src);
+    assert.equal(placeholders.size, 0, src);
+  }
+});
+
+test('protectInlineMath keeps optional plurals translatable but still protects real functions', () => {
+  const src = 'Contact the Author(s), participant(s), fee(s), URL(s) or PARTICIPANT(S) now';
+  assert.equal(protectInlineMath(src).text, src);
+
+  const values = (text) => Array.from(protectInlineMath(text).placeholders.values());
+  assert.deepEqual(values('here f(s), sinh(s), log(n), f(x, y) and Var(S) hold'), ['f(s)', 'sinh(s)', 'log(n)', 'f(x, y)', 'Var(S)']);
+  assert.deepEqual(values('where x = 5 holds'), ['x = 5']);
+  assert.deepEqual(values('with k max = 7 set'), ['k max = 7']);
+  assert.deepEqual(values('norm ||u|| = L holds'), ['||u|| = L']);
+});

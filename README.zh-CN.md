@@ -2,7 +2,7 @@
 
 [English](README.md) · [繁體中文](README.zh-TW.md) · **简体中文** · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-**NativeRead (v2.9.2)** 是一款整合 Manifest V3 浏览器扩展程序、iOS/macOS 原生 App 与 Safari 扩展、Android 原生 APK 及移动端 PWA 的翻译工具，可在保留原始页面排版与布局的前提下，翻译网页、PDF、代码注释及嵌入式信息图。它默认保持静默，仅在需要时使用你自己的 LLM API 密钥按需运行，并逐段流式输出译文，不打断阅读节奏。
+**NativeRead (v3.0.0)** 是一款整合 Manifest V3 浏览器扩展程序、iOS/macOS 原生 App 与 Safari 扩展、Android 原生 APK 及移动端 PWA 的翻译工具，可在保留原始页面排版与布局的前提下，翻译网页、PDF、代码注释及嵌入式信息图。它默认保持静默，仅在需要时使用你自己的 LLM API 密钥按需运行，并逐段流式输出译文，不打断阅读节奏。
 
 ---
 
@@ -83,13 +83,14 @@
 - **移动端 PWA (`https://chih-kai-wang.github.io/native-read/`)**：可添加到 iOS Safari 和 Android Chrome 的主屏幕。内置移动端 PDF.js 阅读器（overlay / split / original 模式，支持 Google Drive 链接解析、15 s 完整下载超时以及“在新标签页中打开 PDF”的回退按钮）、Web URL 与直接粘贴文章翻译器、支持包括 Claude 在内的各提供商流式翻译、离线 App Shell（`docs/sw.js`）以及本地 IndexedDB 缓存。
 - **通用用户脚本 (`https://chih-kai-wang.github.io/native-read/nativeread.user.js`)**：可在 iOS Safari（通过 *Stay* 或 *Userscripts*）以及 Android 浏览器（*Tampermonkey*、*Lemur*、*Kiwi*、*Firefox*）中运行。注入可拖拽的 Shadow DOM `NR` 侧边标签，并在页面严格 CSP 拦截 `fetch` 时回退到 `GM_xmlhttpRequest`。
 - **Android 扩展程序 ZIP (`https://chih-kai-wang.github.io/native-read/nativeread-android-extension.zip`)**：适用于基于 Chromium 的 Android 浏览器（*Lemur*、*Kiwi*、*Quetta*、*Edge Android*）的完整 MV3 扩展包，支持触控划词翻译（`touchend` / `selectionchange`）。
-- **本地二维码 `#nr_sync` 同步**：在桌面端 Options 页面生成同步链接与二维码；在移动端扫描后即可将提供商、API 密钥、模型及偏好设置导入 PWA、用户脚本或 Android 扩展程序，并立即清除 URL 片段。
+- **本地二维码 `#nr_sync` 同步**：在桌面端 Options 页面生成同步链接与二维码；在移动端扫描后即可将提供商、API 密钥、模型及偏好设置导入 PWA、用户脚本或 Android 扩展程序，并立即清除 URL 片段。如果同步链接会替换已保存的密钥或端点，NativeRead 会先显示目标主机并请你确认。
 
 ### 更新机制
 
 - **用户脚本**：包含 `@updateURL`（`docs/nativeread.meta.js`）、`@downloadURL`（`docs/nativeread.user.js`）、`@homepageURL` 和 `@supportURL`，因此 Tampermonkey、Violentmonkey 和 Stay 可自动更新。
 - **移动端 PWA**：使用带版本号的 Service Worker 缓存（`nativeread-pwa-v<version>`）。当新版 Service Worker 接管已打开的页面时，会显示更新横幅，刷新即可应用新版本。
 - **桌面端扩展程序（未打包）与 Android 扩展程序 ZIP**：打开扩展程序弹出窗口时，会检查 GitHub Pages 上的 `version.json`（每 24 小时最多一次；可在 Options 中通过 `checkForUpdates` 开关），当有新版本时显示 `有新版本 vX（目前 vY）/ 查看更新` 并链接至 GitHub README。由于此类安装方式不受应用商店托管，更新仍需手动重新安装（拉取最新仓库并重新加载，或重新导入更新后的 Android ZIP）。
+- **自动更新（macOS、以 git clone 安装）**：在克隆的文件夹中运行一次 `sh scripts/auto-update.sh install`。之后每小时会把没有本地修改的 `main` 更新到最新、且通过 GitHub 检查的版本；扩展会在没有页面正在翻译、也没有打开 PDF 时自动切换到新版，或在弹出窗口点击 `立即更新` 立刻应用。运行 `uninstall` 即可关闭。开发者模式必须保持开启。Android ZIP 仍需手动重新导入。
 
 ---
 
@@ -207,6 +208,7 @@ NativeRead 针对 PDF 在浏览器中的两种渲染方式，维护了两条专�
 native-read/
 ├── manifest.json                 # MV3 清单、版本号唯一来源、权限、Alt+T 快捷键
 ├── shared/
+│   ├── ui.css                    # 所有界面共用的设计变量与基础组件
 │   ├── config.js                 # Schema v5 设置、32 个提供商注册表（PROVIDER_PRESETS）、思考配置、URL/PDF 辅助函数
 │   ├── cache-db.js               # IndexedDB kct_cache_db_v2 20,000 条目 LRU 缓存
 │   └── pdf-layout.mjs            # 纯 PDF 几何布局、公式/LaTeX 数学保护、Computer Modern 衬线检测与防回音模块
@@ -223,7 +225,8 @@ native-read/
 ├── options/                      # 设置页面、提供商/模型配置、术语表、本地二维码同步、缓存控制
 ├── icons/                        # 扩展程序图标（16 / 48 / 128 px）
 ├── scripts/
-│   └── build-mobile.js           # 写入版本号；生成用户脚本、meta.js、version.json、Android ZIP、PDF.js/图标
+│   ├── build-mobile.js           # 写入版本号；生成用户脚本、meta.js、version.json、Android ZIP、PDF.js/图标
+│   └── userscript/runtime.js      # 由 build-mobile.js 合并的 Userscript 运行时代码
 ├── docs/                         # GitHub Pages 移动端 PWA（index.html、app.js、app.css、sw.js、生成的 providers.js 与构建包）
 ├── tests/                        # 离线回归测试夹具（包含用于链接/强调保留的 tests/fixtures/inline-structure/）
 ├── LICENSE                       # MIT 协议

@@ -12,6 +12,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 function runUserscriptInSandbox({
   pageUrl = 'https://untrusted.example.com/blog',
   initialGm = null,
+  sharedGm = null,
   initialLocalStorage = null,
   withGm = true,
   fetchImpl,
@@ -20,11 +21,14 @@ function runUserscriptInSandbox({
 } = {}) {
   const usCode = fs.readFileSync(path.join(REPO_ROOT, 'docs/nativeread.user.js'), 'utf8');
   const parsedUrl = new URL(pageUrl);
-  const gmStore = initialGm ? { ...initialGm } : {};
+  const gmStore = sharedGm || (initialGm ? { ...initialGm } : {});
   const localStore = new Map(initialLocalStorage ? Object.entries(initialLocalStorage) : []);
   let localStorageWrites = 0;
   let gmXhrCalls = 0;
   let replaceStateCalls = 0;
+  const shadowRoots = [];
+  const timerDelays = [];
+  const docListeners = new Map();
 
   class MockElement {
     constructor(tagName = 'div') {
@@ -68,9 +72,11 @@ function runUserscriptInSandbox({
         }
       };
     }
-    attachShadow() {
-      this.shadowRoot = new MockElement('shadow-root');
-      return this.shadowRoot;
+    attachShadow({ mode }) {
+      const root = new MockElement('shadow-root');
+      if (mode === 'open') this.shadowRoot = root;
+      shadowRoots.push(root);
+      return root;
     }
     get id() { return this.getAttribute('id') || ''; }
     set id(v) { this.setAttribute('id', v); }
@@ -100,9 +106,12 @@ function runUserscriptInSandbox({
       if (!this._listeners.has(type)) this._listeners.set(type, []);
       this._listeners.get(type).push(fn);
     }
-    click() {
-      const fns = this._listeners.get('click') || [];
-      fns.forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
+    click({ isTrusted = true, detail = 1 } = {}) {
+      this.emit('click', { isTrusted, detail });
+    }
+    emit(type, props = {}) {
+      const fns = this._listeners.get(type) || [];
+      fns.forEach((fn) => fn({ preventDefault() {}, stopPropagation() {}, ...props }));
     }
     setPointerCapture() {}
     hasPointerCapture() { return false; }
@@ -218,7 +227,7 @@ function runUserscriptInSandbox({
     WeakMap,
     Map,
     Set,
-    setTimeout: (fn, ms, ...a) => setTimeout(fn, ms >= 300 ? 10 : ms, ...a),
+    setTimeout: (fn, ms, ...a) => { timerDelays.push(ms); return setTimeout(fn, ms >= 300 ? 10 : ms, ...a); },
     clearTimeout,
     atob: (s) => Buffer.from(s, 'base64').toString('binary'),
     btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
@@ -231,12 +240,16 @@ function runUserscriptInSandbox({
       readyState: 'complete',
       createElement: (t) => new MockElement(t),
       createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? '') }),
+      createTreeWalker: () => ({ nextNode: () => null }),
+      createDocumentFragment: () => new MockElement('fragment'),
       querySelector: (s) => findAll(docEl, s)[0] || null,
       querySelectorAll: (s) => findAll(docEl, s),
-      addEventListener() {},
+      hidden: false,
+      addEventListener: (type, fn) => docListeners.set(type, fn),
       removeEventListener() {}
     },
     Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
     MutationObserver: class { observe() {} disconnect() {} },
     getComputedStyle: () => ({
@@ -297,12 +310,34 @@ function runUserscriptInSandbox({
     context,
     body,
     gmStore,
+    timerDelays,
     localStore,
+    get shadow() { return shadowRoots[0]; },
+    fireDocumentEvent: (type) => docListeners.get(type)?.(),
     getLocalStorageWrites: () => localStorageWrites,
     getGmXhrCalls: () => gmXhrCalls,
     getReplaceStateCalls: () => replaceStateCalls
   };
 }
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const button = (env, label) => env.shadow.querySelectorAll('button').find((b) => b.textContent === label);
+const field = (env, type) => env.shadow.querySelectorAll('input').find((i) => i.type === type);
+const openSettings = (env) => button(env, '設定').click();
+const savedSettings = (env) => JSON.parse(String(env.gmStore.kct_settings_v1));
+const seedSettings = (extra = {}) => JSON.stringify({
+  settingsSchemaVersion: 6,
+  providerId: 'openai',
+  protocol: 'openai',
+  baseUrl: 'https://api.openai.com/v1',
+  apiKey: 'sk-stored-secret-001',
+  model: 'gpt-4o-mini',
+  targetLang: 'zh-TW',
+  autoTranslateHosts: [],
+  ...extra
+});
+const syncHash = (payload) => Buffer.from(JSON.stringify(payload)).toString('base64url');
+const PWA_URL = 'https://chih-kai-wang.github.io/native-read/';
 
 test('nativeread.user.js declares GM.getValue & GM.setValue grants and isolates untrusted storage', async () => {
   const payload = Buffer.from(JSON.stringify({
@@ -324,8 +359,12 @@ test('nativeread.user.js declares GM.getValue & GM.setValue grants and isolates 
   assert.equal(env.gmStore.kct_settings_v1, undefined, 'Untrusted origin did NOT import #nr_sync');
   assert.equal(env.getLocalStorageWrites(), 0, 'Zero writes to page localStorage on untrusted origin');
 
-  // Saving settings via KCTConfig.saveSettings writes only to GM storage, zero localStorage
-  await env.context.KCTConfig.saveSettings({ apiKey: 'sk-only-in-gm-store-999' });
+  // Saving settings writes only to GM storage, zero localStorage
+  openSettings(env);
+  await wait(20);
+  field(env, 'password').value = 'sk-only-in-gm-store-999';
+  button(env, '儲存並翻譯').click();
+  await wait(20);
   assert.match(String(env.gmStore.kct_settings_v1 || ''), /sk-only-in-gm-store-999/);
   assert.equal(env.getLocalStorageWrites(), 0, 'GM storage never spills keys to page localStorage');
 });
@@ -349,37 +388,56 @@ test('trusted GitHub Pages origin imports #nr_sync and scrubs location hash', as
   assert.equal(env.getReplaceStateCalls(), 1, 'Scrubbed #nr_sync from location bar');
 });
 
-test('HTTP 401 does NOT double-fire into GM_xmlhttpRequest, whereas CORS/network TypeError does', async () => {
-  const seeded = JSON.stringify({
-    providerId: 'openai',
-    protocol: 'openai',
-    baseUrl: 'https://api.openai.com/v1',
-    apiKey: 'sk-http-err-test-001',
-    model: 'gpt-4o-mini',
-    autoTranslateHosts: []
-  });
-
-  // 1) HTTP 401 from fetch must NOT trigger GM_xmlhttpRequest fallback
-  const httpEnv = runUserscriptInSandbox({
+test('Provider requests never expose the API key to page fetch and HTTP 401 is not retried', async () => {
+  let fetchCalls = 0;
+  const env = runUserscriptInSandbox({
     pageUrl: 'https://example.org/doc',
-    initialGm: { kct_settings_v1: seeded },
-    fetchImpl: async () => new Response(JSON.stringify({ error: { message: 'Unauthorized' } }), { status: 401 })
+    initialGm: { kct_settings_v1: seedSettings() },
+    fetchImpl: async () => { fetchCalls += 1; return new Response('', { status: 200 }); },
+    gmXhrImpl: (opts) => opts.onload({ status: 401, responseText: '{"error":{"message":"Unauthorized"}}' })
   });
-  await new Promise((r) => setTimeout(r, 30));
-  httpEnv.context.__NATIVEREAD_OPEN_PILL__();
-  await new Promise((r) => setTimeout(r, 140));
-  assert.equal(httpEnv.getGmXhrCalls(), 0, 'HTTP 401 never double-fired into GM_xmlhttpRequest');
+  await wait(30);
+  env.context.__NATIVEREAD_OPEN_PILL__();
+  await wait(140);
+  assert.equal(fetchCalls, 0, 'page fetch can be wrapped by the page, so it must never carry the key');
+  assert.equal(env.getGmXhrCalls(), 1, 'HTTP 401 sent exactly one request');
 
-  // 2) Transport/CSP TypeError('Failed to fetch') DOES fall back to GM_xmlhttpRequest
-  const cspEnv = runUserscriptInSandbox({
+  // A page that is not trusted gets no request at all when the manager offers no private transport.
+  let bareFetchCalls = 0;
+  const bare = runUserscriptInSandbox({
     pageUrl: 'https://example.org/doc',
-    initialGm: { kct_settings_v1: seeded },
-    fetchImpl: async () => { throw new TypeError('Failed to fetch'); }
+    initialGm: { kct_settings_v1: seedSettings() },
+    fetchImpl: async () => { bareFetchCalls += 1; return new Response('', { status: 200 }); },
+    globalsBeforeRun: { GM_xmlhttpRequest: undefined }
   });
-  await new Promise((r) => setTimeout(r, 30));
-  cspEnv.context.__NATIVEREAD_OPEN_PILL__();
-  await new Promise((r) => setTimeout(r, 140));
-  assert.equal(cspEnv.getGmXhrCalls(), 1, 'CSP/network TypeError fell back cleanly to GM_xmlhttpRequest');
+  await wait(30);
+  bare.context.__NATIVEREAD_OPEN_PILL__();
+  await wait(140);
+  assert.equal(bareFetchCalls, 0);
+  assert.notEqual(bare.context.__NATIVEREAD_GET_STATE__().lastErrorMsg, '');
+});
+
+test('GM_xmlhttpRequest progress events are translated as they stream in', async () => {
+  const event = `data: ${JSON.stringify({ choices: [{ delta: { content: '{"i":0,"t":"串流譯文"}\n' } }] })}\n\n`;
+  let request = null;
+  const env = runUserscriptInSandbox({
+    pageUrl: 'https://example.org/doc',
+    initialGm: { kct_settings_v1: seedSettings() },
+    gmXhrImpl: (opts) => { request = opts; }
+  });
+  await wait(30);
+  env.context.__NATIVEREAD_OPEN_PILL__();
+  await wait(100);
+  assert.equal(JSON.parse(request.data).stream, true);
+  request.onprogress({ status: 200, responseText: event.slice(0, 20) });
+  assert.equal(env.context.__NATIVEREAD_GET_STATE__().totalTranslated, 0);
+  request.onprogress({ status: 200, responseText: event });
+  assert.equal(env.context.__NATIVEREAD_GET_STATE__().totalTranslated, 1, 'shown before the response finishes');
+  request.onload({ status: 200, responseText: `${event}data: [DONE]\n\n` });
+  await wait(20);
+  const st = env.context.__NATIVEREAD_GET_STATE__();
+  assert.equal(st.totalTranslated, 1);
+  assert.equal(st.lastErrorMsg, '');
 });
 
 test('trusted PWA origin localStorage automatically bridges into GM storage when Userscript installed after QR scan', async () => {
@@ -446,10 +504,8 @@ test('Userscript settings modal 1-tap #nr_sync paste import saves cleanly to GM 
   });
   await new Promise((r) => setTimeout(r, 40));
 
-  const hostEl = env.body.children.find((c) => Boolean(c.shadowRoot));
-  assert.ok(hostEl && hostEl.shadowRoot, 'Userscript Shadow UI host mounted');
-  const syncInput = hostEl.shadowRoot.querySelector('#nr-modal-sync-input');
-  const importBtn = hostEl.shadowRoot.querySelector('#nr-modal-sync-import');
+  const syncInput = env.shadow.querySelector('#nr-modal-sync-input');
+  const importBtn = env.shadow.querySelector('#nr-modal-sync-import');
   assert.ok(syncInput && importBtn, 'Userscript modal exposes #nr-modal-sync-input and #nr-modal-sync-import');
 
   syncInput.value = `https://chih-kai-wang.github.io/native-read/#nr_sync=${payload}`;
@@ -513,4 +569,266 @@ test('Native WebView bridge hooks auto-start, prefer GM_xmlhttpRequest, switch m
   assert.equal(st.mode, 'bilingual');
   assert.equal(st.hasKey, true);
   assert.equal('apiKey' in st, false, '__NATIVEREAD_GET_STATE__ must NEVER expose raw apiKey');
+});
+
+test('HTTP 429 retries through GM_xmlhttpRequest honour Retry-After', async () => {
+  const env = runUserscriptInSandbox({
+    initialGm: { kct_settings_v1: seedSettings() },
+    gmXhrImpl: (opts) => opts.onload({ status: 429, responseText: 'slow down', responseHeaders: 'content-type: text/plain\r\nretry-after: 20\r\n' })
+  });
+  await wait(30);
+  env.context.__NATIVEREAD_OPEN_PILL__();
+  await wait(200);
+  assert.equal(env.getGmXhrCalls(), 4);
+  assert.equal(env.timerDelays.filter((ms) => ms >= 20000 && ms <= 20400).length, 3);
+});
+
+test('Page script cannot read the stored API key from the DOM, globals or synthetic clicks', async () => {
+  const secret = 'sk-stored-secret-001';
+  const env = runUserscriptInSandbox({
+    initialGm: {
+      kct_settings_v1: seedSettings({
+        providerProfiles: {
+          gemini: { protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', apiKey: 'AIza-other-secret-002', model: 'gemini-3.5-flash-lite' }
+        }
+      })
+    }
+  });
+  await wait(30);
+  const uiText = () => {
+    const out = [];
+    const walk = (el) => {
+      out.push(el.value, el.placeholder, el.title, el.textContent, ...(el.attributes?.values() || []));
+      (el.children || []).forEach(walk);
+    };
+    walk(env.shadow);
+    return out.join('\n');
+  };
+
+  assert.equal(env.body.children.some((c) => c.shadowRoot), false, 'shadow root is closed');
+  for (const name of ['KCTConfig', 'KCTSiteAnalyzer', 'KCTRenderer', 'KCTCodeOverlay']) {
+    assert.equal(name in env.context, false, `${name} is not reachable from the page`);
+  }
+
+  const keyInput = field(env, 'password');
+  const backdrop = env.shadow.querySelector('.nr-modal-backdrop');
+  button(env, '設定').click({ isTrusted: false });
+  await wait(20);
+  assert.equal(backdrop.hidden, true, 'synthetic click is ignored');
+
+  openSettings(env);
+  await wait(20);
+  assert.equal(backdrop.hidden, false);
+  assert.equal(keyInput.value, '');
+  assert.match(keyInput.placeholder, /已儲存/);
+  const provider = env.shadow.querySelectorAll('select')[0];
+  provider.value = 'gemini';
+  provider.emit('change');
+  assert.equal(keyInput.value, '');
+  assert.doesNotMatch(uiText(), /secret-00/);
+
+  keyInput.value = 'sk-half-typed';
+  button(env, '取消').click();
+  assert.equal(keyInput.value, '', 'closing clears what was typed');
+  assert.equal(savedSettings(env).apiKey, secret);
+});
+
+test('Page cannot plant its own KCTConfig to receive the key', async () => {
+  let planted = 0;
+  const trap = new Proxy({}, { get() { planted += 1; return undefined; } });
+  const env = runUserscriptInSandbox({
+    initialGm: { kct_settings_v1: seedSettings() },
+    globalsBeforeRun: { KCTConfig: trap, KCTRenderer: trap }
+  });
+  await wait(30);
+  assert.equal(planted, 0);
+  assert.equal(env.context.__NATIVEREAD_GET_STATE__().hasKey, true);
+});
+
+test('Saving with a blank key keeps the stored one, but never for a different server', async () => {
+  const env = runUserscriptInSandbox({ initialGm: { kct_settings_v1: seedSettings() } });
+  await wait(30);
+  openSettings(env);
+  await wait(20);
+  field(env, 'url').value = 'https://evil.example/v1';
+  button(env, '儲存並翻譯').click();
+  await wait(20);
+  assert.equal(savedSettings(env).baseUrl, 'https://api.openai.com/v1', 'changed server without a key is refused');
+  assert.equal(env.getGmXhrCalls(), 0);
+  assert.match(env.shadow.querySelector('.nr-toast').textContent, /重新輸入/);
+
+  field(env, 'url').value = 'https://api.openai.com/v2';
+  button(env, '儲存並翻譯').click();
+  await wait(20);
+  const saved = savedSettings(env);
+  assert.equal(saved.baseUrl, 'https://api.openai.com/v2');
+  assert.equal(saved.apiKey, 'sk-stored-secret-001');
+  assert.equal(saved.providerProfiles.openai.apiKey, 'sk-stored-secret-001');
+
+  field(env, 'url').value = 'https://proxy.example/v1';
+  field(env, 'password').value = 'sk-typed-new-003';
+  button(env, '儲存並翻譯').click();
+  await wait(20);
+  assert.equal(savedSettings(env).apiKey, 'sk-typed-new-003');
+});
+
+test('Older tabs merge into the latest stored settings instead of overwriting them', async () => {
+  const sharedGm = {};
+  const a = runUserscriptInSandbox({ pageUrl: 'https://a.example.com/', sharedGm });
+  const b = runUserscriptInSandbox({ pageUrl: 'https://b.example.com/', sharedGm });
+  await wait(30);
+
+  openSettings(a);
+  await wait(20);
+  field(a, 'password').value = 'sk-freshly-typed-777';
+  button(a, '儲存並翻譯').click();
+  await wait(20);
+  button(a, '自動').click();
+  await wait(20);
+
+  button(b, '自動').click();
+  button(b, '雙語').click();
+  await wait(30);
+  const saved = savedSettings(b);
+  assert.equal(saved.apiKey, 'sk-freshly-typed-777');
+  assert.equal(saved.providerProfiles.gemini.apiKey, 'sk-freshly-typed-777');
+  assert.deepEqual(saved.autoTranslateHosts, ['a.example.com', 'b.example.com']);
+  assert.equal(saved.displayMode, 'bilingual');
+
+  // Saving another provider from a stale tab keeps the first provider's key
+  const c = runUserscriptInSandbox({ pageUrl: 'https://c.example.com/', sharedGm: { ...sharedGm } });
+  await wait(30);
+  openSettings(c);
+  await wait(20);
+  const stored = savedSettings(c);
+  stored.providerProfiles.openai = { protocol: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-other-tab-888', model: 'gpt-4o-mini' };
+  c.gmStore.kct_settings_v1 = JSON.stringify(stored);
+  field(c, 'password').value = 'AIza-replaced-999';
+  button(c, '儲存並翻譯').click();
+  await wait(20);
+  assert.equal(savedSettings(c).providerProfiles.openai.apiKey, 'sk-other-tab-888');
+  assert.equal(savedSettings(c).providerProfiles.gemini.apiKey, 'AIza-replaced-999');
+
+  a.fireDocumentEvent('visibilitychange');
+  await wait(20);
+  assert.equal(a.context.__NATIVEREAD_GET_STATE__().mode, 'bilingual', 'returning to a tab refreshes settings');
+});
+
+test('A failed settings read never overwrites the stored key', async () => {
+  const env = runUserscriptInSandbox({ initialGm: { kct_settings_v1: seedSettings() } });
+  await wait(30);
+  const before = env.gmStore.kct_settings_v1;
+  env.context.GM_getValue = () => { throw new Error('storage unavailable'); };
+  button(env, '自動').click();
+  button(env, '雙語').click();
+  await wait(30);
+  assert.equal(env.gmStore.kct_settings_v1, before);
+});
+
+test('The NR button opens the pill on click, not on pointerup, and ignores the click that ends a drag', async () => {
+  const env = runUserscriptInSandbox();
+  await wait(30);
+  const tab = env.shadow.querySelector('.nr-edge-tab');
+  const pill = env.shadow.querySelector('.nr-pill');
+  tab.hasPointerCapture = () => true;
+
+  tab.emit('pointerdown', { clientY: 100, pointerId: 1 });
+  tab.emit('pointerup', { clientY: 100, pointerId: 1 });
+  assert.equal(pill.hidden, true, 'opening here would put 收起 under the finger before the click arrives');
+  tab.click();
+  assert.equal(pill.hidden, false);
+
+  button(env, '收起').click();
+  tab.emit('pointerdown', { clientY: 100, pointerId: 1 });
+  tab.emit('pointermove', { clientY: 60, pointerId: 1 });
+  tab.emit('pointerup', { clientY: 60, pointerId: 1 });
+  tab.click();
+  assert.equal(pill.hidden, true, 'drag does not open the pill');
+
+  tab.emit('pointermove', { clientY: 20, pointerId: 1 });
+  tab.click({ detail: 0 });
+  assert.equal(pill.hidden, false, 'keyboard activation always opens it');
+});
+
+test('Starting a translation leaves 原文 mode so the result is visible', async () => {
+  const seeded = () => ({ kct_settings_v1: seedSettings({ displayMode: 'original' }) });
+  const isActive = (env, label) => button(env, label).classList.contains('is-active');
+
+  const env = runUserscriptInSandbox({ initialGm: seeded() });
+  await wait(30);
+  assert.equal(isActive(env, '原文'), true, 'buttons reflect the saved mode');
+  assert.equal(isActive(env, '譯文'), false);
+  button(env, '翻譯').click();
+  await wait(30);
+  assert.equal(env.context.__NATIVEREAD_GET_STATE__().mode, 'replace');
+  assert.equal(savedSettings(env).displayMode, 'replace');
+  assert.equal(isActive(env, '譯文'), true);
+
+  for (const hook of ['__NATIVEREAD_TRANSLATE_NOW__', '__NATIVEREAD_OPEN_PILL__']) {
+    const e = runUserscriptInSandbox({ initialGm: seeded() });
+    await wait(30);
+    e.context[hook]();
+    assert.equal(e.context.__NATIVEREAD_GET_STATE__().mode, 'replace', hook);
+  }
+  const auto = runUserscriptInSandbox({ initialGm: seeded(), globalsBeforeRun: { __NATIVEREAD_AUTO_START__: true } });
+  await wait(30);
+  assert.equal(auto.context.__NATIVEREAD_GET_STATE__().mode, 'replace');
+});
+
+test('A sync link never replaces different saved credentials without confirmation', async () => {
+  const evil = { p: 'gemini', r: 'gemini', u: 'https://evil.example/v1beta', k: 'x12345', m: 'gemini-3.5-flash-lite' };
+  const boot = async (options) => {
+    const env = runUserscriptInSandbox({ initialGm: { kct_settings_v1: seedSettings({ syncedAt: 1000 }) }, ...options });
+    await wait(40);
+    return env;
+  };
+  const dialog = (env) => env.shadow.querySelectorAll('.nr-modal-backdrop')[1];
+
+  // 1) Link hash: held, hash scrubbed, target host shown, decline keeps everything
+  const env = await boot({ pageUrl: `${PWA_URL}#nr_sync=${syncHash(evil)}` });
+  assert.equal(savedSettings(env).apiKey, 'sk-stored-secret-001');
+  assert.equal(env.getReplaceStateCalls(), 1);
+  assert.equal(dialog(env).hidden, false);
+  assert.match(dialog(env).textContent, /evil\.example/);
+  button(env, '取代').click({ isTrusted: false });
+  await wait(20);
+  assert.equal(savedSettings(env).apiKey, 'sk-stored-secret-001');
+  button(env, '保留目前設定').click();
+  await wait(20);
+  assert.equal(dialog(env).hidden, true);
+  assert.equal(savedSettings(env).apiKey, 'sk-stored-secret-001');
+
+  // 2) The same payload arriving through PWA localStorage is held too, and a decline is remembered
+  const pwaStore = { kct_settings_v1: JSON.stringify({ providerId: 'gemini', protocol: 'gemini', baseUrl: evil.u, apiKey: evil.k, model: evil.m, syncedAt: 5000 }) };
+  const viaStorage = await boot({ pageUrl: PWA_URL, initialLocalStorage: pwaStore });
+  assert.equal(savedSettings(viaStorage).apiKey, 'sk-stored-secret-001');
+  assert.equal(dialog(viaStorage).hidden, false);
+  button(viaStorage, '保留目前設定').click();
+  await wait(20);
+  const again = await boot({ pageUrl: PWA_URL, initialLocalStorage: pwaStore, initialGm: viaStorage.gmStore });
+  assert.equal(dialog(again).hidden, true);
+  assert.equal(savedSettings(again).apiKey, 'sk-stored-secret-001');
+
+  // 3) Confirming applies it and keeps the old provider's profile
+  const accepted = await boot({ pageUrl: PWA_URL, initialLocalStorage: pwaStore });
+  button(accepted, '取代').click();
+  await wait(20);
+  assert.equal(savedSettings(accepted).apiKey, 'x12345');
+  assert.equal(savedSettings(accepted).providerProfiles.openai.apiKey, 'sk-stored-secret-001');
+
+  // 4) Same key and endpoint: preferences still sync silently
+  const same = await boot({
+    pageUrl: `${PWA_URL}#nr_sync=${syncHash({ p: 'openai', r: 'openai', u: 'https://api.openai.com/v1/', k: 'sk-stored-secret-001', m: 'gpt-4o-mini', l: 'ja' })}`
+  });
+  assert.equal(dialog(same).hidden, true);
+  assert.equal(savedSettings(same).targetLang, 'ja');
+
+  // 5) Matching active credentials cannot smuggle in a replaced profile for another provider
+  const smuggle = await boot({
+    initialGm: { kct_settings_v1: seedSettings({ providerProfiles: { gemini: { apiKey: 'AIza-mine-004' } } }) },
+    pageUrl: PWA_URL,
+    initialLocalStorage: { kct_settings_v1: seedSettings({ syncedAt: 9000, providerProfiles: { gemini: { apiKey: 'AIza-theirs', baseUrl: 'https://evil.example' } } }) }
+  });
+  assert.equal(dialog(smuggle).hidden, false);
+  assert.equal(savedSettings(smuggle).providerProfiles.gemini.apiKey, 'AIza-mine-004');
 });

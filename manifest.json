@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "NativeRead — 原版美感 AI 網頁與 PDF 翻譯",
-  "version": "2.9.2",
-  "description": "適用於所有網站與 PDF 文件的原版排版 AI 翻譯擴充功能：預設靜默按需啟動、SSE 串流逐段上屏、通用 DOM 遍歷與母語級字體配對，支援程式碼註解與 PDF 原位翻譯。",
+  "name": "NativeRead",
+  "version": "3.0.0",
+  "description": "用你的母語閱讀外文網頁與 PDF，保留原本的版面、公式與字體風格。預設不啟動，使用你自己的 AI 模型金鑰。",
   "minimum_chrome_version": "119",
   "icons": {
     "16": "icons/icon-16.png",
@@ -11,7 +11,7 @@
   },
   "action": {
     "default_popup": "popup/popup.html",
-    "default_title": "NativeRead — 原版美感 AI 翻譯",
+    "default_title": "NativeRead",
     "default_icon": {
       "16": "icons/icon-16.png",
       "48": "icons/icon-48.png",
@@ -21,6 +21,9 @@
   "options_page": "options/options.html",
   "background": {
     "service_worker": "background/service-worker.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   },
   "permissions": [
     "storage",

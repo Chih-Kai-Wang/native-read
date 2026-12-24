@@ -8,6 +8,7 @@ const {
   resolveEndpoint,
   resolveStreamEndpoint,
   isLocalEndpoint,
+  allowsEmptyApiKey,
   sanitizeApiKey,
   validateApiKey,
   normalizeProviderProfiles,
@@ -29,27 +30,100 @@ let testConnSeq = 0;
 let chipSwitchSeq = 0;
 let whitelistQueue = Promise.resolve();
 let isProviderFormDirty = false;
-let applyingExternalStorage = false;
 
-function normalizeHostInput(raw) {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return '';
-  let host = trimmed;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(host)) {
-    try {
-      host = new URL(host).hostname;
-    } catch (_) {
-      return '';
+const SPECIMEN_TRANSLATIONS = {
+  'zh-TW': '好的排版會隱身，留下的是作者的聲音。',
+  'zh-CN': '好的排版会隐身，留下的是作者的声音。',
+  ja: '優れた組版は姿を消し、あとに残るのは書き手の声である。',
+  ko: '좋은 타이포그래피는 사라지고, 글쓴이의 목소리만 남는다.',
+  es: 'La buena tipografía desaparece y queda la voz de quien escribe.',
+  fr: "La bonne typographie s'efface et laisse la voix de l'auteur.",
+  de: 'Gute Typografie verschwindet, und es bleibt die Stimme des Autors.',
+  vi: 'Kiểu chữ đẹp sẽ ẩn mình, chỉ còn lại tiếng nói của người viết.',
+  pt: 'A boa tipografia desaparece, e fica a voz de quem escreve.'
+};
+
+function getDisplayModeValue() {
+  return document.querySelector('input[name="display-mode"]:checked')?.value || 'replace';
+}
+
+function setDisplayModeValue(mode) {
+  const radios = [...document.querySelectorAll('input[name="display-mode"]')];
+  const target = radios.find((r) => r.value === mode) || radios[0];
+  if (target) target.checked = true;
+}
+
+// The specimen shows exactly what the current mode, language and font choices produce.
+function renderSpecimen() {
+  const box = document.getElementById('specimen');
+  const trans = document.getElementById('specimen-trans');
+  if (!box || !trans) return;
+  const lang = document.getElementById('lang-select')?.value || 'zh-TW';
+  const sample = SPECIMEN_TRANSLATIONS[lang];
+  const customName = document.getElementById('custom-lang-input')?.value.trim();
+  trans.textContent = sample || (customName ? `譯文會以 ${customName} 顯示。` : '譯文會以你指定的語言顯示。');
+  trans.lang = sample ? lang : 'zh-TW';
+  box.dataset.mode = getDisplayModeValue();
+  box.dataset.typo = document.getElementById('typography-match')?.value || 'native';
+}
+
+function initSectionNav() {
+  const links = [...document.querySelectorAll('#section-nav a')];
+  const sections = links.map((a) => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+  const update = () => {
+    const line = window.innerHeight * 0.3;
+    const atEnd = window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+    let current = sections[0];
+    for (const s of sections) {
+      if (s.getBoundingClientRect().top <= line) current = s;
     }
-  } else {
-    host = host.split('/')[0].split('?')[0].split('#')[0].split(':')[0];
-  }
-  host = host.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
-  if (!host) return '';
-  if (host !== 'localhost' && (!host.includes('.') || !/^[a-z0-9.-]+$/i.test(host))) {
+    if (atEnd) current = sections[sections.length - 1];
+    for (const a of links) {
+      if (a.getAttribute('href') === `#${current?.id}`) a.setAttribute('aria-current', 'true');
+      else a.removeAttribute('aria-current');
+    }
+  };
+  document.addEventListener('scroll', update, { passive: true });
+  window.addEventListener('resize', update);
+  update();
+}
+
+// Accepts what a person types or pastes (URL, host, host:port) and returns a bare host name.
+// Single-label intranet hosts are valid: the popup can add them from the current tab.
+function normalizeHostInput(raw) {
+  const trimmed = String(raw || '').trim().replace(/^\*\./, '');
+  if (!trimmed || /[@*\s]/.test(trimmed)) return '';
+  try {
+    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
+    const host = url.hostname.toLowerCase().replace(/^\.+|\.+$/g, '');
+    if (host.includes('..')) return '';
+    return /^(\[[0-9a-f:.]+\]|[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?)$/i.test(host) ? host : '';
+  } catch (_) {
     return '';
   }
-  return host;
+}
+
+// Destructive buttons ask for a second press instead of acting at once.
+function requireSecondPress(btn, confirmLabel, action) {
+  const label = btn.textContent;
+  let timer = null;
+  const reset = () => {
+    clearTimeout(timer);
+    btn.textContent = label;
+    delete btn.dataset.confirm;
+  };
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (btn.dataset.confirm === 'true') {
+      reset();
+      void action();
+      return;
+    }
+    btn.dataset.confirm = 'true';
+    btn.textContent = confirmLabel;
+    timer = setTimeout(reset, 5000);
+  });
+  btn.addEventListener('blur', reset);
 }
 
 function renderWhitelist() {
@@ -60,7 +134,7 @@ function renderWhitelist() {
   if (!whitelistHosts.length) {
     const empty = document.createElement('span');
     empty.className = 'host-empty';
-    empty.textContent = '目前尚未加入任何自動翻譯網站';
+    empty.textContent = '還沒有加入任何網站';
     container.appendChild(empty);
     return;
   }
@@ -110,7 +184,7 @@ async function handleAddHost() {
   const normalized = normalizeHostInput(input.value);
 
   if (!normalized) {
-    fb.textContent = '請輸入有效網域名稱，例如 www.kaggle.com';
+    fb.textContent = '請輸入網域，例如 www.kaggle.com';
     return;
   }
 
@@ -124,13 +198,13 @@ async function handleAddHost() {
       if (existing.includes(normalized)) {
         whitelistHosts = existing;
         renderWhitelist();
-        fb.textContent = `${normalized} 已在白名單中`;
+        fb.textContent = `${normalized} 已經在清單中`;
         return;
       }
       whitelistHosts = [...existing, normalized];
       renderWhitelist();
       await saveSettings({ autoTranslateHosts: [...whitelistHosts] });
-      fb.textContent = `已加入白名單：${normalized}`;
+      fb.textContent = `已加入 ${normalized}`;
     } catch (err) {
       fb.textContent = `加入失敗：${err?.message || '儲存失敗'}`;
     }
@@ -199,6 +273,81 @@ function stashCurrentProviderToDraft() {
   draftProfiles = buildDraftProviderProfiles(pid, activeProfile);
 }
 
+const byId = (id) => document.getElementById(id);
+const valueControl = (id, fallback) => ({
+  read: () => byId(id).value,
+  write: (v) => { byId(id).value = v ?? fallback; }
+});
+const checkControl = (id, onByDefault) => ({
+  read: () => byId(id).checked,
+  write: (v) => { byId(id).checked = onByDefault ? v !== false : Boolean(v); }
+});
+
+// One entry per independent setting. Each is saved, and refreshed from other windows, on its own.
+const SIMPLE_CONTROLS = {
+  targetLang: valueControl('lang-select', 'zh-TW'),
+  customTargetLang: valueControl('custom-lang-input', ''),
+  displayMode: { read: getDisplayModeValue, write: (v) => setDisplayModeValue(v || 'replace') },
+  typographyMatch: valueControl('typography-match', 'native'),
+  translateCodeComments: checkControl('translate-code-comments', true),
+  showOutputTranslateBtn: checkControl('show-output-btn', true),
+  checkForUpdates: checkControl('check-for-updates', true),
+  lazyViewport: checkControl('lazy-viewport', true),
+  streamTranslation: checkControl('stream-translation', true),
+  autoTranslate: checkControl('global-auto-translate', false),
+  batchSize: valueControl('batch-size', 20),
+  maxBatchChars: valueControl('max-batch-chars', 5500),
+  temperature: valueControl('temperature-input', 0.2),
+  customGlossary: valueControl('glossary-input', DEFAULT_GLOSSARY)
+};
+const SIMPLE_KEYS = Object.keys(SIMPLE_CONTROLS);
+const PROVIDER_KEYS = [
+  'providerId', 'protocol', 'baseUrl', 'apiKey', 'model', 'thinkingEffort', 'providerProfiles', 'fallbackProviderId'
+];
+
+// Everything a phone-sync link carries.
+const SYNC_KEYS = [...PROVIDER_KEYS, 'targetLang', 'customTargetLang', 'typographyMatch'];
+
+// What the form looked like when it last matched storage.
+let baseline = null;
+
+function changedKeys(form = readFormValues()) {
+  if (!baseline) return [];
+  // Profiles are rebuilt while editing, so their key order means nothing.
+  const comparable = (v, key) => JSON.stringify(key === 'providerProfiles' ? Object.entries(v || {}).sort(([a], [b]) => (a < b ? -1 : 1)) : v);
+  return [...SIMPLE_KEYS, ...PROVIDER_KEYS].filter((k) => comparable(form[k], k) !== comparable(baseline[k], k));
+}
+
+// The provider part was just written to storage; other unsaved edits stay unsaved.
+function rebaseProvider() {
+  const form = readFormValues();
+  for (const key of PROVIDER_KEYS) baseline[key] = form[key];
+  refreshSaveBar();
+}
+
+function refreshSaveBar() {
+  const bar = byId('save-bar');
+  if (bar) bar.dataset.dirty = String(changedKeys().length > 0);
+}
+
+function markClean() {
+  baseline = readFormValues();
+  refreshSaveBar();
+}
+
+// Only what the user changed here goes to storage, so edits made in the popup or viewer survive.
+function buildSavePatch(form) {
+  const changed = changedKeys(form);
+  const patch = {};
+  for (const key of changed) {
+    if (SIMPLE_KEYS.includes(key)) patch[key] = form[key];
+  }
+  if (changed.some((k) => PROVIDER_KEYS.includes(k))) {
+    for (const key of PROVIDER_KEYS) patch[key] = form[key];
+  }
+  return patch;
+}
+
 function readFormValues({ clampUi = false } = {}) {
   const batchEl = document.getElementById('batch-size');
   const rawBatchStr = String(batchEl?.value ?? '').trim();
@@ -237,7 +386,7 @@ function readFormValues({ clampUi = false } = {}) {
   return {
     targetLang: document.getElementById('lang-select').value,
     customTargetLang: document.getElementById('custom-lang-input').value.trim(),
-    displayMode: document.getElementById('mode-select').value,
+    displayMode: getDisplayModeValue(),
     translateCodeComments: document.getElementById('translate-code-comments').checked,
     showOutputTranslateBtn: document.getElementById('show-output-btn').checked,
     checkForUpdates: document.getElementById('check-for-updates').checked,
@@ -286,6 +435,39 @@ function getPersistedViewState(form) {
   };
 }
 
+function validateProviderForm(form, { requireCredentials = false, requireModel = false } = {}) {
+  if (!form.baseUrl) {
+    return '請到「連線細節與備援」填寫有效的 API 網址';
+  }
+  try {
+    const parsed = new URL(form.baseUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return 'API 網址必須以 http:// 或 https:// 開頭';
+    }
+  } catch (_) {
+    return '請到「連線細節與備援」填寫有效的 API 網址';
+  }
+  if (/YOUR-RESOURCE/i.test(form.baseUrl)) {
+    return '請把 API 網址裡的 YOUR-RESOURCE 換成你的 Azure 資源名稱';
+  }
+  if (typeof validateApiKey === 'function') {
+    const keyCheck = validateApiKey(form.apiKey);
+    if (!keyCheck.ok) {
+      return keyCheck.error;
+    }
+  }
+  if (requireCredentials && !form.apiKey && !allowsEmptyApiKey(form.providerId, form.baseUrl)) {
+    return '請先填寫 API Key';
+  }
+  if (requireModel && !form.model) {
+    return '請先選擇或輸入模型名稱';
+  }
+  return '';
+}
+
+// Set once the page is ready: hides a QR code that no longer matches the form.
+let invalidateMobileSync = () => {};
+
 function renderSavedProviders() {
   const container = document.getElementById('saved-providers-list');
   if (!container) return;
@@ -297,7 +479,7 @@ function renderSavedProviders() {
   if (!list.length) {
     const empty = document.createElement('span');
     empty.className = 'host-empty';
-    empty.textContent = '尚未儲存任何供應商設定（請選擇上方預設並填寫 API Key 後儲存）';
+    empty.textContent = '還沒有設定。請在下方選擇服務商、填寫 API Key，然後儲存。';
     container.appendChild(empty);
     return;
   }
@@ -345,11 +527,23 @@ function renderSavedProviders() {
         }
         return;
       }
+      // Edits to the provider being left are saved along with the switch, so they must be valid.
+      const form = readFormValues();
+      const leavingEdited = form.providerId === persistedActiveProviderId &&
+        changedKeys(form).some((k) => PROVIDER_KEYS.includes(k));
+      const formError = leavingEdited ? validateProviderForm(form) : '';
+      if (formError) {
+        showSaveStatus(`${formError}，或先捨棄變更`, true, 6000);
+        return;
+      }
       const seq = ++chipSwitchSeq;
       stashCurrentProviderToDraft();
       try {
         const fresh = await getSettings();
         if (seq !== chipSwitchSeq) return;
+        if (leavingEdited) {
+          for (const key of ['protocol', 'baseUrl', 'apiKey', 'model', 'thinkingEffort']) fresh[key] = form[key];
+        }
         const mergedProfiles = normalizeProviderProfiles({
           ...(fresh.providerProfiles || {}),
           ...draftProfiles
@@ -379,7 +573,9 @@ function renderSavedProviders() {
         applyPreset(currentProviderId);
         renderFallbackSelect(selectedFallbackProviderId);
         renderSavedProviders();
-        showSaveStatus(`✓ 已切換為 ${item.label}`);
+        rebaseProvider();
+        invalidateMobileSync();
+        showSaveStatus(`已改用 ${item.label}`);
       } catch (err) {
         showSaveStatus(`切換失敗：${err?.message || '儲存失敗'}`, true, 4000);
       }
@@ -391,11 +587,9 @@ function renderSavedProviders() {
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
       removeBtn.className = 'provider-chip-remove';
-      removeBtn.textContent = '×';
-      removeBtn.setAttribute('aria-label', `移除 ${item.label}`);
-      removeBtn.title = `移除 ${item.label} 設定`;
-      removeBtn.addEventListener('click', async (e) => {
-        e.stopPropagation();
+      removeBtn.textContent = '移除';
+      removeBtn.title = `移除 ${item.label}`;
+      requireSecondPress(removeBtn, '確定移除', async () => {
         try {
           const fresh = await getSettings();
           const updated = typeof removeProviderProfile === 'function'
@@ -445,7 +639,7 @@ function renderFallbackSelect(preferredValue) {
 
   const disabledOpt = document.createElement('option');
   disabledOpt.value = '';
-  disabledOpt.textContent = '停用（僅手動切換）';
+  disabledOpt.textContent = '不使用備援';
   select.appendChild(disabledOpt);
 
   const candidates = listSavedProviders({
@@ -609,378 +803,6 @@ function buildMobileSyncUrl(form) {
   return `https://chih-kai-wang.github.io/native-read/#nr_sync=${encoded}`;
 }
 
-// ============================================================
-// Self-Contained Pure-JS ISO/IEC 18004 QR Code Generator (V1-V14, Level L, Byte Mode)
-// ============================================================
-const QR_LEVEL_L_VERSIONS = [
-  null,
-  { v: 1, totalData: 19, ecPerBlock: 7, groups: [[1, 19]], align: [] },
-  { v: 2, totalData: 34, ecPerBlock: 10, groups: [[1, 34]], align: [6, 18] },
-  { v: 3, totalData: 55, ecPerBlock: 15, groups: [[1, 55]], align: [6, 22] },
-  { v: 4, totalData: 80, ecPerBlock: 20, groups: [[1, 80]], align: [6, 26] },
-  { v: 5, totalData: 108, ecPerBlock: 26, groups: [[1, 108]], align: [6, 30] },
-  { v: 6, totalData: 136, ecPerBlock: 18, groups: [[2, 68]], align: [6, 34] },
-  { v: 7, totalData: 156, ecPerBlock: 20, groups: [[2, 78]], align: [6, 22, 38] },
-  { v: 8, totalData: 194, ecPerBlock: 24, groups: [[2, 97]], align: [6, 24, 42] },
-  { v: 9, totalData: 232, ecPerBlock: 30, groups: [[2, 116]], align: [6, 26, 46] },
-  { v: 10, totalData: 274, ecPerBlock: 18, groups: [[2, 68], [2, 69]], align: [6, 28, 50] },
-  { v: 11, totalData: 324, ecPerBlock: 20, groups: [[4, 81]], align: [6, 30, 54] },
-  { v: 12, totalData: 370, ecPerBlock: 24, groups: [[2, 92], [2, 93]], align: [6, 32, 58] },
-  { v: 13, totalData: 428, ecPerBlock: 26, groups: [[4, 107]], align: [6, 34, 62] },
-  { v: 14, totalData: 461, ecPerBlock: 30, groups: [[3, 115], [1, 116]], align: [6, 26, 46, 66] }
-];
-
-const GF_EXP = new Uint8Array(512);
-const GF_LOG = new Uint8Array(256);
-(() => {
-  let x = 1;
-  for (let i = 0; i < 255; i++) {
-    GF_EXP[i] = x;
-    GF_LOG[x] = i;
-    x <<= 1;
-    if (x & 0x100) x ^= 0x11d;
-  }
-  for (let i = 255; i < 512; i++) {
-    GF_EXP[i] = GF_EXP[i - 255];
-  }
-})();
-
-function gfMul(a, b) {
-  return (a === 0 || b === 0) ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]];
-}
-
-function rsGeneratorPoly(degree) {
-  let poly = new Uint8Array([1]);
-  for (let i = 0; i < degree; i++) {
-    const next = new Uint8Array(poly.length + 1);
-    const root = GF_EXP[i];
-    for (let j = 0; j < poly.length; j++) {
-      next[j] ^= poly[j];
-      next[j + 1] ^= gfMul(poly[j], root);
-    }
-    poly = next;
-  }
-  return poly;
-}
-
-function rsComputeEcBytes(dataBytes, ecLen) {
-  const gen = rsGeneratorPoly(ecLen);
-  const rem = new Uint8Array(ecLen);
-  for (let i = 0; i < dataBytes.length; i++) {
-    const factor = dataBytes[i] ^ rem[0];
-    for (let j = 0; j < ecLen - 1; j++) {
-      rem[j] = rem[j + 1] ^ gfMul(gen[j + 1], factor);
-    }
-    rem[ecLen - 1] = gfMul(gen[ecLen], factor);
-  }
-  return rem;
-}
-
-function pickQrVersion(byteLen) {
-  for (let v = 1; v <= 14; v++) {
-    const info = QR_LEVEL_L_VERSIONS[v];
-    const countBits = v <= 9 ? 8 : 16;
-    const maxBytes = Math.floor((info.totalData * 8 - 4 - countBits) / 8);
-    if (byteLen <= maxBytes) return info;
-  }
-  throw new Error('同步連結長度超過 QR V14 容量上限');
-}
-
-function encodeQrCodewords(utf8Bytes, verInfo) {
-  const bitBuf = [];
-  const pushBits = (val, len) => {
-    for (let i = len - 1; i >= 0; i--) {
-      bitBuf.push((val >>> i) & 1);
-    }
-  };
-
-  pushBits(0b0100, 4);
-  pushBits(utf8Bytes.length, verInfo.v <= 9 ? 8 : 16);
-  for (let i = 0; i < utf8Bytes.length; i++) {
-    pushBits(utf8Bytes[i], 8);
-  }
-
-  const maxBits = verInfo.totalData * 8;
-  const termLen = Math.min(4, Math.max(0, maxBits - bitBuf.length));
-  pushBits(0, termLen);
-  while (bitBuf.length % 8 !== 0) {
-    bitBuf.push(0);
-  }
-
-  const dataCodewords = new Uint8Array(verInfo.totalData);
-  const byteCount = bitBuf.length / 8;
-  for (let i = 0; i < byteCount; i++) {
-    let b = 0;
-    for (let j = 0; j < 8; j++) {
-      b = (b << 1) | bitBuf[i * 8 + j];
-    }
-    dataCodewords[i] = b;
-  }
-  const pads = [0xec, 0x11];
-  for (let i = byteCount; i < verInfo.totalData; i++) {
-    dataCodewords[i] = pads[(i - byteCount) % 2];
-  }
-
-  const dataBlocks = [];
-  const ecBlocks = [];
-  let offset = 0;
-  let maxBlockLen = 0;
-  for (const [numBlocks, dataLen] of verInfo.groups) {
-    for (let b = 0; b < numBlocks; b++) {
-      const slice = dataCodewords.subarray(offset, offset + dataLen);
-      offset += dataLen;
-      dataBlocks.push(slice);
-      ecBlocks.push(rsComputeEcBytes(slice, verInfo.ecPerBlock));
-      if (dataLen > maxBlockLen) maxBlockLen = dataLen;
-    }
-  }
-
-  const finalBytes = [];
-  for (let i = 0; i < maxBlockLen; i++) {
-    for (let b = 0; b < dataBlocks.length; b++) {
-      if (i < dataBlocks[b].length) finalBytes.push(dataBlocks[b][i]);
-    }
-  }
-  for (let i = 0; i < verInfo.ecPerBlock; i++) {
-    for (let b = 0; b < ecBlocks.length; b++) {
-      finalBytes.push(ecBlocks[b][i]);
-    }
-  }
-  return finalBytes;
-}
-
-function computeFormatBits(mask) {
-  const data = (0b01 << 3) | mask;
-  let rem = data << 10;
-  for (let i = 14; i >= 10; i--) {
-    if ((rem >>> i) & 1) {
-      rem ^= 0x537 << (i - 10);
-    }
-  }
-  return ((data << 10) | rem) ^ 0x5412;
-}
-
-function computeVersionBits(version) {
-  let rem = version << 12;
-  for (let i = 17; i >= 12; i--) {
-    if ((rem >>> i) & 1) {
-      rem ^= 0x1f25 << (i - 12);
-    }
-  }
-  return (version << 12) | rem;
-}
-
-function buildBaseQrMatrix(verInfo) {
-  const size = 17 + verInfo.v * 4;
-  const grid = Array.from({ length: size }, () => new Uint8Array(size));
-  const reserved = Array.from({ length: size }, () => new Uint8Array(size));
-
-  const setFunctionModule = (r, c, dark) => {
-    if (r < 0 || r >= size || c < 0 || c >= size) return;
-    grid[r][c] = dark ? 1 : 0;
-    reserved[r][c] = 1;
-  };
-
-  const drawFinder = (topR, leftC) => {
-    for (let dr = -1; dr <= 7; dr++) {
-      for (let dc = -1; dc <= 7; dc++) {
-        const inOuter = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
-        const onBorder = dr === 0 || dr === 6 || dc === 0 || dc === 6;
-        const inInner = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
-        setFunctionModule(topR + dr, leftC + dc, inOuter && (onBorder || inInner));
-      }
-    }
-  };
-  drawFinder(0, 0);
-  drawFinder(0, size - 7);
-  drawFinder(size - 7, 0);
-
-  const centers = verInfo.align;
-  for (let i = 0; i < centers.length; i++) {
-    for (let j = 0; j < centers.length; j++) {
-      if ((i === 0 && j === 0) || (i === 0 && j === centers.length - 1) || (i === centers.length - 1 && j === 0)) {
-        continue;
-      }
-      const cr = centers[i];
-      const cc = centers[j];
-      for (let dr = -2; dr <= 2; dr++) {
-        for (let dc = -2; dc <= 2; dc++) {
-          const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
-          setFunctionModule(cr + dr, cc + dc, dark);
-        }
-      }
-    }
-  }
-
-  for (let i = 8; i < size - 8; i++) {
-    if (!reserved[6][i]) setFunctionModule(6, i, i % 2 === 0);
-    if (!reserved[i][6]) setFunctionModule(i, 6, i % 2 === 0);
-  }
-
-  setFunctionModule(size - 8, 8, true);
-  for (let i = 0; i < 9; i++) {
-    if (!reserved[8][i]) reserved[8][i] = 1;
-    if (!reserved[i][8]) reserved[i][8] = 1;
-  }
-  for (let i = 0; i < 8; i++) {
-    if (!reserved[8][size - 1 - i]) reserved[8][size - 1 - i] = 1;
-    if (!reserved[size - 1 - i][8]) reserved[size - 1 - i][8] = 1;
-  }
-
-  if (verInfo.v >= 7) {
-    const vBits = computeVersionBits(verInfo.v);
-    for (let i = 0; i < 18; i++) {
-      const bit = ((vBits >>> i) & 1) === 1;
-      const a = Math.floor(i / 3);
-      const b = (i % 3) + size - 11;
-      setFunctionModule(b, a, bit);
-      setFunctionModule(a, b, bit);
-    }
-  }
-
-  return { size, grid, reserved };
-}
-
-function placeFormatBits(grid, size, mask) {
-  const bits = computeFormatBits(mask);
-  for (let i = 0; i <= 5; i++) grid[i][8] = (bits >>> i) & 1;
-  grid[7][8] = (bits >>> 6) & 1;
-  grid[8][8] = (bits >>> 7) & 1;
-  grid[8][7] = (bits >>> 8) & 1;
-  for (let i = 9; i < 15; i++) grid[8][14 - i] = (bits >>> i) & 1;
-
-  for (let i = 0; i < 8; i++) grid[8][size - 1 - i] = (bits >>> i) & 1;
-  for (let i = 8; i < 15; i++) grid[size - 15 + i][8] = (bits >>> i) & 1;
-  grid[size - 8][8] = 1;
-}
-
-function maskCondition(mask, r, c) {
-  switch (mask) {
-    case 0: return (r + c) % 2 === 0;
-    case 1: return r % 2 === 0;
-    case 2: return c % 3 === 0;
-    case 3: return (r + c) % 3 === 0;
-    case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
-    case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
-    case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
-    case 7: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
-    default: return false;
-  }
-}
-
-function scoreQrPenalty(grid, size) {
-  let penalty = 0;
-  for (let r = 0; r < size; r++) {
-    let runColor = grid[r][0];
-    let runLen = 1;
-    for (let c = 1; c < size; c++) {
-      if (grid[r][c] === runColor) {
-        runLen++;
-      } else {
-        if (runLen >= 5) penalty += 3 + (runLen - 5);
-        runColor = grid[r][c];
-        runLen = 1;
-      }
-    }
-    if (runLen >= 5) penalty += 3 + (runLen - 5);
-  }
-  for (let c = 0; c < size; c++) {
-    let runColor = grid[0][c];
-    let runLen = 1;
-    for (let r = 1; r < size; r++) {
-      if (grid[r][c] === runColor) {
-        runLen++;
-      } else {
-        if (runLen >= 5) penalty += 3 + (runLen - 5);
-        runColor = grid[r][c];
-        runLen = 1;
-      }
-    }
-    if (runLen >= 5) penalty += 3 + (runLen - 5);
-  }
-  for (let r = 0; r < size - 1; r++) {
-    for (let c = 0; c < size - 1; c++) {
-      const v = grid[r][c];
-      if (v === grid[r][c + 1] && v === grid[r + 1][c] && v === grid[r + 1][c + 1]) {
-        penalty += 3;
-      }
-    }
-  }
-  return penalty;
-}
-
-function generateQrMatrix(text) {
-  const utf8Bytes = new TextEncoder().encode(text);
-  const verInfo = pickQrVersion(utf8Bytes.length);
-  const codewords = encodeQrCodewords(utf8Bytes, verInfo);
-  const { size, grid: baseGrid, reserved } = buildBaseQrMatrix(verInfo);
-
-  let bitIdx = 0;
-  const totalBits = codewords.length * 8;
-  let upward = true;
-  for (let rightCol = size - 1; rightCol >= 1; rightCol -= 2) {
-    if (rightCol === 6) rightCol = 5;
-    for (let step = 0; step < size; step++) {
-      const r = upward ? (size - 1 - step) : step;
-      for (let dx = 0; dx < 2; dx++) {
-        const c = rightCol - dx;
-        if (reserved[r][c]) continue;
-        let bit = 0;
-        if (bitIdx < totalBits) {
-          bit = (codewords[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1;
-          bitIdx++;
-        }
-        baseGrid[r][c] = bit;
-      }
-    }
-    upward = !upward;
-  }
-
-  let bestGrid = null;
-  let bestPenalty = Infinity;
-  for (let mask = 0; mask < 8; mask++) {
-    const candidate = baseGrid.map((row) => Uint8Array.from(row));
-    for (let r = 0; r < size; r++) {
-      for (let c = 0; c < size; c++) {
-        if (!reserved[r][c] && maskCondition(mask, r, c)) {
-          candidate[r][c] ^= 1;
-        }
-      }
-    }
-    placeFormatBits(candidate, size, mask);
-    const p = scoreQrPenalty(candidate, size);
-    if (p < bestPenalty) {
-      bestPenalty = p;
-      bestGrid = candidate;
-    }
-  }
-  return { size, grid: bestGrid };
-}
-
-function renderQrToCanvas(canvas, text) {
-  if (!canvas) return;
-  const { size, grid } = generateQrMatrix(text);
-  const quietZone = 4;
-  const totalModules = size + quietZone * 2;
-  const scale = Math.max(3, Math.floor(220 / totalModules));
-  const pixelSize = totalModules * scale;
-
-  canvas.width = pixelSize;
-  canvas.height = pixelSize;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, pixelSize, pixelSize);
-
-  ctx.fillStyle = '#0f172a';
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      if (grid[r][c]) {
-        ctx.fillRect((c + quietZone) * scale, (r + quietZone) * scale, scale, scale);
-      }
-    }
-  }
-}
-
 async function refreshCacheStats() {
   const statsEl = document.getElementById('cache-stats');
   if (!statsEl) return;
@@ -1031,55 +853,57 @@ document.addEventListener('DOMContentLoaded', async () => {
     providerGroups.get(groupLabel).appendChild(opt);
   }
 
-  const applyLoadedSettingsToForm = (loaded) => {
-    langSelect.value = loaded.targetLang || 'zh-TW';
-    document.getElementById('custom-lang-input').value = loaded.customTargetLang || '';
-    document.getElementById('mode-select').value = loaded.displayMode || 'replace';
-    document.getElementById('translate-code-comments').checked = loaded.translateCodeComments !== false;
-    document.getElementById('show-output-btn').checked = loaded.showOutputTranslateBtn !== false;
-    document.getElementById('check-for-updates').checked = loaded.checkForUpdates !== false;
-    document.getElementById('typography-match').value = loaded.typographyMatch || 'native';
-    document.getElementById('thinking-effort').value = loaded.thinkingEffort || 'fastest';
-    document.getElementById('lazy-viewport').checked = loaded.lazyViewport !== false;
-    document.getElementById('stream-translation').checked = loaded.streamTranslation !== false;
-    document.getElementById('global-auto-translate').checked = Boolean(loaded.autoTranslate);
+  const applySimpleSettings = (loaded, keys = SIMPLE_KEYS) => {
+    for (const key of keys) SIMPLE_CONTROLS[key].write(loaded[key]);
+    updateCustomLangVisibility();
+    renderSpecimen();
+  };
+
+  const applyHosts = (loaded) => {
     whitelistHosts = Array.isArray(loaded.autoTranslateHosts)
       ? [...new Set(loaded.autoTranslateHosts.map((h) => normalizeHostInput(h)).filter(Boolean))]
       : [];
     renderWhitelist();
-    updateCustomLangVisibility();
+  };
 
+  const applyProviderSettings = (loaded) => {
     persistedActiveProviderId = loaded.providerId || 'gemini';
     currentProviderId = persistedActiveProviderId;
     selectedFallbackProviderId = loaded.fallbackProviderId || '';
     draftProfiles = normalizeProviderProfiles(loaded.providerProfiles, loaded);
     isProviderFormDirty = false;
+    const preset = PROVIDER_PRESETS[currentProviderId];
     providerSelect.value = currentProviderId;
-    document.getElementById('protocol-select').value = loaded.protocol || 'openai';
-    document.getElementById('baseurl-input').value = loaded.baseUrl || '';
+    document.getElementById('protocol-select').value = loaded.protocol || preset?.protocol || 'openai';
+    document.getElementById('baseurl-input').value = loaded.baseUrl || preset?.baseUrl || '';
     document.getElementById('apikey-input').value = loaded.apiKey || '';
     document.getElementById('model-input').value = loaded.model || '';
-    document.getElementById('batch-size').value = loaded.batchSize ?? 20;
-    const maxCharsEl = document.getElementById('max-batch-chars');
-    if (maxCharsEl) {
-      maxCharsEl.value = loaded.maxBatchChars ?? 5500;
-    }
-    document.getElementById('temperature-input').value = loaded.temperature ?? 0.2;
-    document.getElementById('glossary-input').value = loaded.customGlossary ?? DEFAULT_GLOSSARY;
-
-    const activePreset = PROVIDER_PRESETS[providerSelect.value];
-    if (activePreset) {
-      document.getElementById('provider-hint').textContent = activePreset.hint;
-      document.getElementById('apikey-input').placeholder = activePreset.placeholderKey;
-      updateModelSuggestions(activePreset);
+    document.getElementById('thinking-effort').value = loaded.thinkingEffort || 'fastest';
+    if (preset) {
+      document.getElementById('provider-hint').textContent = preset.hint;
+      document.getElementById('apikey-input').placeholder = preset.placeholderKey;
+      updateModelSuggestions(preset);
     }
     renderFallbackSelect(selectedFallbackProviderId);
     renderSavedProviders();
     updateEndpointPreview();
   };
 
+  const applyLoadedSettingsToForm = (loaded) => {
+    applySimpleSettings(loaded);
+    applyHosts(loaded);
+    applyProviderSettings(loaded);
+    markClean();
+  };
+
   const settings = await getSettings();
   applyLoadedSettingsToForm(settings);
+  renderSpecimen();
+  initSectionNav();
+  document.getElementById('custom-lang-input').addEventListener('input', renderSpecimen);
+  for (const el of [langSelect, document.getElementById('typography-match'), document.getElementById('mode-options')]) {
+    el?.addEventListener('change', renderSpecimen);
+  }
 
   const btnGenSync = document.getElementById('btn-generate-mobile-sync');
   const btnCopySync = document.getElementById('btn-copy-mobile-sync');
@@ -1088,7 +912,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const syncUrlInput = document.getElementById('mobile-sync-url');
   const syncQrCanvas = document.getElementById('mobile-sync-qr');
 
-  const invalidateMobileSync = () => {
+  invalidateMobileSync = () => {
     lastSyncUrl = '';
     if (syncUrlInput) syncUrlInput.value = '';
     if (btnCopySync) btnCopySync.disabled = true;
@@ -1143,50 +967,40 @@ document.addEventListener('DOMContentLoaded', async () => {
     stashCurrentProviderToDraft();
   });
 
+  // Another window (popup, viewer, page) saved something: take its values for every setting
+  // that has no unsaved edit here, and keep the edits.
   const settingsKey = SETTINGS_KEY || 'kct_settings_v1';
-  chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== 'local' || applyingExternalStorage) return;
-    const next = changes[settingsKey]?.newValue;
-    if (!next || typeof next !== 'object') return;
-    applyingExternalStorage = true;
-    try {
-      whitelistHosts = Array.isArray(next.autoTranslateHosts)
-        ? [...new Set(next.autoTranslateHosts.map((h) => normalizeHostInput(h)).filter(Boolean))]
-        : [];
-      renderWhitelist();
+  const mergeFromStorage = (next, { imported = false } = {}) => {
+    // An import the user just accepted wins for what it carries; other edits stay.
+    const dirty = changedKeys().filter((k) => !(imported && SYNC_KEYS.includes(k)));
+    const providerDirty = dirty.some((k) => PROVIDER_KEYS.includes(k));
+
+    applyHosts(next);
+    applySimpleSettings(next, SIMPLE_KEYS.filter((k) => !dirty.includes(k)));
+    const nextBaseline = { ...baseline };
+    const shown = readFormValues();
+    for (const key of SIMPLE_KEYS) nextBaseline[key] = dirty.includes(key) ? next[key] : shown[key];
+
+    if (providerDirty) {
       persistedActiveProviderId = next.providerId || 'gemini';
-      if (!isProviderFormDirty) {
-        selectedFallbackProviderId = next.fallbackProviderId || '';
-        draftProfiles = normalizeProviderProfiles(next.providerProfiles, next);
-        currentProviderId = persistedActiveProviderId;
-        providerSelect.value = currentProviderId;
-        const nextPreset = PROVIDER_PRESETS[currentProviderId];
-        if (nextPreset) {
-          document.getElementById('provider-hint').textContent = nextPreset.hint;
-          document.getElementById('apikey-input').placeholder = nextPreset.placeholderKey;
-          updateModelSuggestions(nextPreset);
-        }
-        document.getElementById('protocol-select').value = next.protocol || nextPreset?.protocol || 'openai';
-        document.getElementById('baseurl-input').value = next.baseUrl || nextPreset?.baseUrl || '';
-        document.getElementById('apikey-input').value = next.apiKey || '';
-        document.getElementById('model-input').value = next.model || nextPreset?.defaultModel || '';
-        document.getElementById('thinking-effort').value = next.thinkingEffort || 'fastest';
-        updateEndpointPreview();
-        renderFallbackSelect(selectedFallbackProviderId);
-        renderSavedProviders();
-      } else {
-        const currentEdited = draftProfiles[currentProviderId];
-        draftProfiles = normalizeProviderProfiles({
-          ...(next.providerProfiles || {}),
-          ...draftProfiles
-        }, next);
-        if (currentEdited) draftProfiles[currentProviderId] = currentEdited;
-        renderFallbackSelect(selectedFallbackProviderId);
-        renderSavedProviders();
-      }
-    } finally {
-      applyingExternalStorage = false;
+      const edited = draftProfiles[currentProviderId];
+      draftProfiles = normalizeProviderProfiles({ ...(next.providerProfiles || {}), ...draftProfiles }, next);
+      if (edited) draftProfiles[currentProviderId] = edited;
+      renderFallbackSelect(selectedFallbackProviderId);
+      renderSavedProviders();
+    } else {
+      applyProviderSettings(next);
+      const clean = readFormValues();
+      for (const key of PROVIDER_KEYS) nextBaseline[key] = clean[key];
     }
+    baseline = nextBaseline;
+    refreshSaveBar();
+  };
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    const { oldValue, newValue } = (areaName === 'local' && changes[settingsKey]) || {};
+    if (!newValue || typeof newValue !== 'object') return;
+    if (SYNC_KEYS.some((k) => JSON.stringify(oldValue?.[k]) !== JSON.stringify(newValue[k]))) invalidateMobileSync();
+    mergeFromStorage(newValue);
   });
   document.getElementById('stream-translation')?.addEventListener('change', updateEndpointPreview);
 
@@ -1196,6 +1010,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const isPwd = input.type === 'password';
     input.type = isPwd ? 'text' : 'password';
     e.target.textContent = isPwd ? '隱藏' : '顯示';
+    e.target.setAttribute('aria-pressed', String(isPwd));
   });
 
   document.getElementById('btn-add-host')?.addEventListener('click', handleAddHost);
@@ -1211,34 +1026,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (el) el.value = DEFAULT_GLOSSARY;
   });
 
-  function validateProviderForm(form, { requireCredentials = false, requireModel = false } = {}) {
-    if (!form.baseUrl) {
-      return '請輸入有效的 http:// 或 https:// API Base URL';
-    }
-    try {
-      const parsed = new URL(form.baseUrl);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return 'API Base URL 必須以 http:// 或 https:// 開頭';
-      }
-    } catch (_) {
-      return '請輸入有效的 http:// 或 https:// API Base URL';
-    }
-    if (/YOUR-RESOURCE/i.test(form.baseUrl)) {
-      return '請先將 Azure Base URL 中的 YOUR-RESOURCE 替換為實際資源名稱';
-    }
-    if (typeof validateApiKey === 'function') {
-      const keyCheck = validateApiKey(form.apiKey);
-      if (!keyCheck.ok) {
-        return keyCheck.error;
-      }
-    }
-    if (requireCredentials && !form.apiKey && !checkLocalEndpoint(form.baseUrl)) {
-      return '請先填寫 API Key';
-    }
-    if (requireModel && !form.model) {
-      return '請先選擇或輸入模型名稱';
-    }
-    return '';
+  function validateLanguage(form) {
+    return form.targetLang === 'custom' && !form.customTargetLang ? '請輸入自訂語言名稱' : '';
   }
 
   async function handleSave(statusElId) {
@@ -1246,11 +1035,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     const statusEl = document.getElementById(statusElId);
     if (!statusEl) return;
 
-    const validationErr = validateProviderForm(form);
+    const validationErr = validateLanguage(form) || validateProviderForm(form);
     if (validationErr) {
-      showSaveStatus(validationErr, true, 4500);
+      showSaveStatus(validationErr, true, 6000);
       return;
     }
+    const patch = buildSavePatch(form);
 
     if (saveStatusTimer) {
       clearTimeout(saveStatusTimer);
@@ -1262,7 +1052,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       const fbProfile = form.fallbackProviderId ? form.providerProfiles?.[form.fallbackProviderId] : null;
       await ensureHostPermissions([form.baseUrl, fbProfile?.baseUrl]);
-      const saved = await saveSettings(form);
+      const saved = await saveSettings(patch);
       persistedActiveProviderId = saved.providerId || form.providerId;
       currentProviderId = persistedActiveProviderId;
       selectedFallbackProviderId = saved.fallbackProviderId || '';
@@ -1270,19 +1060,27 @@ document.addEventListener('DOMContentLoaded', async () => {
       isProviderFormDirty = false;
       renderFallbackSelect(selectedFallbackProviderId);
       renderSavedProviders();
-
-      if (!saved.model) {
-        showSaveStatus('✓ 設定已儲存（提醒：尚未填寫模型名稱）', false, 3500);
-      } else {
-        showSaveStatus('✓ 設定已儲存', false, 2500);
-      }
+      markClean();
+      showSaveStatus(saved.model ? '已儲存' : '已儲存，但還沒有填寫模型名稱', false, 3500);
     } catch (err) {
       showSaveStatus(`儲存失敗：${err?.message || '寫入設定時發生錯誤'}`, true, 4500);
     }
   }
 
-  document.getElementById('btn-save')?.addEventListener('click', async () => {
-    await handleSave('save-status');
+  byId('btn-save').addEventListener('click', () => handleSave('save-status'));
+  byId('btn-discard').addEventListener('click', async () => {
+    applyLoadedSettingsToForm(await getSettings());
+    invalidateMobileSync();
+    showSaveStatus('已還原成上次儲存的設定');
+  });
+
+  // Delegated so every current and future control is covered.
+  const sheet = document.querySelector('.sheet');
+  for (const type of ['input', 'change', 'click']) {
+    sheet.addEventListener(type, () => queueMicrotask(refreshSaveBar));
+  }
+  window.addEventListener('beforeunload', (e) => {
+    if (changedKeys().length) e.preventDefault();
   });
 
   document.getElementById('btn-list-models')?.addEventListener('click', async () => {
@@ -1371,7 +1169,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       if (res?.ok) {
         box.className = 'test-box ok';
-        box.textContent = `連線成功 (${res.latencyMs} ms) · 範例譯文：${res.reply}`;
+        box.textContent = `連線成功，花了 ${res.latencyMs} 毫秒。試譯：${res.reply}`;
       } else {
         box.className = 'test-box err';
         box.textContent = `連線失敗：${res?.error || '未知錯誤'}`;
@@ -1388,11 +1186,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  document.getElementById('btn-clear-cache')?.addEventListener('click', async () => {
+  requireSecondPress(document.getElementById('btn-clear-cache'), '確定清空？', async () => {
+    let failed = false;
     try {
-      await chrome.runtime.sendMessage({ type: 'CLEAR_CACHE' });
-    } catch (_) {}
+      const res = await chrome.runtime.sendMessage({ type: 'CLEAR_CACHE' });
+      failed = res?.ok === false;
+    } catch (_) {
+      failed = true;
+    }
     await refreshCacheStats();
+    const statsEl = document.getElementById('cache-stats');
+    if (failed && statsEl) statsEl.textContent = '清空失敗，請重新整理後再試';
   });
 
   if (btnGenSync) {
@@ -1402,11 +1206,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         invalidateMobileSync();
         if (syncStatus) {
           syncStatus.className = 'inline-status err';
-          syncStatus.textContent = '本機端點 (localhost / 127.0.0.1) 無法從手機掃描存取，請改用雲端端點';
+          syncStatus.textContent = '目前使用的是這台電腦上的模型，手機連不到。請先改用雲端服務商。';
         }
         return;
       }
-      const validationErr = validateProviderForm(form, { requireCredentials: true, requireModel: true });
+      const validationErr = validateLanguage(form) || validateProviderForm(form, { requireCredentials: true, requireModel: true });
       if (validationErr) {
         invalidateMobileSync();
         if (syncStatus) {
@@ -1420,17 +1224,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         const url = buildMobileSyncUrl(form);
         lastSyncUrl = url;
         if (syncUrlInput) syncUrlInput.value = url;
-        renderQrToCanvas(syncQrCanvas, url);
-
-        await ensureHostPermissions([form.baseUrl]);
-        const saved = await saveSettings(form);
-        persistedActiveProviderId = saved.providerId || form.providerId;
-        currentProviderId = persistedActiveProviderId;
-        selectedFallbackProviderId = saved.fallbackProviderId || '';
-        draftProfiles = normalizeProviderProfiles(saved.providerProfiles, saved);
-        isProviderFormDirty = false;
-        renderFallbackSelect(selectedFallbackProviderId);
-        renderSavedProviders();
+        // A very long key does not fit in a scannable code; the link still works.
+        let qrFits = true;
+        try {
+          globalThis.NativeReadQR.renderQrToCanvas(syncQrCanvas, url);
+        } catch (qrErr) {
+          if (qrErr?.message !== 'QR_TOO_LONG') throw qrErr;
+          qrFits = false;
+        }
+        syncQrCanvas.hidden = !qrFits;
 
         if (syncBox) {
           syncBox.hidden = false;
@@ -1439,7 +1241,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (btnCopySync) btnCopySync.disabled = false;
         if (syncStatus) {
           syncStatus.className = 'inline-status ok';
-          syncStatus.textContent = '✓ 已產生同步 QR Code';
+          syncStatus.textContent = qrFits ? '請用手機相機掃描' : '設定太長，放不進 QR Code，請改用下方的連結';
         }
       } catch (err) {
         lastSyncUrl = '';
@@ -1465,9 +1267,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         await navigator.clipboard.writeText(url);
         if (syncStatus) {
           syncStatus.className = 'inline-status ok';
-          syncStatus.textContent = '✓ 已複製同步連結';
+          syncStatus.textContent = '已複製連結';
           setTimeout(() => {
-            if (syncStatus.textContent === '✓ 已複製同步連結') {
+            if (syncStatus.textContent === '已複製連結') {
               syncStatus.textContent = '';
             }
           }, 2500);
@@ -1487,7 +1289,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!raw) {
         if (importSyncStatus) {
           importSyncStatus.className = 'inline-status err';
-          importSyncStatus.textContent = '請先貼上包含 #nr_sync= 的電腦端同步連結';
+          importSyncStatus.textContent = '請先貼上同步連結';
         }
         return;
       }
@@ -1505,13 +1307,13 @@ document.addEventListener('DOMContentLoaded', async () => {
           }
           return;
         }
-        applyLoadedSettingsToForm(res.settings);
+        mergeFromStorage(res.settings, { imported: true });
         invalidateMobileSync();
         importSyncInput.value = '';
         await ensureHostPermissions([res.settings.baseUrl]);
         if (importSyncStatus) {
           importSyncStatus.className = 'inline-status ok';
-          importSyncStatus.textContent = '✓ 已從同步連結匯入設定！';
+          importSyncStatus.textContent = '已匯入設定';
         }
       } catch (err) {
         if (importSyncStatus) {
@@ -1523,6 +1325,42 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     });
   }
+
+  // A sync link that would replace working credentials waits here for a decision.
+  const pendingBox = byId('pending-sync');
+  const renderPendingSync = async () => {
+    const res = await chrome.runtime.sendMessage({ type: 'GET_PENDING_SYNC' }).catch(() => null);
+    const pending = res?.ok ? res.pending : null;
+    const appeared = pending && pendingBox.hidden;
+    pendingBox.hidden = !pending;
+    if (!pending) return;
+    const label = PROVIDER_PRESETS[pending.providerId]?.label || pending.providerId;
+    byId('pending-sync-detail').textContent =
+      `新設定會改用 ${label}${pending.model ? `（${pending.model}）` : ''}，之後翻譯的內容會傳到 ${pending.host}。如果不是你自己掃描或開啟的連結，請不要套用。`;
+    if (appeared) showPendingBox();
+  };
+  const showPendingBox = () => {
+    pendingBox.scrollIntoView({ block: 'start' });
+    byId('pending-sync-title').focus({ preventScroll: true });
+  };
+  // 「查看」 in the popup only brings this tab forward when it is already open.
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message?.type === 'SHOW_PENDING_SYNC' && !pendingBox.hidden) showPendingBox();
+  });
+  byId('btn-pending-apply').addEventListener('click', async () => {
+    const res = await chrome.runtime.sendMessage({ type: 'CONFIRM_PENDING_SYNC' }).catch(() => null);
+    if (res?.ok) mergeFromStorage(await getSettings(), { imported: true });
+    showSaveStatus(res?.ok ? '已套用同步設定' : (res?.error || '套用失敗，請重新開啟同步連結'), !res?.ok, 4000);
+    await renderPendingSync();
+  });
+  byId('btn-pending-dismiss').addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: 'DISMISS_PENDING_SYNC' }).catch(() => null);
+    await renderPendingSync();
+  });
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.nr_pending_sync_v1) void renderPendingSync();
+  });
+  void renderPendingSync();
 
   void refreshCacheStats();
 });

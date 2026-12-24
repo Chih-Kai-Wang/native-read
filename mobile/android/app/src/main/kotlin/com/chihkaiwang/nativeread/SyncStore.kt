@@ -19,6 +19,15 @@ class SyncStore(context: Context) {
     companion object {
         const val PREFS_NAME = "nativeread_prefs"
         const val SETTINGS_KEY = "kct_settings_v1"
+        private const val KEY_STAND_IN = "nr-key-"
+
+        fun originOf(url: String): String {
+            val parsed = runCatching { java.net.URL(url.trim()) }.getOrNull() ?: return ""
+            val scheme = parsed.protocol.lowercase()
+            if ((scheme != "http" && scheme != "https") || parsed.host.isNullOrBlank()) return ""
+            val port = if (parsed.port == -1) parsed.defaultPort else parsed.port
+            return "$scheme://${parsed.host.lowercase()}:$port"
+        }
 
         val PRESETS = listOf(
             ProviderPreset("gemini", "Google Gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-3.5-flash-lite"),
@@ -88,6 +97,11 @@ class SyncStore(context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    // Which providers limit requests per minute (see shared/config.js)
+    var rateLimits: String
+        get() = prefs.getString("kct_rate_limits_v1", "").orEmpty()
+        set(value) = prefs.edit().putString("kct_rate_limits_v1", value).apply()
+
     fun loadRawJson(): String? {
         val raw = prefs.getString(SETTINGS_KEY, null)
         return if (raw.isNullOrBlank()) null else raw
@@ -121,15 +135,104 @@ class SyncStore(context: Context) {
         return isLocalEndpoint(baseUrl) && model.isNotEmpty()
     }
 
+    fun setDisplayMode(mode: String) {
+        if (loadRawJson() == null) return
+        prefs.edit().putString(SETTINGS_KEY, loadSettingsJson().put("displayMode", mode).toString()).apply()
+    }
+
     fun importSyncToken(rawInput: String): Boolean {
         val token = extractSyncToken(rawInput) ?: return false
         val payload = decodeBase64UrlJson(token) ?: return false
         return applyPayload(payload)
     }
 
-    fun saveRawValidated(rawJson: String): Boolean {
+    // The translation script runs inside the page it translates, so it only ever sees a stand-in for
+    // each API key. The real key is put into the request here, and only for the provider it belongs to.
+    private fun standIn(providerId: String) = KEY_STAND_IN + providerId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
+    private data class StoredKey(val standIn: String, val apiKey: String, val origin: String)
+
+    private fun storedKeys(): List<StoredKey> {
+        val current = loadSettingsJson()
+        val out = mutableListOf<StoredKey>()
+        fun add(pid: String, entry: JSONObject) {
+            val key = entry.optString("apiKey", "").trim()
+            val base = entry.optString("baseUrl", "").ifBlank { PRESETS.firstOrNull { it.id == pid }?.baseUrl.orEmpty() }
+            val origin = originOf(base)
+            if (key.isNotEmpty() && origin.isNotEmpty()) out.add(StoredKey(standIn(pid), key, origin))
+        }
+        add(current.optString("providerId", ""), current)
+        current.optJSONObject("providerProfiles")?.let { profiles ->
+            profiles.keys().forEach { pid -> profiles.optJSONObject(pid)?.let { add(pid, it) } }
+        }
+        return out
+    }
+
+    fun loadJsonForPage(): String {
+        if (loadRawJson() == null) return ""
+        val copy = JSONObject(loadSettingsJson().toString())
+        if (copy.optString("apiKey", "").isNotBlank()) copy.put("apiKey", standIn(copy.optString("providerId", "")))
+        copy.optJSONObject("providerProfiles")?.let { profiles ->
+            profiles.keys().forEach { pid ->
+                profiles.optJSONObject(pid)?.let { if (it.optString("apiKey", "").isNotBlank()) it.put("apiKey", standIn(pid)) }
+            }
+        }
+        return copy.toString()
+    }
+
+    private fun profileOf(providerId: String): JSONObject? {
+        val current = loadSettingsJson()
+        return current.optJSONObject("providerProfiles")?.optJSONObject(providerId)
+            ?: current.takeIf { it.optString("providerId") == providerId }
+    }
+
+    // Requests from a page may only go to the translation address of a provider the user has saved.
+    fun isProviderUrl(url: String): Boolean {
+        val current = loadSettingsJson()
+        val bases = mutableListOf(current.optString("baseUrl", ""))
+        current.optJSONObject("providerProfiles")?.let { profiles ->
+            profiles.keys().forEach { bases.add(profiles.optJSONObject(it)?.optString("baseUrl", "").orEmpty()) }
+        }
+        if (url.contains("..") || url.contains('\\')) return false
+        return bases.any { base ->
+            val prefix = base.trim().trimEnd('/')
+            originOf(prefix).isNotEmpty() && originOf(prefix) == originOf(url) &&
+                (url == prefix || url.startsWith("$prefix/") || url.startsWith("$prefix?"))
+        }
+    }
+
+    fun insertKey(headerValue: String, url: String): String {
+        if (!headerValue.contains(KEY_STAND_IN)) return headerValue
+        val origin = originOf(url)
+        return headerValue.split(' ').joinToString(" ") { part ->
+            storedKeys().firstOrNull { it.standIn == part && it.origin == origin }?.apiKey ?: part
+        }
+    }
+
+    // Settings saved from inside a page. The page's own scripts could call this too, so it can switch
+    // between saved providers and change how translations look, but never where text or keys are sent.
+    // Returns false when it asked for more than that.
+    fun saveFromPage(rawJson: String): Boolean {
         val parsed = runCatching { JSONObject(rawJson) }.getOrNull() ?: return false
-        return applyPayload(parsed)
+        val pid = parsed.optString("providerId", "")
+        val saved = profileOf(pid)
+        val savedKey = saved?.optString("apiKey", "").orEmpty()
+        val sameConnection = saved != null &&
+            parsed.optString("baseUrl", "").trim().trimEnd('/') == saved.optString("baseUrl", "").trim().trimEnd('/') &&
+            parsed.optString("apiKey", "").trim() == (if (savedKey.isBlank()) "" else standIn(pid))
+        val next = loadSettingsJson()
+        for (key in listOf("displayMode", "targetLang", "customTargetLang", "typographyMatch", "thinkingEffort")) {
+            val value = parsed.optString(key, "").trim()
+            if (value.isNotEmpty() && value.length <= 60) next.put(key, value)
+        }
+        parsed.optJSONArray("autoTranslateHosts")?.let { next.put("autoTranslateHosts", it) }
+        if (sameConnection) {
+            next.put("providerId", pid)
+            for (key in listOf("protocol", "baseUrl", "apiKey")) next.put(key, saved!!.optString(key, ""))
+            next.put("model", parsed.optString("model", "").trim().ifBlank { saved!!.optString("model", "") })
+        }
+        prefs.edit().putString(SETTINGS_KEY, next.toString()).apply()
+        return sameConnection
     }
 
     fun saveManual(
@@ -144,7 +247,7 @@ class SyncStore(context: Context) {
         val uri = runCatching { Uri.parse(cleanBase) }.getOrNull()
         val scheme = uri?.scheme?.lowercase().orEmpty()
         if (scheme != "http" && scheme != "https" || uri?.host.isNullOrBlank()) {
-            return Result.failure(IllegalArgumentException("Base URL 必須為有效的 http:// 或 https:// 網址"))
+            return Result.failure(IllegalArgumentException("API 網址要以 http:// 或 https:// 開頭"))
         }
         val (keyOk, cleanKeyOrErr) = validateApiKey(apiKey)
         if (!keyOk) {
@@ -152,7 +255,7 @@ class SyncStore(context: Context) {
         }
         val cleanModel = model.trim()
         if (cleanKeyOrErr.isEmpty() && !(isLocalEndpoint(cleanBase) && cleanModel.isNotEmpty())) {
-            return Result.failure(IllegalArgumentException("請填寫有效的 API Key"))
+            return Result.failure(IllegalArgumentException("請填寫 API Key"))
         }
         val payload = JSONObject().apply {
             put("providerId", providerId)

@@ -2,7 +2,7 @@
 
 [English](README.md) · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · **Français** · [Deutsch](README.de.md)
 
-**NativeRead (v2.9.2)** est une extension Manifest V3, une app native iOS/macOS avec extension Safari, un APK natif Android et une PWA mobile qui traduit les pages web, les PDF, les commentaires de code et les infographies intégrées tout en préservant la typographie et la mise en page d'origine. Elle reste silencieuse par défaut, s'exécute à la demande avec votre propre clé API LLM et diffuse les traductions paragraphe par paragraphe sans interrompre le rythme de lecture.
+**NativeRead (v3.0.0)** est une extension Manifest V3, une app native iOS/macOS avec extension Safari, un APK natif Android et une PWA mobile qui traduit les pages web, les PDF, les commentaires de code et les infographies intégrées tout en préservant la typographie et la mise en page d'origine. Elle reste silencieuse par défaut, s'exécute à la demande avec votre propre clé API LLM et diffuse les traductions paragraphe par paragraphe sans interrompre le rythme de lecture.
 
 ---
 
@@ -83,13 +83,14 @@ Configurés dans `shared/config.js` (`PROVIDER_PRESETS`) sous la forme d'un regi
 - **PWA mobile (`https://chih-kai-wang.github.io/native-read/`)** : installable sur l'écran d'accueil sous iOS Safari et Android Chrome. Inclut un lecteur PDF.js mobile (overlay / split / original, avec résolution des liens Google Drive, délai maximal de téléchargement complet de 15 s et bouton de secours « open PDF in a new tab »), un traducteur d'URL web et d'articles collés directement, la traduction en streaming sur les fournisseurs pris en charge dont Claude, un App Shell hors ligne (`docs/sw.js`) et un cache local IndexedDB.
 - **Userscript universel (`https://chih-kai-wang.github.io/native-read/nativeread.user.js`)** : fonctionne dans iOS Safari (via *Stay* ou *Userscripts*) et les navigateurs Android (*Tampermonkey*, *Lemur*, *Kiwi*, *Firefox*). Injecte un onglet latéral `NR` déplaçable en Shadow DOM et bascule sur `GM_xmlhttpRequest` lorsque les CSP strictes de la page bloquent `fetch`.
 - **ZIP d'extension Android (`https://chih-kai-wang.github.io/native-read/nativeread-android-extension.zip`)** : paquet MV3 complet pour les navigateurs Android basés sur Chromium (*Lemur*, *Kiwi*, *Quetta*, *Edge Android*) avec traduction de sélection tactile (`touchend` / `selectionchange`).
-- **Synchronisation locale par QR code `#nr_sync`** : générez un lien de synchronisation et un QR code dans la page Options sur ordinateur ; le scanner sur mobile importe votre fournisseur, clé API, modèle et préférences dans la PWA, le Userscript ou l'extension Android et efface immédiatement le fragment d'URL.
+- **Synchronisation locale par QR code `#nr_sync`** : générez un lien de synchronisation et un QR code dans la page Options sur ordinateur ; le scanner sur mobile importe votre fournisseur, clé API, modèle et préférences dans la PWA, le Userscript ou l'extension Android et efface immédiatement le fragment d'URL. Si un lien de synchronisation doit remplacer des identifiants déjà enregistrés, NativeRead affiche l'hôte cible et demande confirmation.
 
 ### Mises à jour
 
 - **Userscript** : inclut `@updateURL` (`docs/nativeread.meta.js`), `@downloadURL` (`docs/nativeread.user.js`), `@homepageURL` et `@supportURL` afin que Tampermonkey, Violentmonkey et Stay puissent mettre à jour automatiquement.
 - **PWA mobile** : utilise un cache Service Worker versionné (`nativeread-pwa-v<version>`). Lorsqu'un nouveau Service Worker prend le contrôle d'une page ouverte, une bannière de mise à jour s'affiche et l'actualisation applique la nouvelle version.
 - **Extension de bureau (non empaquetée) et ZIP d'extension Android** : à l'ouverture, la popup de l'extension vérifie `version.json` sur GitHub Pages (au maximum une fois toutes les 24 heures ; désactivable via `checkForUpdates` dans Options) et affiche `有新版本 vX（目前 vY）/ 查看更新` pointant vers le README GitHub lorsqu'une version plus récente est disponible. Ces installations n'étant pas gérées par un store, la mise à jour nécessite toujours une réinstallation manuelle (tirer le dernier dépôt et recharger, ou réimporter le ZIP Android mis à jour).
+- **Mise à jour automatique (macOS, installation par git clone)** : exécutez une fois `sh scripts/auto-update.sh install` dans le dossier cloné. Chaque heure, un `main` sans modification locale avance jusqu'au dernier commit ayant réussi les vérifications GitHub, puis l'extension passe à la nouvelle version quand aucune page n'est en cours de traduction et aucun PDF n'est ouvert (ou aussitôt via `立即更新` dans la popup). `uninstall` la désactive. Le mode développeur doit rester activé. Le ZIP Android doit toujours être réimporté à la main.
 
 ---
 
@@ -207,6 +208,7 @@ NativeRead maintient deux pipelines PDF spécialisés adaptés à la manière do
 native-read/
 ├── manifest.json                 # Manifeste MV3, source de vérité de la version, permissions, commande Alt+T
 ├── shared/
+│   ├── ui.css                    # Jetons de design et contrôles de base partagés par toutes les interfaces
 │   ├── config.js                 # Paramètres Schema v5, registre de 32 fournisseurs (PROVIDER_PRESETS), configuration de réflexion, utilitaires URL/PDF
 │   ├── cache-db.js               # Cache LRU IndexedDB kct_cache_db_v2 à 20 000 entrées
 │   └── pdf-layout.mjs            # Moteur pur de géométrie PDF, protection math/LaTeX, détection serif Computer Modern et anti-écho
@@ -223,7 +225,8 @@ native-read/
 ├── options/                      # Page de paramètres, config fournisseur/modèle, glossaire, sync QR locale, contrôles cache
 ├── icons/                        # Icônes de l'extension (16 / 48 / 128 px)
 ├── scripts/
-│   └── build-mobile.js           # Estampille la version ; génère Userscript, meta.js, version.json, ZIP Android, PDF.js/icônes
+│   ├── build-mobile.js           # Estampille la version ; génère Userscript, meta.js, version.json, ZIP Android, PDF.js/icônes
+│   └── userscript/runtime.js      # Runtime du userscript intégré par build-mobile.js
 ├── docs/                         # PWA mobile GitHub Pages (index.html, app.js, app.css, sw.js, providers.js et bundles générés)
 ├── tests/                        # Fixtures de régression hors ligne (inclut tests/fixtures/inline-structure/ pour la préservation des liens/emphase)
 ├── LICENSE                       # Licence MIT
