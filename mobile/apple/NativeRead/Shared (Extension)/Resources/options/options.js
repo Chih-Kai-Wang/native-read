@@ -87,11 +87,12 @@ function initSectionNav() {
 // Accepts what a person types or pastes (URL, host, host:port) and returns a bare host name.
 // Single-label intranet hosts are valid: the popup can add them from the current tab.
 function normalizeHostInput(raw) {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return '';
+  const trimmed = String(raw || '').trim().replace(/^\*\./, '');
+  if (!trimmed || /[@*\s]/.test(trimmed)) return '';
   try {
     const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
     const host = url.hostname.toLowerCase().replace(/^\.+|\.+$/g, '');
+    if (host.includes('..')) return '';
     return /^(\[[0-9a-f:.]+\]|[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?)$/i.test(host) ? host : '';
   } catch (_) {
     return '';
@@ -1202,17 +1203,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         syncQrCanvas.hidden = !qrFits;
 
-        await ensureHostPermissions([form.baseUrl]);
-        const saved = await saveSettings(buildSavePatch(form));
-        persistedActiveProviderId = saved.providerId || form.providerId;
-        currentProviderId = persistedActiveProviderId;
-        selectedFallbackProviderId = saved.fallbackProviderId || '';
-        draftProfiles = normalizeProviderProfiles(saved.providerProfiles, saved);
-        isProviderFormDirty = false;
-        renderFallbackSelect(selectedFallbackProviderId);
-        renderSavedProviders();
-        markClean();
-
         if (syncBox) {
           syncBox.hidden = false;
           syncBox.classList.remove('hidden');
@@ -1220,7 +1210,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (btnCopySync) btnCopySync.disabled = false;
         if (syncStatus) {
           syncStatus.className = 'inline-status ok';
-          syncStatus.textContent = qrFits ? '設定已儲存，請用手機掃描' : '設定太長，放不進 QR Code，請改用下方的連結';
+          syncStatus.textContent = qrFits ? '請用手機相機掃描' : '設定太長，放不進 QR Code，請改用下方的連結';
         }
       } catch (err) {
         lastSyncUrl = '';
@@ -1304,6 +1294,32 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     });
   }
+
+  // A sync link that would replace working credentials waits here for a decision.
+  const pendingBox = byId('pending-sync');
+  const renderPendingSync = async () => {
+    const res = await chrome.runtime.sendMessage({ type: 'GET_PENDING_SYNC' }).catch(() => null);
+    const pending = res?.ok ? res.pending : null;
+    pendingBox.hidden = !pending;
+    if (!pending) return;
+    const label = PROVIDER_PRESETS[pending.providerId]?.label || pending.providerId;
+    byId('pending-sync-detail').textContent =
+      `新設定會改用 ${label}${pending.model ? `（${pending.model}）` : ''}，之後翻譯的內容會傳到 ${pending.host}。如果不是你自己掃描或開啟的連結，請不要套用。`;
+  };
+  byId('btn-pending-apply').addEventListener('click', async () => {
+    const res = await chrome.runtime.sendMessage({ type: 'CONFIRM_PENDING_SYNC' }).catch(() => null);
+    if (res?.ok) applyLoadedSettingsToForm(await getSettings());
+    showSaveStatus(res?.ok ? '已套用同步設定' : (res?.error || '套用失敗，請重新開啟同步連結'), !res?.ok, 4000);
+    await renderPendingSync();
+  });
+  byId('btn-pending-dismiss').addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: 'DISMISS_PENDING_SYNC' }).catch(() => null);
+    await renderPendingSync();
+  });
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.nr_pending_sync_v1) void renderPendingSync();
+  });
+  void renderPendingSync();
 
   void refreshCacheStats();
 });

@@ -25,6 +25,15 @@ function loadServiceWorkerEnv({ seedCaches = {} } = {}) {
         async put(reqOrKey, res) {
           const k = typeof reqOrKey === 'string' ? reqOrKey : reqOrKey.url;
           bucket.set(k, res);
+        },
+        async keys() {
+          return Array.from(bucket.keys(), (k) => ({
+            url: new URL(k, 'https://chih-kai-wang.github.io/native-read/').toString(),
+            key: k
+          }));
+        },
+        async delete(req) {
+          return bucket.delete(req.key);
         }
       };
     },
@@ -214,4 +223,38 @@ test('network timeout falls back to ignoreSearch / index shell cache offline', a
 
   const resolved = await responsePromise;
   assert.equal(resolved, cachedShell);
+});
+
+test('shared text and URLs are never written into cache keys', async () => {
+  const env = loadServiceWorkerEnv();
+  env.setFetch(async () => ({ ok: true, type: 'basic', clone() { return this; } }));
+  let responsePromise = null;
+  env.listeners.get('fetch')({
+    request: {
+      url: 'https://chih-kai-wang.github.io/native-read/index.html?text=private%20note',
+      method: 'GET',
+      mode: 'navigate'
+    },
+    respondWith(p) { responsePromise = p; }
+  });
+  await responsePromise;
+  await new Promise((resolve) => setImmediate(resolve));
+  const keys = Array.from(env.cacheMap.values()).flatMap((bucket) => Array.from(bucket.keys()));
+  assert.deepEqual(keys, ['https://chih-kai-wang.github.io/native-read/index.html']);
+});
+
+test('activate removes query entries left by earlier versions of the current cache', async () => {
+  const cacheName = fs.readFileSync(path.join(REPO_ROOT, 'docs/sw.js'), 'utf8').match(/CACHE_NAME = '([^']+)'/)[1];
+  const env = loadServiceWorkerEnv({
+    seedCaches: {
+      [cacheName]: {
+        './index.html': 'shell',
+        'https://chih-kai-wang.github.io/native-read/?text=private': 'copy'
+      }
+    }
+  });
+  let waited = null;
+  env.listeners.get('activate')({ waitUntil(p) { waited = p; } });
+  await waited;
+  assert.deepEqual(Array.from(env.cacheMap.get(cacheName).keys()), ['./index.html']);
 });

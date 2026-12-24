@@ -26,6 +26,15 @@
   </aside>
 
   <main class="sheet">
+    <section id="pending-sync" class="pending" role="alert" aria-labelledby="pending-sync-title" hidden>
+      <h2 id="pending-sync-title">要套用同步連結的設定嗎？</h2>
+      <p id="pending-sync-detail"></p>
+      <div class="actions">
+        <button id="btn-pending-dismiss" type="button" class="btn">保留目前設定</button>
+        <button id="btn-pending-apply" type="button" class="btn">套用新設定</button>
+      </div>
+    </section>
+
     <section id="reading" class="block">
       <h2>閱讀</h2>
 
@@ -196,7 +205,7 @@
       <p class="lead">用手機相機掃描 QR Code，就能把目前的翻譯設定帶到手機。QR Code 內含你的 API Key，請勿分享給別人。</p>
 
       <div class="actions">
-        <button id="btn-generate-mobile-sync" type="button" class="btn">儲存並產生 QR Code</button>
+        <button id="btn-generate-mobile-sync" type="button" class="btn">產生 QR Code</button>
         <span id="mobile-sync-status" class="inline-status" role="status"></span>
       </div>
 

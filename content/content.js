@@ -20,8 +20,6 @@
   const Renderer = globalThis.KCTRenderer;
 
   const {
-    SKIP_ANCESTOR_SELECTOR,
-    NAV_EXCLUDE_SELECTOR,
     isTopFrame,
     isElementVisible,
     classifyPage,
@@ -33,6 +31,9 @@
   } = SiteAnalyzer;
 
   const MAX_CONCURRENT_BATCHES = 3;
+  const MAX_AUTO_FAILURES = 2;
+  const MAX_SOURCE_CHANGES = 5;
+  const DISPLAY_MODE_CLASSES = ['kct-mode-replace', 'kct-mode-bilingual', 'kct-mode-original'];
 
   // Shared mutable runtime state passed to renderer & notebook adapter
   const state = {
@@ -57,9 +58,16 @@
   let pageInfo = classifyPage();
   let lastPageKey = location.origin + location.pathname;
   let scanTimer = null;
+  let firstScheduledAt = 0;
+  let lastScanMs = 0;
+  let revealTimer = null;
   let hydrationTimers = [];
   let isProcessingQueue = false;
   let activeRequests = 0;
+
+  const failureCounts = new Map(); // item key -> failed attempts; automatic scans give up at MAX_AUTO_FAILURES
+  let sourceChanges = new WeakMap(); // el -> how often the page rewrote it while we were translating it
+  const imageSourceKeys = new WeakMap(); // translated <img> -> source it was translated from
 
   const subframeStats = new Map(); // frameId -> { totalDetected, totalTranslated, isBusy, lastErrorMsg }
 
@@ -171,6 +179,11 @@
             }
             continue;
           }
+          if (hasGivenUp(job)) {
+            state.elementState.delete(el);
+            if (el.hasAttribute('data-kct-run')) SiteAnalyzer.rejectTextRun(el);
+            continue;
+          }
           state.elementState.set(el, 'queued');
           newlyVisible.push(job);
         }
@@ -192,20 +205,25 @@
     const settings = state.settings;
     if (!settings || (!settings.enabled && !force)) return [];
 
+    SiteAnalyzer.resetHiddenSkipped();
     const roots = findContentRoots(settings.scope);
     const targetLangId = settings.targetLang || 'zh-TW';
     const useLazy = settings.lazyViewport !== false;
     const vh = window.innerHeight || 800;
 
     const immediate = [];
-    const candidates = collectUniversalCandidateElements(roots, settings.scope, state.elementState);
+    const candidates = collectUniversalCandidateElements(roots, settings.scope, state.elementState, targetLangId);
 
     for (const el of candidates) {
-      const { text, placeholders, nestedListEl } = extractBlockContent(el);
-      if (!shouldTranslateText(text, targetLangId)) continue;
+      const { text, placeholders, nestedListEl } = extractBlockContent(el, targetLangId);
+      if (!shouldTranslateText(text, targetLangId, SiteAnalyzer.getSourceLang(el))) continue;
 
-      const typo = probeTypography(el);
       const key = hashText(text);
+      if (!force && hasGivenUp({ key })) {
+        if (el.hasAttribute('data-kct-run')) SiteAnalyzer.rejectTextRun(el);
+        continue;
+      }
+      const typo = probeTypography(el);
       const job = { kind: 'block', el, key, text, placeholders, nestedListEl, typo };
 
       if (useLazy) {
@@ -254,6 +272,30 @@
     });
   }
 
+  function buildRenderJob(item, zh, epoch) {
+    return {
+      kind: item.kind || 'block',
+      cmEditor: item.cmEditor,
+      monacoEditor: item.monacoEditor,
+      monacoBlock: item.monacoBlock,
+      el: item.el,
+      text: item.text,
+      zh,
+      placeholders: item.placeholders,
+      nestedListEl: item.nestedListEl,
+      commentInfo: item.commentInfo,
+      typo: item.typo,
+      epoch
+    };
+  }
+
+  async function renderJobs(jobs) {
+    await Renderer.renderJobsWithRAF(jobs, state.settings, CodeOverlay, state);
+    // The editor may have scrolled or changed since extraction: realign overlays with its current lines.
+    if (jobs.some((job) => job.monacoEditor)) scheduleCmSync();
+    updateWidgetUI();
+  }
+
   function scheduleStreamRenderFlush() {
     if (streamFlushScheduled) return;
     streamFlushScheduled = true;
@@ -276,10 +318,7 @@
 
       const jobs = streamRenderBuffer.splice(0, streamRenderBuffer.length);
       renderChain = renderChain
-        .then(async () => {
-          await Renderer.renderJobsWithRAF(jobs, state.settings, CodeOverlay, state);
-          updateWidgetUI();
-        })
+        .then(() => renderJobs(jobs))
         .catch(() => {})
         .finally(resolveFlush);
     };
@@ -327,17 +366,7 @@
       if (matchedItems && msg.zh) {
         req.receivedKeys.add(msg.key);
         for (const item of matchedItems) {
-          streamRenderBuffer.push({
-            kind: item.kind || 'block',
-            cmEditor: item.cmEditor,
-            el: item.el,
-            zh: msg.zh,
-            placeholders: item.placeholders,
-            nestedListEl: item.nestedListEl,
-            commentInfo: item.commentInfo,
-            typo: item.typo,
-            epoch: req.epoch
-          });
+          streamRenderBuffer.push(buildRenderJob(item, msg.zh, req.epoch));
         }
         scheduleStreamRenderFlush();
       }
@@ -428,13 +457,30 @@
     });
   }
 
-  function releaseUnreceivedItems(batch, receivedKeys) {
+  function hasGivenUp(item) {
+    return (failureCounts.get(item.key) || 0) >= MAX_AUTO_FAILURES;
+  }
+
+  function releaseItem(item) {
+    if (item.monacoBlock) {
+      state.monacoQueuedKeys?.get(item.monacoEditor)?.delete(item.monacoBlock.blockKey);
+    }
+    if (item.kind === 'comment') state.commentState.delete(item.el);
+    else state.elementState.delete(item.el);
+    if (item.el.hasAttribute?.('data-kct-run')) SiteAnalyzer.unwrapTextRun(item.el);
+  }
+
+  function releaseUnreceivedItems(batch, receivedKeys, { countFailure = false } = {}) {
     let missingCount = 0;
+    const missingKeys = new Set();
     for (const item of batch) {
       if (receivedKeys && receivedKeys.has(item.key)) continue;
-      if (item.kind === 'comment') state.commentState.delete(item.el);
-      else state.elementState.delete(item.el);
+      releaseItem(item);
+      missingKeys.add(item.key);
       missingCount += 1;
+    }
+    if (countFailure) {
+      for (const key of missingKeys) failureCounts.set(key, (failureCounts.get(key) || 0) + 1);
     }
     if (missingCount > 0) {
       state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - missingCount);
@@ -445,6 +491,19 @@
     if (!Array.isArray(state.pendingItems) || state.pendingItems.length === 0) return;
     const leftover = state.pendingItems.splice(0, state.pendingItems.length);
     releaseUnreceivedItems(leftover, null);
+  }
+
+  // The request was cancelled but the page stayed the same (page hidden, provider changed): put the
+  // blocks that never got rendered back into the pool, otherwise they would stay 'queued' forever.
+  async function recoverCancelledBatch(batch, batchEpoch) {
+    if (batchEpoch !== state.translationEpoch) return;
+    await waitForAllRenders();
+    if (batchEpoch !== state.translationEpoch) return;
+    releaseUnreceivedItems(batch.filter((item) => (
+      item.monacoBlock ||
+      (item.kind === 'comment' ? state.commentState : state.elementState).get(item.el) === 'queued'
+    )), null);
+    if (pageActive) scheduleScan();
   }
 
   function isCircuitBreakingError(errorCode, msg) {
@@ -458,7 +517,10 @@
       'RATE_LIMIT',
       'OVERLOADED',
       'AUTH_ERROR',
+      'LOCAL_FORBIDDEN',
+      'HTTP_400',
       'HTTP_401',
+      'HTTP_402',
       'HTTP_403',
       'HTTP_404',
       'HTTP_429',
@@ -468,7 +530,7 @@
       return true;
     }
     const txt = String(msg || '');
-    return /\bHTTP\s+(?:401|403|404|429|503|529)\b|high demand|quota|API Key/i.test(txt);
+    return /\bHTTP\s+(?:400|401|402|403|404|429|503|529)\b|high demand|quota|API Key/i.test(txt);
   }
 
   async function translateBatchViaFallback(batch, uniqueItems, pageContext, batchEpoch) {
@@ -482,7 +544,7 @@
 
     if (!response?.ok) {
       state.lastErrorMsg = response?.error || '翻譯失敗';
-      releaseUnreceivedItems(batch, null);
+      releaseUnreceivedItems(batch, null, { countFailure: true });
       if (isCircuitBreakingError(response?.errorCode, response?.error)) {
         state.haltedByError = true;
         releasePendingItems();
@@ -502,27 +564,14 @@
       const hit = results[item.key];
       if (hit?.zh) {
         matchedKeys.add(item.key);
-        jobs.push({
-          kind: item.kind || 'block',
-          cmEditor: item.cmEditor,
-          el: item.el,
-          zh: hit.zh,
-          placeholders: item.placeholders,
-          nestedListEl: item.nestedListEl,
-          commentInfo: item.commentInfo,
-          typo: item.typo,
-          epoch: batchEpoch
-        });
+        jobs.push(buildRenderJob(item, hit.zh, batchEpoch));
       }
     }
-    releaseUnreceivedItems(batch, matchedKeys);
+    releaseUnreceivedItems(batch, matchedKeys, { countFailure: true });
 
     if (jobs.length > 0 && batchEpoch === state.translationEpoch) {
       renderChain = renderChain
-        .then(async () => {
-          await Renderer.renderJobsWithRAF(jobs, state.settings, CodeOverlay, state);
-          updateWidgetUI();
-        })
+        .then(() => renderJobs(jobs))
         .catch(() => {});
       await renderChain;
     }
@@ -539,6 +588,7 @@
       const next = state.pendingItems[0];
       if (!next.el || !next.el.isConnected) {
         state.pendingItems.shift();
+        if (next.monacoBlock) releaseItem(next); // editors recycle line nodes; the comment is still there
         state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
         continue;
       }
@@ -603,6 +653,7 @@
                   receivedKeys
                 );
                 if (res?.cancelled || batchEpoch !== state.translationEpoch) {
+                  await recoverCancelledBatch(batch, batchEpoch);
                   continue;
                 }
                 if (res?.fallbackUsed?.label) {
@@ -610,7 +661,7 @@
                 }
                 // Wait for any buffered rAF renders to complete before counting missing keys
                 await waitForAllRenders();
-                releaseUnreceivedItems(batch, receivedKeys);
+                releaseUnreceivedItems(batch, receivedKeys, { countFailure: true });
               } catch (errObj) {
                 streamErrObj = errObj;
                 if (batchEpoch !== state.translationEpoch) continue;
@@ -619,7 +670,7 @@
                   needFallback = true;
                 } else {
                   state.lastErrorMsg = errObj?.error || '翻譯失敗';
-                  releaseUnreceivedItems(batch, receivedKeys);
+                  releaseUnreceivedItems(batch, receivedKeys, { countFailure: true });
                   if (isCircuitBreakingError(errObj?.errorCode, errObj?.error)) {
                     state.haltedByError = true;
                     releasePendingItems();
@@ -638,7 +689,7 @@
                   } catch (fbErr) {
                     if (batchEpoch !== state.translationEpoch) continue;
                     state.lastErrorMsg = fbErr?.message || streamErrObj?.error || '通訊失敗';
-                    releaseUnreceivedItems(remainingBatch, null);
+                    releaseUnreceivedItems(remainingBatch, null, { countFailure: true });
                     if (isCircuitBreakingError(fbErr?.errorCode, state.lastErrorMsg)) {
                       state.haltedByError = true;
                       releasePendingItems();
@@ -654,7 +705,7 @@
           } catch (err) {
             if (batchEpoch !== state.translationEpoch) continue;
             state.lastErrorMsg = err?.message || '通訊失敗';
-            releaseUnreceivedItems(batch, null);
+            releaseUnreceivedItems(batch, null, { countFailure: true });
             if (isCircuitBreakingError(err?.errorCode, state.lastErrorMsg)) {
               state.haltedByError = true;
               releasePendingItems();
@@ -691,12 +742,21 @@
   function scanAndTranslate(force = false) {
     if (!state.settings || !pageActive) return;
     if (state.haltedByError && !force) return;
+    // A hidden tab whose settings changed is re-translated as a whole once it becomes visible.
+    if (pendingVisibilitySync && !force) return;
+    const scanStart = Date.now();
+    createFloatingWidget(); // only acts when the page threw the previous one away
     CodeOverlay.injectOutputTranslateButtons(state.settings, getPageContext());
     if (!state.settings.enabled && !force) return;
     lastAppliedSettings = snapshotRenderSettings(state.settings);
 
     const newBlocks = collectCandidateBlocks(force);
-    const newComments = CodeOverlay.collectCodeComments(force, state.settings, state);
+    const newComments = CodeOverlay.collectCodeComments(force, state.settings, state).filter((item) => {
+      if (force || !hasGivenUp(item)) return true;
+      releaseItem(item);
+      return false;
+    });
+    lastScanMs = Date.now() - scanStart;
     const newItems = [...newBlocks, ...newComments];
 
     if (newItems.length > 0 || state.pendingItems.length > 0) {
@@ -712,31 +772,69 @@
     }
   }
 
+  // Client-side navigation: drop everything that belongs to the previous page. Rendered blocks that
+  // survive the navigation stay translated (they carry data-kct-has-trans).
+  function syncPageKey() {
+    const curKey = location.origin + location.pathname;
+    if (curKey === lastPageKey) return;
+    lastPageKey = curKey;
+    pageInfo = classifyPage();
+    cancelAllActiveStreams();
+    resetLazyObserver();
+    state.translationEpoch += 1;
+    state.elementState = new WeakMap();
+    state.commentState = new WeakMap();
+    state.monacoQueuedKeys = new WeakMap();
+    state.totalDetected = 0;
+    state.totalTranslated = 0;
+    state.pendingItems.length = 0;
+    state.lastErrorMsg = '';
+    state.fallbackNotice = '';
+    state.haltedByError = false;
+    resetRetryLimits();
+    if (isTopFrame()) subframeStats.clear();
+  }
+
+  function resetRetryLimits() {
+    failureCounts.clear();
+    SiteAnalyzer.resetRejectedRuns();
+    sourceChanges = new WeakMap();
+  }
+
   function scheduleScan(delay = 300) {
+    const now = Date.now();
     if (scanTimer) clearTimeout(scanTimer);
+    else firstScheduledAt = now;
+    // Debounce, but never starve: a ticker that mutates the DOM non-stop must not postpone the scan forever.
+    const maxWait = Math.max(1000, lastScanMs * 10);
+    const wait = Math.min(delay, Math.max(0, firstScheduledAt + maxWait - now));
     scanTimer = setTimeout(() => {
-      const curKey = location.origin + location.pathname;
-      if (curKey !== lastPageKey) {
-        lastPageKey = curKey;
-        pageInfo = classifyPage();
-        cancelAllActiveStreams();
-        resetLazyObserver();
-        state.translationEpoch += 1;
-        state.totalDetected = 0;
-        state.totalTranslated = 0;
-        state.pendingItems.length = 0;
-        state.lastErrorMsg = '';
-        state.fallbackNotice = '';
-        state.haltedByError = false;
-        if (isTopFrame()) subframeStats.clear();
-      }
+      scanTimer = null;
+      syncPageKey();
       if (!pageActive || state.haltedByError) return;
       scanAndTranslate(false);
-    }, delay);
+    }, wait);
   }
+
+  // The page rewrote a block while (or after) we translated it. Translate the new text, waiting longer
+  // each time, and leave text that never settles (clocks, counters) in the original.
+  function rescanChangedSource(el) {
+    const count = sourceChanges.get(el) || 0;
+    sourceChanges.set(el, count + 1);
+    const elementState = state.elementState;
+    elementState.set(el, 'changed');
+    if (count >= MAX_SOURCE_CHANGES) return;
+    setTimeout(() => {
+      if (state.elementState !== elementState || elementState.get(el) !== 'changed') return;
+      elementState.delete(el);
+      if (pageActive) scheduleScan(0);
+    }, count === 0 ? 300 : 500 * 2 ** count);
+  }
+  state.onSourceChanged = rescanChangedSource;
 
   function resetAndClearPage(deactivate = false) {
     state.haltedByError = false;
+    resetRetryLimits();
     clearHydrationTimers();
     cancelAllActiveStreams();
     resetLazyObserver();
@@ -1066,7 +1164,9 @@
   }
 
   function createFloatingWidget() {
-    if (!isTopFrame() || widgetHostEl) return;
+    if (!isTopFrame() || widgetHostEl?.isConnected) return;
+    widgetHostEl = null;
+    widgetShadow = null;
     if (state.settings && state.settings.showFloatingBall === false) return;
     if (!document.body) return;
 
@@ -1823,12 +1923,36 @@
     }
   }
 
+  // Identity of what an <img> shows. Attributes first: currentSrc also changes when the browser picks
+  // another srcset candidate for the very same picture.
+  function getImageSourceKey(img) {
+    const parts = [img.getAttribute('src'), img.getAttribute('srcset')];
+    if (img.closest('picture')) {
+      for (const source of img.closest('picture').querySelectorAll('source')) parts.push(source.getAttribute('srcset'));
+    }
+    return parts.some(Boolean) ? JSON.stringify(parts) : (img.currentSrc || '');
+  }
+
+  function dropOutdatedImageOverlay(node) {
+    const img = node.tagName === 'IMG' ? node : node.closest('picture')?.querySelector('img');
+    if (!img || !imageSourceKeys.has(img) || imageSourceKeys.get(img) === getImageSourceKey(img)) return;
+    imageSourceKeys.delete(img);
+    Renderer.clearImageVisionOverlay(img);
+    if (currentHoveredImg === img) updateImageHoverPillLabel(img);
+  }
+
   async function translateSingleImageElement(imgEl, fallbackSrcUrl = '') {
     if (!imgEl || busyVisionImages.has(imgEl)) return;
     const srcUrl = (imgEl.currentSrc || imgEl.src || fallbackSrcUrl || '').trim();
     const dataUrl = (!/^https?:\/\//i.test(srcUrl) || srcUrl.startsWith('blob:'))
       ? extractLocalImageDataUrl(imgEl)
       : '';
+
+    const epoch = state.translationEpoch;
+    const sourceKey = getImageSourceKey(imgEl);
+    const isOutdated = () => (
+      !pageActive || epoch !== state.translationEpoch || !imgEl.isConnected || sourceKey !== getImageSourceKey(imgEl)
+    );
 
     busyVisionImages.add(imgEl);
     if (currentHoveredImg === imgEl) updateImageHoverPillLabel(imgEl);
@@ -1843,6 +1967,7 @@
         pageContext: getPageContext()
       });
 
+      if (isOutdated()) return;
       if (!res?.ok) {
         state.lastErrorMsg = res?.error || '圖片翻譯失敗';
         updateWidgetUI();
@@ -1851,11 +1976,13 @@
 
       if (Array.isArray(res.blocks) && res.blocks.length > 0 && Renderer.renderImageVisionOverlay) {
         Renderer.renderImageVisionOverlay(imgEl, res.blocks);
+        imageSourceKeys.set(imgEl, sourceKey);
       } else {
         state.lastErrorMsg = '圖片中未偵測到需翻譯的外文段落';
         updateWidgetUI();
       }
     } catch (err) {
+      if (isOutdated()) return;
       state.lastErrorMsg = err?.message || '圖片翻譯失敗';
       updateWidgetUI();
     } finally {
@@ -1923,16 +2050,54 @@
   // =========================================================
   // Observers & SPA Lifecycle
   // =========================================================
+  // Blocks hidden at scan time (tab panels, accordions) are remembered by the analyzer. After a
+  // class/style change, look whether one of them became visible instead of rescanning every time.
+  function scheduleRevealCheck() {
+    if (revealTimer) return;
+    revealTimer = setTimeout(() => {
+      revealTimer = null;
+      if (pageActive && !state.haltedByError && SiteAnalyzer.hasRevealedContent()) scheduleScan(0);
+    }, 250);
+  }
+
+  // Page scripts rewrote a block that is already translated: restore it and translate the new text.
+  function refreshChangedHosts(hosts) {
+    for (const host of hosts) {
+      if (!host.isConnected || !Renderer.isTranslationOutdated(host)) continue;
+      Renderer.restoreBlock(host);
+      state.totalTranslated = Math.max(0, state.totalTranslated - 1);
+      state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
+      rescanChangedSource(host);
+    }
+  }
+
   function setupObservers() {
     const observer = new MutationObserver((mutations) => {
-      if (!pageActive || state.haltedByError) return;
+      if (!pageActive) return;
+      const changedHosts = new Set();
+      for (const m of mutations) {
+        if (m.type === 'attributes') {
+          if (m.attributeName === 'src' || m.attributeName === 'srcset') dropOutdatedImageOverlay(m.target);
+          continue;
+        }
+        const node = m.target?.nodeType === Node.TEXT_NODE ? m.target.parentElement : m.target;
+        const host = node?.closest?.('[data-kct-has-trans]');
+        if (host && !node.closest('[data-kct-ui="trans"]')) changedHosts.add(host);
+      }
+      refreshChangedHosts(changedHosts);
+      if (state.haltedByError && location.origin + location.pathname === lastPageKey) return;
       let hasExternalNodes = false;
       for (const m of mutations) {
+        if (m.type === 'characterData' || m.attributeName === 'src' || m.attributeName === 'srcset') continue;
+        if (m.target === document.head) continue; // CSS-in-JS keeps adding <style> here
         if (m.target && m.target.closest && m.target.closest('[data-kct-ui]')) continue;
         if (m.type === 'attributes') {
           const target = m.target;
           if (!target || target.nodeType !== Node.ELEMENT_NODE) continue;
-          if (target === document.documentElement || target === document.body) continue;
+          if (target === document.documentElement || target === document.body) {
+            scheduleRevealCheck();
+            continue;
+          }
           if (target.hasAttribute && target.hasAttribute('data-kct-has-trans')) continue;
           if (m.attributeName === 'open') {
             hasExternalNodes = true;
@@ -1946,13 +2111,15 @@
             isElementVisible(target)
           ) {
             hasExternalNodes = true;
+          } else {
+            scheduleRevealCheck();
           }
           if (hasExternalNodes) break;
           continue;
         }
         if (m.addedNodes && m.addedNodes.length > 0) {
           for (const n of m.addedNodes) {
-            if (n.nodeType === Node.ELEMENT_NODE && !n.matches('[data-kct-ui]')) {
+            if (n.nodeType === Node.ELEMENT_NODE && !n.matches('[data-kct-ui], [data-kct-run]')) {
               hasExternalNodes = true;
               break;
             }
@@ -1965,14 +2132,47 @@
       }
     });
 
-    if (document.body) {
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['class', 'style', 'hidden', 'open', 'aria-hidden', 'aria-modal']
+    // Observe the root, not <body>: Turbo / pjax replace the whole body element.
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden', 'open', 'aria-hidden', 'aria-modal', 'src', 'srcset']
+    });
+
+    // Sites that overwrite <html class> (theme switches) wipe the display mode classes.
+    let modeSyncQueued = false;
+    new MutationObserver(() => {
+      if (!pageActive || modeSyncQueued) return;
+      modeSyncQueued = true;
+      requestAnimationFrame(() => {
+        modeSyncQueued = false;
+        if (!pageActive) return;
+        const { classList } = document.documentElement;
+        if (DISPLAY_MODE_CLASSES.some((cls) => classList.contains(cls))) Renderer.syncPageDarkClass();
+        else Renderer.applyDisplayModeClass(state.settings);
       });
-    }
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] });
+
+    // In replace mode the original anchor is hidden with the original text: scroll to its block instead.
+    const scrollToHiddenAnchor = () => {
+      if (!pageActive || location.hash.length < 2) return;
+      let id = location.hash.slice(1);
+      try {
+        id = decodeURIComponent(id);
+      } catch (_) {}
+      const target = document.getElementById(id) || document.getElementsByName(id)[0];
+      if (!target || !target.closest('.kct-orig-wrap') || target.getClientRects().length > 0) return;
+      target.closest('[data-kct-has-trans]')?.scrollIntoView();
+    };
+    window.addEventListener('hashchange', scrollToHiddenAnchor);
+    document.addEventListener('click', (e) => {
+      if (!pageActive || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      const link = e.target?.closest?.('a[href]');
+      // Clicking the same #anchor again does not fire hashchange.
+      if (link && link.hash && link.href === location.href) requestAnimationFrame(scrollToHiddenAnchor);
+    });
 
     window.addEventListener('resize', () => {
       if (!pageActive) return;
@@ -1984,8 +2184,12 @@
 
     window.addEventListener('popstate', () => scheduleScan(400));
     window.addEventListener('hashchange', () => scheduleScan(400));
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted && pageActive) scheduleScan();
+    });
     window.addEventListener('pagehide', () => {
       cancelAllActiveStreams();
+      releasePendingItems();
       if (streamPort) {
         try {
           streamPort.disconnect();
@@ -2032,6 +2236,7 @@
   // =========================================================
   async function activateAndTranslate() {
     state.settings = await getSettings();
+    syncPageKey();
     const patch = {};
     if (!state.settings.enabled) patch.enabled = true;
     if (state.settings.displayMode === 'original') patch.displayMode = 'replace';
@@ -2043,6 +2248,11 @@
     }
     state.haltedByError = false;
     state.lastErrorMsg = '';
+    resetRetryLimits();
+    if (pendingVisibilitySync) {
+      pendingVisibilitySync = false;
+      applySettingsTransition(lastAppliedSettings, state.settings);
+    }
     pageActive = true;
     pageInfo = classifyPage();
     Renderer.applyDisplayModeClass(state.settings);
@@ -2055,7 +2265,7 @@
     clearHydrationTimers();
     for (const delay of [900, 2400]) {
       const id = setTimeout(() => {
-        if (pageActive && !state.haltedByError) scanAndTranslate(false);
+        if (pageActive && !state.haltedByError) scheduleScan(0);
       }, delay);
       hydrationTimers.push(id);
     }
@@ -2085,8 +2295,8 @@
         tag: el.tagName,
         text: (el.innerText || '').slice(0, 50),
         state: state.elementState.get(el) || null,
-        skipAncestor: Boolean(el.closest(SKIP_ANCESTOR_SELECTOR)),
-        navExclude: Boolean(el.closest(NAV_EXCLUDE_SELECTOR)),
+        skipAncestor: SiteAnalyzer.isInsideSkippedAncestor(el),
+        navExclude: SiteAnalyzer.isInsideExcludedChrome(el),
         visible: isElementVisible(el),
         inRoots: roots.some((r) => r.contains(el))
       }));
@@ -2140,6 +2350,7 @@
 
           case 'TOGGLE_OR_TRANSLATE': {
             if (!isTopFrame()) break;
+            syncPageKey();
             const agg = getAggregatedStats();
             if (agg.totalTranslated > 0) {
               const nextMode = state.settings.displayMode === 'original' ? 'replace' : 'original';
@@ -2232,6 +2443,7 @@
       prev.protocol !== next.protocol
     );
 
+    if (nonProviderChanged || providerChanged) resetRetryLimits();
     if (nonProviderChanged) {
       state.haltedByError = false;
       resetAndClearPage(false);
@@ -2258,6 +2470,7 @@
     if (!document.hidden && pendingVisibilitySync && pageActive && state.settings?.enabled) {
       pendingVisibilitySync = false;
       applySettingsTransition(lastAppliedSettings, state.settings);
+      scheduleScan(0); // content that arrived while the scans were on hold
     }
   });
 
@@ -2272,7 +2485,7 @@
     if (isTopFrame()) {
       if (state.settings.showFloatingBall === false && widgetHostEl) {
         removeFloatingWidget();
-      } else if (pageActive && state.settings.showFloatingBall !== false && !widgetHostEl) {
+      } else if (pageActive && state.settings.showFloatingBall !== false && !widgetHostEl?.isConnected) {
         createFloatingWidget();
       }
     }
@@ -2293,6 +2506,26 @@
 
     updateWidgetUI();
   });
+
+  // Anyone can link to #nr_sync, so it may only fill in empty credentials or repeat the current ones.
+  // Everything else is left in the URL for the service worker, which asks the user first.
+  function wouldReplaceCredentials(patch) {
+    const cur = state.settings || {};
+    const trimUrl = (url) => String(url || '').trim().replace(/\/+$/, '');
+    const presetUrl = PROVIDER_PRESETS?.[cur.providerId]?.baseUrl;
+    const isConfigured = (
+      Boolean(cur.apiKey) ||
+      Object.values(cur.providerProfiles || {}).some((profile) => profile?.apiKey) ||
+      (Boolean(cur.baseUrl) && trimUrl(cur.baseUrl) !== trimUrl(presetUrl))
+    );
+    if (!isConfigured) return false;
+    return !(
+      patch.apiKey === cur.apiKey &&
+      trimUrl(patch.baseUrl) === trimUrl(cur.baseUrl) &&
+      (patch.providerId || cur.providerId) === cur.providerId &&
+      (patch.protocol || cur.protocol) === cur.protocol
+    );
+  }
 
   async function tryImportMobileSyncHash() {
     if (!isTopFrame()) return false;
@@ -2396,6 +2629,7 @@
       }
 
       if (Object.keys(patch).length === 0) return false;
+      if (wouldReplaceCredentials(patch)) return false;
 
       try {
         history.replaceState(null, '', location.pathname + location.search);

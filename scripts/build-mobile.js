@@ -140,8 +140,22 @@ function buildUserscript(version) {
   }
   const runtimeJs = runtimeSource.replace(placeholder, () => JSON.stringify(contentCss));
 
+  // `globalThis` is a private object in the bundle (see below); any other global would read as undefined.
+  const bundled = { configJs, siteAnalyzerJs, codeOverlayJs, rendererJs, runtimeJs };
+  for (const [name, source] of Object.entries(bundled)) {
+    for (const [, prop] of source.matchAll(/\bglobalThis\.(\w+)/g)) {
+      if (!/^(KCT\w+|scheduler)$/.test(prop)) {
+        throw new Error(`${name} uses globalThis.${prop}, which the userscript bundle does not provide`);
+      }
+    }
+  }
+
   const output = [
     header,
+    '',
+    // Android injects this file into the page's own world, so the shared modules hang off a private
+    // object instead of window, where page script could call KCTConfig or swap in its own.
+    '((pageGlobal, globalThis) => {',
     '',
     configJs.trim(),
     '',
@@ -152,6 +166,8 @@ function buildUserscript(version) {
     rendererJs.trim(),
     '',
     runtimeJs.trim(),
+    '',
+    '})(globalThis, { scheduler: globalThis.scheduler });',
     ''
   ].join('\n');
 

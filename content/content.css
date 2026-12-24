@@ -205,6 +205,39 @@ html.kct-mode-bilingual [data-kct-inline-layout="1"] > .kct-trans-wrap {
   border-left: 1px solid var(--kct-hairline);
 }
 
+html.kct-mode-bilingual [data-kct-inline-layout="1"][data-kct-bidi="ltr"] > .kct-trans-wrap {
+  margin-right: 0.45em;
+  margin-left: 0;
+  padding-right: 0.45em;
+  padding-left: 0;
+  border-right: 1px solid var(--kct-hairline);
+  border-left: 0;
+}
+
+/* Translation written the other way round than the page (Arabic page -> Chinese): each paragraph takes
+   its direction from its text, while the page's own direction (list markers, layout) stays. */
+html.kct-mode-replace [data-kct-bidi],
+html.kct-mode-bilingual [data-kct-bidi] > .kct-trans-wrap {
+  unicode-bidi: plaintext;
+}
+
+html.kct-mode-replace [data-kct-bidi-align="right"],
+html.kct-mode-bilingual [data-kct-bidi-align="right"] > .kct-trans-wrap {
+  text-align: right;
+}
+
+html.kct-mode-replace [data-kct-bidi-align="left"],
+html.kct-mode-bilingual [data-kct-bidi-align="left"] > .kct-trans-wrap {
+  text-align: left;
+}
+
+html.kct-mode-bilingual [data-kct-bidi="ltr"] > .kct-trans-wrap {
+  padding-right: 10px;
+  padding-left: 0;
+  border-right: 2px solid var(--kct-hairline);
+  border-left: 0;
+}
+
 /* =========================================================
    Non-destructive Code Comment Translation
    - Static <pre>: CSS attr() + font-size:0 swap
@@ -485,6 +518,10 @@ html.kct-active:not(.kct-mode-original) [data-kct-pdf-layer="1"] > p[data-kct-pd
 
 html.kct-mode-original .kct-img-overlay-layer,
 .kct-img-overlay-host > img[data-kct-img-mode="original"] ~ .kct-img-overlay-layer {
+  display: none !important;
+}
+
+.kct-img-overlay-host:has(> picture > img[data-kct-img-mode="original"]) > .kct-img-overlay-layer {
   display: none !important;
 }
 

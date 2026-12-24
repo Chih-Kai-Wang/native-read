@@ -358,6 +358,19 @@ export function isOverlayNoOp(sourceText, translatedText) {
   return Boolean(normSrc && normTrans && normSrc === normTrans);
 }
 
+// Function names whose "(s)" argument is a variable; after any other word "(s)" is an optional plural.
+const MATH_FUNCTION_NAMES = new Set([
+  'sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'sinh', 'cosh', 'tanh', 'arcsin', 'arccos', 'arctan',
+  'log', 'ln', 'lg', 'exp', 'erf', 'sgn', 'sign', 'sup', 'inf', 'min', 'max', 'det', 'tr', 'dim', 'ker',
+  'arg', 'deg', 'gcd', 're', 'im', 'pr', 'var', 'cov', 'softmax', 'sigmoid', 'relu'
+]);
+
+function isOptionalPlural(name, inner) {
+  const arg = inner.trim();
+  if (arg === 'S') return /^[A-Z]{5,}$/.test(name);
+  return arg === 's' && /^[A-Za-z]{2,}$/.test(name) && !MATH_FUNCTION_NAMES.has(name.toLowerCase());
+}
+
 export function protectInlineMath(text) {
   const src = String(text || '');
   const placeholders = new Map();
@@ -376,9 +389,10 @@ export function protectInlineMath(text) {
     (m) => (m.includes('[[M') ? m : addToken(m))
   );
 
+  // A single-letter operand must not be the tail of a word ("batch size = 32"), hence the lookbehind in rules 2-4.
   // 2. Norm/operator equalities & inequalities: ||u||_∞ = L + 1/α, f ∈ C¹[0, ∞) ∩ C²(0, ∞), f⁽³⁾(0⁺) ≥ 3ηα²
   out = out.replace(
-    /(?:[‖|]{1,2}[A-Za-z\u0391-\u03C9][^\s,;]*[‖|]{1,2}|(?:\d+(?:\.\d+)?|[A-Za-z\u0391-\u03C9])(?:[₀-₉⁰-⁹⁽⁾⁺⁻]+|_[A-Za-z0-9∞αβγδεζηθλμνξπρστυφχψω]+)?(?:\([^()]{1,24}\))?)\s*[=≈≠≤≥<>∈∉⊂⊆→]\s*(?:[^\s,;.]*(?:\([^()]{1,24}\)|\[[^\]]{1,24}\])?[^\s,;.]*)(?:\s*(?:[∩∪+\-−*/<>≤≥=]\s*(?:[^\s,;.]*(?:\([^()]{1,24}\)|\[[^\]]{1,24}\])?[^\s,;.]*)))*/g,
+    /(?:[‖|]{1,2}[A-Za-z\u0391-\u03C9][^\s,;]*[‖|]{1,2}|(?<![A-Za-z0-9_\u00C0-\u024F])(?:\d+(?:\.\d+)?|[A-Za-z\u0391-\u03C9])(?:[₀-₉⁰-⁹⁽⁾⁺⁻]+|_[A-Za-z0-9∞αβγδεζηθλμνξπρστυφχψω]+)?(?:\([^()]{1,24}\))?)\s*[=≈≠≤≥<>∈∉⊂⊆→]\s*(?:[^\s,;.]*(?:\([^()]{1,24}\)|\[[^\]]{1,24}\])?[^\s,;.]*)(?:\s*(?:[∩∪+\-−*/<>≤≥=]\s*(?:[^\s,;.]*(?:\([^()]{1,24}\)|\[[^\]]{1,24}\])?[^\s,;.]*)))*/g,
     (m) => {
       if (m.includes('[[M')) return m;
       const plainLongWords = m.replace(/\([^)]*\)|\[[^\]]*\]/g, '').match(/[A-Za-z]{4,}/g) || [];
@@ -389,9 +403,9 @@ export function protectInlineMath(text) {
 
   // 3. Math function calls with math operators or 1-2 short variable arguments (supports 1 level of nested parens)
   out = out.replace(
-    /\b[A-Za-z][A-Za-z0-9_]*[′']?\(((?:\([^()]{1,28}\)|[^()]){1,48})\)/g,
-    (m, inner) => {
-      if (m.includes('[[M')) return m;
+    /(?<![A-Za-z0-9_\u00C0-\u024F])([A-Za-z][A-Za-z0-9_]*)[′']?\(((?:\([^()]{1,28}\)|[^()]){1,48})\)/g,
+    (m, name, inner) => {
+      if (m.includes('[[M') || isOptionalPlural(name, inner)) return m;
       const hasMathOp = /[=+\-−*/^_<>|⁺⁻⁰-⁹₀-₉∞]/.test(inner);
       const isShortVarArgs = /^\s*[A-Za-z\u0391-\u03C9](?:\s*,\s*[A-Za-z\u0391-\u03C9])?\s*$/.test(inner);
       if (hasMathOp || isShortVarArgs) {
@@ -403,7 +417,7 @@ export function protectInlineMath(text) {
 
   // 4. Compact inline assignments/relations missed by rule 2
   out = out.replace(
-    /\b[A-Za-z\u0391-\u03C9](?:_[A-Za-z0-9]+|\s+[a-z]{1,6})?\s*[=≈≠≤≥∈⊂→]\s*(?:(?:−|-)?\d+(?:\.\d+)?|\[\[M\d+\]\]|\([^)]{1,32}\))/g,
+    /(?<![A-Za-z0-9_\u00C0-\u024F])[A-Za-z\u0391-\u03C9](?:_[A-Za-z0-9]+|(?<!a)\s+(?!(?:is|at|in|to|of|or|as|be|by|if|on)\b)(?:[a-z]{1,2}|max|min|eff|opt|ref|tot|avg|crit))?\s*[=≈≠≤≥∈⊂→]\s*(?:(?:−|-)?\d+(?:\.\d+)?|\[\[M\d+\]\]|\([^)]{1,32}\))/g,
     (m) => (m.includes('[[M') ? m : addToken(m))
   );
 

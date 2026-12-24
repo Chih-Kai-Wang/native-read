@@ -24,7 +24,7 @@ body {
 /* ---------- Notice ---------- */
 .nr-sync-banner {
   position: fixed;
-  top: calc(env(safe-area-inset-top) + 8px);
+  bottom: calc(var(--nr-nav-h) + env(safe-area-inset-bottom) + 10px);
   left: 50%;
   z-index: 220;
   display: flex;
@@ -748,12 +748,21 @@ body {
 
 .nr-article-meta {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 4px 12px;
   margin-bottom: 10px;
   color: var(--nr-muted);
   font-size: 13px;
+}
+
+.nr-article-progress {
+  margin-left: auto;
+}
+
+.nr-article-meta .nr-mini-action {
+  margin-block: -10px;
 }
 
 .nr-article-title {
@@ -1184,6 +1193,47 @@ body {
   color: var(--nr-accent);
 }
 
+/* ---------- Dialogs ---------- */
+.nr-dialog {
+  width: min(440px, calc(100vw - 32px));
+  padding: 22px 22px 20px;
+  border: 0;
+  border-radius: var(--nr-r-panel);
+  background: var(--nr-surface);
+  color: var(--nr-text);
+  box-shadow: var(--nr-shadow-float);
+}
+
+.nr-dialog::backdrop {
+  background: rgba(4, 8, 28, 0.5);
+}
+
+.nr-dialog .nr-title {
+  margin-bottom: 14px;
+  font-size: 21px;
+}
+
+.nr-dialog p:not(.nr-field-hint) {
+  margin: 0 0 10px;
+}
+
+.nr-dialog .nr-field {
+  margin: 20px 0 8px;
+}
+
+.nr-dialog .nr-dialog-host {
+  padding: 10px 12px;
+  border-radius: var(--nr-r-control);
+  background: var(--nr-bg-subtle);
+  font-family: var(--nr-font-mono);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+#pdfDialogCloseBtn {
+  padding: 0;
+}
+
 /* ---------- Bottom navigation ---------- */
 .nr-bottom-nav {
   position: fixed;
@@ -1236,6 +1286,10 @@ body {
     border: 1px solid var(--nr-border);
     border-radius: var(--nr-r-panel);
     box-shadow: var(--nr-shadow-float);
+  }
+
+  .nr-sync-banner {
+    bottom: calc(var(--nr-nav-h) + 28px);
   }
 }
 

@@ -134,6 +134,17 @@ function cancelActivePoll() {
 
 window.addEventListener('pagehide', cancelActivePoll);
 
+// The popup closes the moment the user clicks elsewhere, so a name typed within the debounce
+// window is written with one storage call: a read-then-write would not finish in time.
+window.addEventListener('pagehide', () => {
+  const name = document.getElementById('custom-lang-input')?.value.trim();
+  const picked = document.getElementById('lang-select')?.value === 'custom';
+  if (!customLangDirty || !name || !picked || !currentSettings) return;
+  chrome.storage.local.set({
+    [SETTINGS_KEY]: { ...currentSettings, targetLang: 'custom', customTargetLang: name }
+  });
+});
+
 function renderErrorBanner(rawErrorMsg, settings, errorCode = '') {
   const banner = document.getElementById('error-banner');
   const fmt = typeof formatApiError === 'function'

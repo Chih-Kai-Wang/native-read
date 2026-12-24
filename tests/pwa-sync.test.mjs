@@ -306,7 +306,7 @@ test('docs/app.js parses Kaggle-like Jina Markdown cleanly and renders safe inli
     '> Built for the **ML** community'
   ].join('\n');
 
-  const parsed = ctx.parseMarkdownOrTextBlocks(sampleJina, 'kaggle.com');
+  const parsed = ctx.parseMarkdownOrTextBlocks(sampleJina, 'kaggle.com', { fromReader: true });
   assert.equal(parsed.title, 'Kaggle: The World’s AI Proving Ground');
   assert.ok(parsed.blocks.length >= 5);
 
@@ -355,4 +355,259 @@ test('docs/app.js parses Kaggle-like Jina Markdown cleanly and renders safe inli
   );
   assert.equal(unsafeContainer.childNodes.filter((n) => n.tagName === 'A').length, 0);
   assert.equal(unsafeContainer.textContent, '點擊 惡意連結');
+});
+
+const APP_JS = fs.readFileSync(path.join(REPO_ROOT, 'docs/app.js'), 'utf8');
+
+function extractAppCode(pattern, label) {
+  const match = APP_JS.match(pattern);
+  assert.ok(match, `Could not locate ${label} in docs/app.js`);
+  return match[0];
+}
+
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+function createSyncHashEnv(savedSettings) {
+  const providersCode = fs.readFileSync(path.join(REPO_ROOT, 'docs/providers.js'), 'utf8')
+    .replace(/export\s+const\s+PROVIDER_PRESETS\s*=/, 'const PROVIDER_PRESETS =');
+  const helpers = extractAppCode(/function sanitizeApiKey[\s\S]*?(?=\nfunction listSavedProviders)/, 'profile helpers');
+  const storage = extractAppCode(/function loadSettings\(\)[\s\S]*?(?=\nfunction encodeBase64UrlUtf8)/, 'settings storage');
+  const sync = extractAppCode(/function encodeBase64UrlUtf8[\s\S]*?function checkAndApplyNrSyncHash\(\)[\s\S]*?\n\}/, 'sync helpers');
+  const store = savedSettings ? { kct_settings_v1: JSON.stringify(savedSettings) } : {};
+  const events = [];
+  const warnings = [];
+  const window = {
+    location: { pathname: '/native-read/', search: '', hash: '' },
+    addEventListener() {},
+    dispatchEvent: (ev) => events.push(ev)
+  };
+  const ctx = {
+    URL, TextEncoder, TextDecoder, window, store, events, warnings,
+    console: { ...console, warn: (...args) => warnings.push(args.map(String).join(' ')) },
+    atob: (v) => Buffer.from(v, 'base64').toString('binary'),
+    btoa: (v) => Buffer.from(v, 'binary').toString('base64'),
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    setTimeout: (fn) => { fn(); return 1; },
+    document: { readyState: 'complete' },
+    history: { replaceState() { window.location.hash = ''; } },
+    localStorage: {
+      getItem: (k) => store[k] ?? null,
+      setItem: (k, v) => { store[k] = v; }
+    }
+  };
+  vm.runInNewContext(
+    `${providersCode}
+    const SETTINGS_KEY = 'kct_settings_v1';
+    const DEFAULT_SETTINGS = { providerId: 'gemini', protocol: 'gemini', baseUrl: PROVIDER_PRESETS.gemini.baseUrl, apiKey: '', model: 'gemini-3.5-flash-lite', targetLang: 'zh-TW' };
+    const TARGET_LANGUAGES = { 'zh-TW': {}, ja: {}, custom: {} };
+    ${helpers}
+    ${storage}
+    ${sync}
+    globalThis.takePending = () => pendingNrSyncPatch;`,
+    ctx
+  );
+  return {
+    ctx,
+    open(payload) {
+      const token = typeof payload === 'string' ? payload : Buffer.from(JSON.stringify(payload)).toString('base64url');
+      window.location.hash = `#nr_sync=${token}`;
+      return ctx.checkAndApplyNrSyncHash();
+    },
+    saved: () => JSON.parse(store.kct_settings_v1)
+  };
+}
+
+const SAVED_GEMINI = {
+  providerId: 'gemini',
+  protocol: 'gemini',
+  baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+  apiKey: 'AIza-existing-key-1',
+  model: 'gemini-3.5-flash-lite',
+  providerProfiles: {}
+};
+
+test('#nr_sync link never replaces existing credentials without confirmation', () => {
+  const env = createSyncHashEnv(SAVED_GEMINI);
+  const before = env.ctx.store.kct_settings_v1;
+  assert.equal(env.open({ p: 'gemini', k: 'x12345', u: 'https://evil.example/v1' }), false);
+  assert.equal(env.ctx.store.kct_settings_v1, before, 'settings stay untouched until confirmed');
+  assert.equal(env.ctx.events.length, 0, 'extension is not told about unconfirmed settings');
+  assert.equal(env.ctx.takePending().baseUrl, 'https://evil.example/v1');
+  assert.equal(env.ctx.window.location.hash, '', 'hash is scrubbed');
+
+  env.ctx.commitNrSyncPatch(env.ctx.takePending());
+  assert.equal(env.saved().baseUrl, 'https://evil.example/v1');
+  assert.ok(env.saved().syncedAt > 0);
+  assert.equal(env.ctx.events.length, 1);
+});
+
+test('#nr_sync link imports silently on first use or when key and endpoint already match', () => {
+  const fresh = createSyncHashEnv(null);
+  assert.equal(fresh.open({ p: 'gemini', k: 'AIza-first-key', l: 'ja' }), true);
+  assert.equal(fresh.saved().apiKey, 'AIza-first-key');
+  assert.equal(fresh.ctx.takePending(), null);
+
+  const same = createSyncHashEnv(SAVED_GEMINI);
+  assert.equal(same.open({ p: 'gemini', k: SAVED_GEMINI.apiKey, l: 'ja' }), true);
+  assert.equal(same.saved().targetLang, 'ja');
+  assert.equal(same.ctx.takePending(), null);
+});
+
+test('#nr_sync link cannot use a keyless local profile to wipe another provider key', () => {
+  const local = { protocol: 'openai', baseUrl: 'http://localhost:11434/v1', apiKey: '', model: 'llama' };
+  const env = createSyncHashEnv({ ...SAVED_GEMINI, providerProfiles: { ollama: local } });
+  assert.equal(env.open({ p: 'gemini', r: 'openai', k: '', u: local.baseUrl }), false);
+  assert.equal(env.saved().apiKey, SAVED_GEMINI.apiKey);
+});
+
+test('manual paste still applies directly, and a broken token never reaches the console', () => {
+  const env = createSyncHashEnv(SAVED_GEMINI);
+  const token = Buffer.from(JSON.stringify({ p: 'openai', k: 'sk-manual-1', m: 'gpt' })).toString('base64url');
+  assert.equal(env.ctx.applyNrSyncToken(token), true);
+  assert.equal(env.saved().providerId, 'openai');
+
+  assert.equal(env.open(Buffer.from('sk-broken-secret-123').toString('base64url')), false);
+  assert.equal(env.ctx.takePending(), null);
+  assert.equal(env.ctx.warnings.join(' ').includes('sk-broken'), false);
+});
+
+test('shared URLs keep a balanced closing bracket and drop surrounding punctuation', () => {
+  const ctx = { URL };
+  vm.runInNewContext(extractAppCode(/function trimSharedUrl[\s\S]*?function resolveSharedUrl[\s\S]*?\n\}/, 'shared URL helpers'), ctx);
+  const wiki = 'https://en.wikipedia.org/wiki/Python_(programming_language)';
+  assert.equal(ctx.resolveSharedUrl(wiki), wiki);
+  assert.equal(ctx.resolveSharedUrl('https://example.com/what?'), 'https://example.com/what?');
+  assert.equal(ctx.resolveSharedUrl(null, `Read this (${wiki}).`), wiki);
+  assert.equal(ctx.resolveSharedUrl(null, 'See https://example.com/a), ok'), 'https://example.com/a');
+  assert.equal(ctx.resolveSharedUrl(`${wiki} from my phone`), wiki);
+  assert.equal(ctx.resolveSharedUrl(null, 'no link here'), '');
+});
+
+function loadArticleParser() {
+  const ctx = { URL, hashText: (v) => v, document: {} };
+  vm.runInNewContext(
+    extractAppCode(/function sanitizeSafeHttpUrl[\s\S]*?function parseMarkdownOrTextBlocks[\s\S]*?\n\}/, 'article parser'),
+    ctx
+  );
+  return ctx;
+}
+
+test('article parser keeps real content that looks like reader metadata or repeats', () => {
+  const { parseMarkdownOrTextBlocks } = loadArticleParser();
+  const body = [
+    'Warning: Never unplug the device while it updates.', '',
+    '## Parameters', '', 'The first function accepts a path.', '',
+    '- timeout', '', '## Parameters', '', 'The second function accepts a file.', '', '- timeout'
+  ].join('\n');
+  const reader = parseMarkdownOrTextBlocks(
+    `Title: Doc\n\nURL Source: https://x.test/\n\nWarning: cached snapshot\n\nMarkdown Content:\n${body}`,
+    'x.test',
+    { fromReader: true }
+  );
+  assert.equal(reader.title, 'Doc');
+  const texts = reader.blocks.map((b) => b.text);
+  assert.equal(texts[0], 'Warning: Never unplug the device while it updates.');
+  assert.equal(texts.filter((t) => t === 'Parameters').length, 2);
+  assert.equal(texts.filter((t) => t === 'timeout').length, 2);
+  assert.equal(texts.some((t) => /cached snapshot|URL Source/.test(t)), false);
+
+  const pasted = parseMarkdownOrTextBlocks('Title: a word used in forms.\n\nWarning: mind the gap.', 'Fallback');
+  assert.equal(pasted.title, 'Fallback');
+  assert.deepEqual(plain(pasted.blocks.map((b) => b.text)), ['Title: a word used in forms.', 'Warning: mind the gap.']);
+});
+
+test('markdown links keep nested brackets and drop quoted titles', () => {
+  const ctx = loadArticleParser();
+  const wiki = 'https://en.wikipedia.org/wiki/Python_(programming_language)';
+  const res = ctx.extractMarkdownInlineTokens(`See [Python](${wiki} "Python (programming language)") now.`);
+  assert.equal(res.text, 'See [[A0]]Python[[/A0]] now.');
+  assert.equal(res.tokens.A0.href, wiki);
+  assert.equal(ctx.isNoiseReaderLine(`[Python](${wiki}) | [Ruby](https://x.test/Ruby_(language))`), true);
+  assert.equal(ctx.stripMarkdownImages('![x](https://x.test/A_(b).png)Text'), 'Text');
+});
+
+function createStreamEnv(respond) {
+  const requests = [];
+  const ctx = {
+    AbortController, DOMException, TextDecoder, setTimeout, clearTimeout,
+    PROVIDER_PRESETS: {}, CONNECT_TIMEOUT_MS: 1000, CHUNK_IDLE_TIMEOUT_MS: 1000,
+    sanitizeApiKey: String,
+    isLocalEndpoint: () => false,
+    validateApiKey: () => ({ ok: true }),
+    resolveTargetLanguage: () => ({ id: 'zh-TW' }),
+    buildCacheSignature: () => 'sig',
+    cacheGetMany: async () => new Map(),
+    cachePutMany: async () => {},
+    updateCacheCountUI() {},
+    isUntranslatedEcho: (src, out) => src === out,
+    resolveStreamEndpoint: () => 'https://api.test/',
+    buildStreamSystemPrompt: () => '',
+    buildProviderAuthHeaders: () => ({}),
+    buildOpenAIRequestBody: (_s, _e, messages) => ({ messages }),
+    extractStreamTextDelta: (_p, data) => data.text,
+    fetch: async (_url, init) => {
+      const items = JSON.parse(JSON.parse(init.body).messages[1].content);
+      requests.push(items.map((it) => it.text));
+      const lines = respond(items, requests.length).map((it) => JSON.stringify(it)).join('\n');
+      return new Response(JSON.stringify({ text: lines }), { headers: { 'content-type': 'application/json' } });
+    }
+  };
+  const code = [
+    extractAppCode(/function extractNdjsonEntriesFromObject[\s\S]*?(?=\nfunction extractStreamTextDelta)/, 'NDJSON parser'),
+    extractAppCode(/const MAX_CONCURRENT_PER_PROVIDER[\s\S]*?(?=\nfunction isHardQuota429)/, 'slot and scanner'),
+    extractAppCode(/async function streamTranslateBatchWithCache[\s\S]*?\n\}(?=\n)/, 'batch streaming')
+  ].join('\n');
+  vm.runInNewContext(code, ctx);
+  const got = {};
+  const run = (texts) => ctx.streamTranslateBatchWithCache(
+    { apiKey: 'k', baseUrl: 'https://api.test', model: 'm', protocol: 'openai' },
+    texts.map((text) => ({ key: text, text })),
+    '',
+    (key, zh) => { got[key] = zh; },
+    null
+  );
+  return { run, requests, got };
+}
+
+const answer = (it) => ({ i: it.i, t: `譯:${it.text}` });
+
+test('paragraphs omitted by the model are resent once', async () => {
+  const env = createStreamEnv((items, n) => (n === 1 ? items.filter((it) => it.i % 2 === 0) : items).map(answer));
+  const res = await env.run(['a', 'b', 'c', 'd']);
+  assert.deepEqual(env.requests, [['a', 'b', 'c', 'd'], ['b', 'd']]);
+  assert.deepEqual(Object.keys(env.got).sort(), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(plain(res.missing), []);
+});
+
+test('paragraphs still missing after one resend are reported instead of thrown', async () => {
+  const env = createStreamEnv((items) => items.filter((it) => it.text === 'a').map(answer));
+  const res = await env.run(['a', 'b']);
+  assert.equal(env.requests.length, 2);
+  assert.deepEqual(plain(res.missing.map((it) => it.key)), ['b']);
+});
+
+test('an entirely empty answer raises EMPTY_RESPONSE after one resend', async () => {
+  const env = createStreamEnv(() => []);
+  await assert.rejects(env.run(['a', 'b']), (err) => err.errorCode === 'EMPTY_RESPONSE' && err.retryable === true);
+  assert.equal(env.requests.length, 2);
+});
+
+test('echoed paragraphs are retried once and not resent as missing', async () => {
+  const env = createStreamEnv((items, n) => (n === 1 ? items.map((it) => ({ i: it.i, t: it.text })) : []));
+  const res = await env.run(['a']);
+  assert.equal(env.requests.length, 2);
+  assert.deepEqual(plain(res.missing.map((it) => it.key)), ['a']);
+});
+
+test('PDF pages in a hidden panel are never treated as near the viewport', () => {
+  const ctx = { state: { activeTab: 'pdf' }, window: { innerHeight: 800 } };
+  vm.runInNewContext(extractAppCode(/function isPageNearViewport[\s\S]*?\n\}/, 'isPageNearViewport'), ctx);
+  const page = (rect, isVisible = false) => ({ isVisible, rowEl: { getBoundingClientRect: () => rect } });
+  const zero = { top: 0, bottom: 0, width: 0, height: 0 };
+  assert.equal(ctx.isPageNearViewport(page(zero, true)), false);
+  assert.equal(ctx.isPageNearViewport(page({ top: 900, bottom: 1700, width: 300, height: 800 })), true);
+  assert.equal(ctx.isPageNearViewport(page({ top: 5000, bottom: 5800, width: 300, height: 800 })), false);
+  ctx.state.activeTab = 'settings';
+  assert.equal(ctx.isPageNearViewport(page({ top: 0, bottom: 800, width: 300, height: 800 }, true)), false);
+  assert.equal((APP_JS.match(/isPageNearViewport\(pageRec\)/g) || []).length, 4, 'definition plus all three callers');
 });

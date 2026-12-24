@@ -28,6 +28,8 @@ const {
   resolveAssociatedPdfUrl
 } = globalThis.KCTConfig;
 
+// A download is abandoned only after this long without any new data.
+const PDF_FETCH_IDLE_TIMEOUT_MS = 50000;
 const ZOOM_STEPS = [0.75, 0.85, 1.0, 1.15, 1.25, 1.5, 1.75];
 
 // ============================================================
@@ -66,6 +68,15 @@ const dom = {
   retryUrlBtn: document.getElementById('retryUrlBtn'),
   openSourceUrlBtn: document.getElementById('openSourceUrlBtn'),
   errorOpenFileBtn: document.getElementById('errorOpenFileBtn'),
+  backToDocBtn: document.getElementById('backToDocBtn'),
+
+  passwordState: document.getElementById('passwordState'),
+  passwordForm: document.getElementById('passwordForm'),
+  passwordFile: document.getElementById('passwordFile'),
+  passwordInput: document.getElementById('passwordInput'),
+  passwordError: document.getElementById('passwordError'),
+  passwordCancelBtn: document.getElementById('passwordCancelBtn'),
+  viewerNotice: document.getElementById('viewerNotice'),
 
   pagesContainer: document.getElementById('pagesContainer'),
   dragOverlay: document.getElementById('dragOverlay'),
@@ -102,6 +113,10 @@ const state = {
   defaultPageHeight: 792,
   activeFetchController: null,
   activePdfFetchPort: null,
+  loadingTask: null, // pdf.js task that is still opening a file (or waiting for its password)
+  submitPassword: null,
+  noticeTimer: null,
+  fontNoticeShown: false,
 
   pages: new Map(), // pageNum -> PageRecord
   translations: new Map(), // hashKey -> translated string
@@ -120,6 +135,9 @@ const state = {
   // Observers & Scroll Tracking
   renderObserver: null,
   pageTrackRaf: 0,
+  readingAnchor: null, // { atTop } | { pageNum, fraction } at the reading line
+  readingAnchorLocked: false, // true while a window resize is settling
+  canvasPages: new Set(), // PageRecords that currently hold canvas pixels
 
   // Streaming Port ('kct-stream')
   streamPort: null,
@@ -129,6 +147,7 @@ const state = {
   // Active compare popover state
   activeCompareAnchor: null,
   activeComparePara: null,
+  compareViaKeyboard: false,
   dragDepth: 0
 };
 
@@ -139,7 +158,29 @@ function showStage(stage) {
   dom.emptyState.hidden = stage !== 'empty';
   dom.loadingState.hidden = stage !== 'loading';
   dom.errorState.hidden = stage !== 'error';
+  dom.passwordState.hidden = stage !== 'password';
   dom.pagesContainer.hidden = stage !== 'pages';
+  if (stage === 'loading') dom.viewerNotice.hidden = true;
+}
+
+function showNotice(message) {
+  if (state.noticeTimer) clearTimeout(state.noticeTimer);
+  dom.viewerNotice.textContent = message;
+  dom.viewerNotice.hidden = false;
+  state.noticeTimer = setTimeout(() => {
+    state.noticeTimer = null;
+    dom.viewerNotice.hidden = true;
+  }, 6000);
+}
+
+function isParagraphSettled(para) {
+  return state.translations.has(para.key) || state.skippedEchoKeys.has(para.key);
+}
+
+// Paragraphs the model never returned on a page whose requests have all finished
+function countUnfinishedParagraphs(pageRec) {
+  if (pageRec.translationInFlight || pageRec.translatedEpoch !== state.translationEpoch) return 0;
+  return pageRec.translatableParagraphs.filter((para) => !isParagraphSettled(para)).length;
 }
 
 function recomputeProgressMetrics() {
@@ -147,8 +188,10 @@ function recomputeProgressMetrics() {
   let translated = 0;
   let cached = 0;
   let active = 0;
+  let unfinished = 0;
   for (const pageRec of state.pages.values()) {
     if (pageRec.translationInFlight) active += 1;
+    unfinished += countUnfinishedParagraphs(pageRec);
     for (const para of pageRec.translatableParagraphs || []) {
       total += 1;
       if (state.translations.has(para.key)) {
@@ -161,7 +204,7 @@ function recomputeProgressMetrics() {
   }
   state.totalParagraphs = total;
   state.translatedParagraphs = translated;
-  return { total, translated, cached, active };
+  return { total, translated, cached, active, unfinished };
 }
 
 function updateStatusBadge() {
@@ -197,7 +240,7 @@ function updateStatusBadge() {
     return;
   }
 
-  const { total, translated, cached, active } = recomputeProgressMetrics();
+  const { total, translated, active, unfinished } = recomputeProgressMetrics();
 
   if (active > 0) {
     dom.statusBadge.dataset.state = 'streaming';
@@ -206,6 +249,16 @@ function updateStatusBadge() {
       : '串流翻譯中...';
     dom.statusText.textContent = progress;
     dom.statusText.title = progress;
+    return;
+  }
+
+  if (unfinished > 0) {
+    dom.statusBadge.dataset.state = 'incomplete';
+    dom.statusText.textContent = `${unfinished} 段未完成`;
+    dom.statusText.title = `已譯 ${translated} 段，${unfinished} 段未完成`;
+    dom.statusActionBtn.textContent = '重試';
+    dom.statusActionBtn.dataset.action = 'retry';
+    dom.statusActionBtn.hidden = false;
     return;
   }
 
@@ -269,14 +322,22 @@ function computeOverlayBox(para, viewport) {
   return { left, top, width, minHeight, maxHeight };
 }
 
-function syncCurrentPageFromViewport() {
-  if (!state.numPages || state.pages.size === 0) return;
-  const vh = window.innerHeight || 800;
-  const toolbarBottom = document.getElementById('toolbar')?.getBoundingClientRect().bottom || 52;
-  const anchorY = toolbarBottom + Math.max(40, (vh - toolbarBottom) * 0.35);
+function getToolbarBottom() {
+  return document.getElementById('toolbar')?.getBoundingClientRect().bottom || 52;
+}
 
-  let anchorMatch = null;
-  let bestOverlapPage = null;
+function getReadingLineY(toolbarBottom = getToolbarBottom()) {
+  const vh = window.innerHeight || 800;
+  return toolbarBottom + Math.max(40, (vh - toolbarBottom) * 0.35);
+}
+
+function syncCurrentPageFromViewport() {
+  if (!state.numPages || state.pages.size === 0 || dom.pagesContainer.hidden) return;
+  const vh = window.innerHeight || 800;
+  const toolbarBottom = getToolbarBottom();
+  const anchorY = getReadingLineY(toolbarBottom);
+
+  let match = null;
   let bestOverlap = 0;
 
   for (const pageRec of state.pages.values()) {
@@ -285,7 +346,7 @@ function syncCurrentPageFromViewport() {
     if (rect.bottom < toolbarBottom) continue;
 
     if (rect.top <= anchorY && rect.bottom >= anchorY) {
-      anchorMatch = pageRec.pageNum;
+      match = { pageNum: pageRec.pageNum, rect };
       break;
     }
 
@@ -294,13 +355,66 @@ function syncCurrentPageFromViewport() {
     const overlap = Math.max(0, visBot - visTop);
     if (overlap > bestOverlap) {
       bestOverlap = overlap;
-      bestOverlapPage = pageRec.pageNum;
+      match = { pageNum: pageRec.pageNum, rect };
     }
   }
 
-  const nextPage = anchorMatch ?? bestOverlapPage;
-  if (nextPage !== null && nextPage !== state.currentPage) {
-    updatePageIndicator(nextPage);
+  if (match) {
+    if (match.pageNum !== state.currentPage) updatePageIndicator(match.pageNum);
+    if (!state.readingAnchorLocked) {
+      state.readingAnchor = window.scrollY <= 1
+        ? { atTop: true }
+        : { pageNum: match.pageNum, fraction: (anchorY - match.rect.top) / Math.max(1, match.rect.height) };
+    }
+  }
+  releaseFarCanvases(vh);
+}
+
+function captureReadingAnchor() {
+  if (!state.readingAnchorLocked) syncCurrentPageFromViewport();
+  return state.readingAnchor;
+}
+
+// Put the same spot of the same page back under the reading line after row heights changed
+function restoreReadingAnchor(anchor) {
+  if (!anchor || dom.pagesContainer.hidden) return;
+  const pageRec = anchor.atTop ? null : state.pages.get(anchor.pageNum);
+  if (!anchor.atTop && !pageRec) return;
+
+  // Keep the browser's own scroll anchoring from adjusting a second time
+  const rootStyle = document.documentElement.style;
+  rootStyle.overflowAnchor = 'none';
+  let top = 0;
+  if (pageRec) {
+    const rect = pageRec.rowEl.getBoundingClientRect();
+    top = window.scrollY + rect.top + anchor.fraction * rect.height - getReadingLineY();
+  }
+  window.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
+  state.readingAnchor = anchor;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    rootStyle.overflowAnchor = '';
+  }));
+}
+
+function releasePageCanvas(pageRec) {
+  cancelPageRender(pageRec);
+  pageRec.canvasEl.width = 0;
+  pageRec.canvasEl.height = 0;
+  pageRec.rendered = false;
+  pageRec.renderedScale = 0;
+  pageRec.loaderEl.hidden = false;
+  state.canvasPages.delete(pageRec);
+  if (state.activeCompareAnchor && pageRec.rowEl.contains(state.activeCompareAnchor)) {
+    closeComparePopover();
+  }
+}
+
+// Must stay well beyond the 500px render margin, otherwise pages would be released and redrawn in a loop
+function releaseFarCanvases(vh) {
+  const keep = Math.max(1500, vh * 3);
+  for (const pageRec of Array.from(state.canvasPages)) {
+    const rect = pageRec.rowEl.getBoundingClientRect();
+    if (rect.bottom < -keep || rect.top > vh + keep) releasePageCanvas(pageRec);
   }
 }
 
@@ -314,6 +428,7 @@ function scheduleSyncCurrentPage() {
 
 function setMode(nextMode) {
   if (!['overlay', 'split', 'original'].includes(nextMode)) return;
+  const anchor = state.pdfDoc ? captureReadingAnchor() : null;
   state.mode = nextMode;
   dom.viewerMain.dataset.mode = nextMode;
   closeComparePopover();
@@ -339,7 +454,9 @@ function setMode(nextMode) {
     }
     if (anyScaleChanged) {
       state.baseFitScale = nextBaseFitScale;
-      refreshPageShellsForCurrentScale();
+      refreshPageShellsForCurrentScale(anchor);
+    } else {
+      restoreReadingAnchor(anchor);
     }
   }
 
@@ -403,7 +520,7 @@ function renderProviderSelect(settings) {
   }
   const manageOpt = document.createElement('option');
   manageOpt.value = '__manage__';
-  manageOpt.textContent = '管理供應商…';
+  manageOpt.textContent = '管理服務商…';
   dom.providerSelect.appendChild(manageOpt);
 
   const activeId = s.providerId || '';
@@ -440,6 +557,55 @@ function getPageContext() {
 // ============================================================
 // Overlay & Split View Rendering
 // ============================================================
+function getInteractiveParagraphs(pageRec, elById) {
+  return pageRec.translatableParagraphs
+    .map((para) => elById.get(para.id))
+    .filter((el) => el && el.getAttribute('role') === 'button');
+}
+
+// One Tab stop per page: the focused paragraph, otherwise the first one
+function setParagraphTabStop(pageRec, elById, preferred = null) {
+  const els = getInteractiveParagraphs(pageRec, elById);
+  const stop = preferred || els.find((el) => el === document.activeElement) || els[0];
+  for (const el of els) el.tabIndex = el === stop ? 0 : -1;
+}
+
+function makeParagraphInteractive(pageRec, elById, el) {
+  if (el.getAttribute('role') === 'button') return;
+  el.setAttribute('role', 'button');
+  el.setAttribute('aria-haspopup', 'dialog');
+  el.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+      el.click();
+      return;
+    }
+    const els = getInteractiveParagraphs(pageRec, elById);
+    const idx = els.indexOf(el);
+    let target = null;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') target = els[idx + 1];
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') target = els[idx - 1];
+    else if (e.key === 'Home') target = els[0];
+    else if (e.key === 'End') target = els[els.length - 1];
+    if (!target) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setParagraphTabStop(pageRec, elById, target);
+    target.focus();
+  });
+  setParagraphTabStop(pageRec, elById);
+}
+
+function openCompareFromClick(e, el, para, translated) {
+  // detail is 0 for keyboard and assistive-technology activation. After a pointer click the
+  // paragraph gives focus back so the arrow keys keep scrolling the page.
+  const viaKeyboard = e.detail === 0;
+  if (!viaKeyboard) el.blur();
+  toggleComparePopover(el, para, translated, { viaKeyboard });
+}
+
 function fitOverlayTypography(el, para, maxHeight, boxWidth) {
   const startScale = para.isHeading ? 0.96 : 0.94;
   const minFs = Math.max(8.5, para.fontSize * 0.60);
@@ -497,10 +663,11 @@ function renderParagraphOverlay(pageRec, para, zh) {
     el.dataset.paraId = String(para.id);
     el.addEventListener('click', (e) => {
       e.stopPropagation();
-      toggleComparePopover(el, para, state.translations.get(para.key) || cleanedZh);
+      openCompareFromClick(e, el, para, state.translations.get(para.key) || cleanedZh);
     });
     pageRec.overlayLayer.appendChild(el);
     pageRec.overlayById.set(para.id, el);
+    makeParagraphInteractive(pageRec, pageRec.overlayById, el);
   }
 
   const colors = para.colors || { bg: '#ffffff', fg: '#111827', isDarkBg: false };
@@ -535,9 +702,11 @@ function buildSplitCardSkeleton(pageRec) {
   if (pageRec.translatableParagraphs.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'nr-split-empty';
-    empty.textContent = '此頁無可翻譯正文段落（可能為圖表、純掃描影像或目標語言內容）。';
+    empty.textContent = pageRec.hasUnreadableFont
+      ? '這一頁的文字無法讀取，因此沒有譯文。'
+      : '此頁無可翻譯正文段落（可能為圖表、純掃描影像或目標語言內容）。';
     body.appendChild(empty);
-    pageRec.splitStatusEl.textContent = '無需翻譯';
+    pageRec.splitStatusEl.textContent = pageRec.hasUnreadableFont ? '無法讀取文字' : '無需翻譯';
     return;
   }
 
@@ -552,7 +721,7 @@ function buildSplitCardSkeleton(pageRec) {
       e.stopPropagation();
       const translated = state.translations.get(para.key);
       if (translated) {
-        toggleComparePopover(pEl, para, translated);
+        openCompareFromClick(e, pEl, para, translated);
       }
     });
     body.appendChild(pEl);
@@ -560,6 +729,15 @@ function buildSplitCardSkeleton(pageRec) {
   }
 
   pageRec.splitStatusEl.textContent = `待翻譯 0 / ${pageRec.translatableParagraphs.length}`;
+}
+
+function updateSplitStatus(pageRec) {
+  const total = pageRec.translatableParagraphs.length;
+  if (total === 0) return;
+  const done = pageRec.translatableParagraphs.filter(isParagraphSettled).length;
+  if (done >= total) pageRec.splitStatusEl.textContent = `已完成 ${total} 段`;
+  else if (pageRec.translationInFlight) pageRec.splitStatusEl.textContent = `翻譯中 ${done} / ${total}`;
+  else pageRec.splitStatusEl.textContent = `${total - done} 段未完成`;
 }
 
 function updateSplitParagraph(pageRec, para, zh) {
@@ -573,14 +751,8 @@ function updateSplitParagraph(pageRec, para, zh) {
   }
   pEl.style.fontFamily = para.isSerif ? langInfo.serifFontStack : langInfo.sansFontStack;
 
-  const doneCount = pageRec.translatableParagraphs.reduce(
-    (acc, item) => acc + ((state.translations.has(item.key) || state.skippedEchoKeys.has(item.key)) ? 1 : 0),
-    0
-  );
-  const total = pageRec.translatableParagraphs.length;
-  pageRec.splitStatusEl.textContent = doneCount >= total
-    ? `已完成 ${total} 段`
-    : `翻譯中 ${doneCount} / ${total}`;
+  makeParagraphInteractive(pageRec, pageRec.splitElById, pEl);
+  updateSplitStatus(pageRec);
 }
 
 function applyTranslationToPage(pageRec, key, zh) {
@@ -597,7 +769,13 @@ function applyTranslationToPage(pageRec, key, zh) {
 // Inline Original-English Compare Popover
 // ============================================================
 function closeComparePopover() {
+  // Hand focus back only if the keyboard opened the panel and focus is still inside it
+  const returnFocusTo = state.compareViaKeyboard && dom.comparePopover.contains(document.activeElement)
+    ? state.activeCompareAnchor
+    : null;
+  state.compareViaKeyboard = false;
   dom.comparePopover.hidden = true;
+  returnFocusTo?.focus({ preventScroll: true });
   if (state.activeCompareAnchor) {
     state.activeCompareAnchor.classList.remove('is-active-compare');
     state.activeCompareAnchor = null;
@@ -605,7 +783,7 @@ function closeComparePopover() {
   state.activeComparePara = null;
 }
 
-function toggleComparePopover(anchorEl, para, translatedText) {
+function toggleComparePopover(anchorEl, para, translatedText, { viaKeyboard = false } = {}) {
   if (state.activeCompareAnchor === anchorEl && !dom.comparePopover.hidden) {
     closeComparePopover();
     return;
@@ -651,6 +829,9 @@ function toggleComparePopover(anchorEl, para, translatedText) {
 
   dom.comparePopover.style.left = `${Math.round(left)}px`;
   dom.comparePopover.style.top = `${Math.round(top)}px`;
+
+  state.compareViaKeyboard = viaKeyboard;
+  if (viaKeyboard) dom.comparePopover.focus({ preventScroll: true });
 }
 
 // ============================================================
@@ -906,6 +1087,7 @@ async function translatePageParagraphs(pageRec, epoch) {
   const toRequest = Array.from(uncachedByKey.values());
   if (toRequest.length === 0) {
     pageRec.translatedEpoch = epoch;
+    updateSplitStatus(pageRec);
     updateStatusBadge();
     return;
   }
@@ -918,6 +1100,7 @@ async function translatePageParagraphs(pageRec, epoch) {
   state.lastErrorRetryable = false;
   state.fallbackNotice = '';
   updateStatusBadge();
+  updateSplitStatus(pageRec);
 
   const batches = buildPageBatches(toRequest);
   const pageContext = getPageContext();
@@ -931,14 +1114,7 @@ async function translatePageParagraphs(pageRec, epoch) {
         const sEl = p.splitElById.get(mp.id);
         if (sEl) sEl.classList.remove('is-pending');
       }
-      const done = p.translatableParagraphs.reduce(
-        (acc, it) => acc + ((state.translations.has(it.key) || state.skippedEchoKeys.has(it.key)) ? 1 : 0),
-        0
-      );
-      if (p.splitStatusEl) {
-        const total = p.translatableParagraphs.length;
-        p.splitStatusEl.textContent = done >= total ? `已完成 ${total} 段` : `翻譯中 ${done} / ${total}`;
-      }
+      updateSplitStatus(p);
     }
   };
 
@@ -1046,12 +1222,15 @@ async function translatePageParagraphs(pageRec, epoch) {
       }
     }
 
+    // Also set when the model left paragraphs out: they show as unfinished and are only
+    // requested again from the retry button, never by scrolling or zooming.
     if (allSucceeded && epoch === state.translationEpoch) {
       pageRec.translatedEpoch = epoch;
     }
   } finally {
     if (pageRec.translationRunSeq === runSeq) {
       pageRec.translationInFlight = false;
+      updateSplitStatus(pageRec);
     }
     updateStatusBadge();
   }
@@ -1070,6 +1249,18 @@ function cancelPageRender(pageRec) {
       task.cancel();
     } catch (_) {}
   }
+}
+
+// True when the page uses a font pdf.js could not load, e.g. a non-embedded CJK font whose
+// character map is not bundled. pdf.js then silently draws nothing and extracts no text.
+async function pageUsesUnreadableFont(pdfPage) {
+  const broken = new Set();
+  for (const [name, data] of pdfPage.commonObjs || []) {
+    if (typeof data === 'string') broken.add(name); // an error message instead of a font
+  }
+  if (broken.size === 0) return false;
+  const ops = await pdfPage.getOperatorList();
+  return ops.fnArray.some((fn, i) => fn === pdfjsLib.OPS.setFont && broken.has(ops.argsArray[i]?.[0]));
 }
 
 async function renderAndTranslatePage(pageNum, { forceCanvas = false } = {}) {
@@ -1125,6 +1316,7 @@ async function renderAndTranslatePage(pageNum, { forceCanvas = false } = {}) {
       pageRec.sheetEl.style.height = `${viewport.height}px`;
 
       const canvas = pageRec.canvasEl;
+      state.canvasPages.add(pageRec);
       canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
       canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
       canvas.style.width = `${viewport.width}px`;
@@ -1142,8 +1334,6 @@ async function renderAndTranslatePage(pageNum, { forceCanvas = false } = {}) {
       await activeRenderTask.promise;
       if (renderSeq !== pageRec.renderSeq || loadToken !== state.docLoadToken) return;
       pageRec.renderTask = null;
-      pageRec.rendered = true;
-      pageRec.renderedScale = targetScale;
       pageRec.viewport = viewport;
       pageRec.loaderEl.hidden = true;
 
@@ -1155,6 +1345,7 @@ async function renderAndTranslatePage(pageNum, { forceCanvas = false } = {}) {
 
       // Extract (or re-extract at new scale) text geometry & sample perimeter background pixels
       const textContent = await pdfPage.getTextContent();
+      const hasUnreadableFont = await pageUsesUnreadableFont(pdfPage);
       if (renderSeq !== pageRec.renderSeq || loadToken !== state.docLoadToken) return;
 
       const paragraphs = extractPdfParagraphs(textContent, viewport, {
@@ -1183,6 +1374,19 @@ async function renderAndTranslatePage(pageNum, { forceCanvas = false } = {}) {
       );
 
       pageRec.allParagraphs = paragraphs;
+      // Only now: a concurrent call must not treat the page as ready before its text is known
+      pageRec.rendered = true;
+      pageRec.renderedScale = targetScale;
+      pageRec.hasUnreadableFont = hasUnreadableFont;
+      pageRec.fontNoticeEl.hidden = !(hasUnreadableFont && paragraphs.length === 0);
+      if (hasUnreadableFont && paragraphs.length > 0 && !state.fontNoticeShown) {
+        state.fontNoticeShown = true;
+        showNotice('這份 PDF 有部分字型無法讀取，少數文字可能沒有顯示或翻譯。');
+      }
+
+      const focusedParaId = pageRec.overlayLayer.contains(document.activeElement)
+        ? document.activeElement.dataset.paraId
+        : '';
       pageRec.overlayLayer.replaceChildren();
       pageRec.overlayById.clear();
 
@@ -1213,6 +1417,13 @@ async function renderAndTranslatePage(pageNum, { forceCanvas = false } = {}) {
             renderParagraphOverlay(pageRec, para, zh);
           }
         }
+        const refocusEl = focusedParaId ? pageRec.overlayById.get(focusedParaId) : null;
+        if (refocusEl) {
+          setParagraphTabStop(pageRec, pageRec.overlayById, refocusEl);
+          refocusEl.focus({ preventScroll: true });
+        }
+        updateSplitStatus(pageRec);
+        updateStatusBadge();
         return;
       }
     } catch (err) {
@@ -1249,6 +1460,7 @@ function disconnectObservers() {
 function buildPageShells(numPages, defaultWidth, defaultHeight) {
   dom.pagesContainer.replaceChildren();
   state.pages.clear();
+  state.canvasPages.clear();
 
   const cssW = Math.round(defaultWidth * state.baseFitScale * state.zoom);
   const cssH = Math.round(defaultHeight * state.baseFitScale * state.zoom);
@@ -1283,7 +1495,16 @@ function buildPageShells(numPages, defaultWidth, defaultHeight) {
     badge.className = 'nr-page-num-badge';
     badge.textContent = `P. ${pageNum}`;
 
-    sheet.append(canvas, overlayLayer, loader, badge);
+    const fontNotice = document.createElement('div');
+    fontNotice.className = 'nr-page-notice';
+    fontNotice.hidden = true;
+    const fontNoticeTitle = document.createElement('strong');
+    fontNoticeTitle.textContent = '這一頁的文字無法顯示';
+    const fontNoticeText = document.createElement('p');
+    fontNoticeText.textContent = '這份 PDF 沒有附上字型，閱讀器也缺少對應的字型資料，因此無法翻譯。請用瀏覽器直接開啟閱讀，或換一份已內嵌字型的 PDF。';
+    fontNotice.append(fontNoticeTitle, fontNoticeText);
+
+    sheet.append(canvas, overlayLayer, loader, fontNotice, badge);
     canvasCol.appendChild(sheet);
 
     // Right column: Split-view translated card
@@ -1321,6 +1542,8 @@ function buildPageShells(numPages, defaultWidth, defaultHeight) {
       canvasEl: canvas,
       overlayLayer,
       loaderEl: loader,
+      fontNoticeEl: fontNotice,
+      hasUnreadableFont: false,
       splitBody,
       splitStatusEl: splitStatus,
       baseWidth: defaultWidth,
@@ -1403,8 +1626,7 @@ function deriveFilenameFromUrl(urlStr) {
   }
 }
 
-async function openPdfFromArrayBuffer(arrayBuffer, { title, host, sourceUrl = '' }) {
-  const loadToken = ++state.docLoadToken;
+async function closeCurrentDocument() {
   state.translationEpoch += 1;
   cancelAllActiveStreams();
   disconnectObservers();
@@ -1414,14 +1636,10 @@ async function openPdfFromArrayBuffer(arrayBuffer, { title, host, sourceUrl = ''
     cancelPageRender(pageRec);
   }
   state.pages.clear();
+  state.canvasPages.clear();
+  state.readingAnchor = null;
+  state.fontNoticeShown = false;
   dom.pagesContainer.replaceChildren();
-
-  if (state.pdfDoc) {
-    try {
-      await state.pdfDoc.destroy();
-    } catch (_) {}
-    state.pdfDoc = null;
-  }
 
   state.translations.clear();
   state.mathPlaceholdersByKey.clear();
@@ -1433,30 +1651,77 @@ async function openPdfFromArrayBuffer(arrayBuffer, { title, host, sourceUrl = ''
   state.lastErrorCode = '';
   state.lastErrorRetryable = false;
   state.fallbackNotice = '';
-  state.docTitle = title || 'PDF Document';
-  state.docHost = host || 'local-pdf';
-  state.sourceUrl = sourceUrl;
 
-  dom.docTitle.textContent = state.docTitle;
-  dom.docTitle.title = state.docTitle;
-  document.title = `${state.docTitle} · NativeRead PDF`;
+  const previousDoc = state.pdfDoc;
+  state.pdfDoc = null;
+  try {
+    await previousDoc?.destroy();
+  } catch (_) {}
+}
+
+function showPasswordPrompt(fileName, updatePassword, isWrongPassword) {
+  state.submitPassword = updatePassword;
+  dom.passwordFile.textContent = fileName;
+  dom.passwordError.textContent = isWrongPassword ? '密碼不正確，請再試一次。' : '';
+  dom.passwordError.hidden = !isWrongPassword;
+  dom.passwordInput.setAttribute('aria-invalid', isWrongPassword ? 'true' : 'false');
+  dom.passwordInput.value = '';
+  showStage('password');
+  dom.passwordInput.focus();
+}
+
+function describeOpenError(err) {
+  if (err?.name === 'PasswordException') return '這份 PDF 有密碼保護，需要正確的密碼才能開啟。';
+  if (err?.name === 'InvalidPDFException') return '檔案已損毀或不完整，請重新下載後再開啟。';
+  if (err?.name === 'NotPdfError') return '這不是有效的 PDF，原網站也可能需要先登入。';
+  return '檔案可能已損毀，或使用了不支援的格式。';
+}
+
+// The document on screen is closed only once the new one has opened, so a damaged or
+// password-protected file never costs the reader their place.
+async function openPdfFromArrayBuffer(arrayBuffer, { title, host, sourceUrl = '' }) {
+  const loadToken = ++state.docLoadToken;
+  const nextTitle = title || 'PDF Document';
 
   showStage('loading');
   dom.loadingTitle.textContent = '正在解析 PDF 文件...';
-  dom.loadingSub.textContent = state.docTitle;
+  dom.loadingSub.textContent = nextTitle;
 
   try {
     const bytes = new Uint8Array(arrayBuffer);
     if (!hasPdfMagicHeader(bytes)) {
-      throw new Error('所載入的內容並非有效的 PDF 檔案（可能需要登入權限）。');
+      const notPdf = new Error('Missing PDF header');
+      notPdf.name = 'NotPdfError';
+      throw notPdf;
     }
 
     const loadingTask = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
-    const pdfDoc = await loadingTask.promise;
+    state.loadingTask = loadingTask;
+    loadingTask.onPassword = (updatePassword, reason) => {
+      if (loadToken !== state.docLoadToken) return;
+      showPasswordPrompt(nextTitle, updatePassword, reason === pdfjsLib.PasswordResponses.INCORRECT_PASSWORD);
+    };
+    let pdfDoc;
+    try {
+      pdfDoc = await loadingTask.promise;
+    } finally {
+      if (state.loadingTask === loadingTask) {
+        state.loadingTask = null;
+        state.submitPassword = null;
+      }
+    }
+    if (loadToken === state.docLoadToken) await closeCurrentDocument();
     if (loadToken !== state.docLoadToken) {
       pdfDoc.destroy().catch(() => {});
       return;
     }
+
+    state.docTitle = nextTitle;
+    state.docHost = host || 'local-pdf';
+    state.sourceUrl = sourceUrl;
+    dom.docTitle.textContent = nextTitle;
+    dom.docTitle.title = nextTitle;
+    document.title = `${nextTitle} · NativeRead PDF`;
 
     state.pdfDoc = pdfDoc;
     state.numPages = pdfDoc.numPages;
@@ -1497,8 +1762,8 @@ async function openPdfFromArrayBuffer(arrayBuffer, { title, host, sourceUrl = ''
     if (loadToken !== state.docLoadToken) return;
     console.error('[NativeRead PDF] Failed to open PDF:', err);
     showError(
-      '無法解析此 PDF 文件',
-      err?.message || 'PDF 檔案可能已損毀、受密碼保護，或需要網站登入權限。',
+      '無法開啟這份 PDF',
+      describeOpenError(err),
       Boolean(sourceUrl)
     );
   }
@@ -1512,8 +1777,28 @@ function showError(title, detail, canRetryUrl, { canOpenSource = false } = {}) {
   if (dom.openSourceUrlBtn) {
     dom.openSourceUrlBtn.hidden = !(canOpenSource && /^https?:\/\//i.test(state.sourceUrl || ''));
   }
+  dom.backToDocBtn.hidden = !state.pdfDoc;
   dom.pageIndicator.hidden = true;
   updateStatusBadge();
+}
+
+function returnToDocument() {
+  if (!state.pdfDoc) return;
+  showStage('pages');
+  updatePageIndicator(state.currentPage);
+  restoreReadingAnchor(state.readingAnchor);
+  updateStatusBadge();
+}
+
+function cancelPasswordPrompt() {
+  const canRetryUrl = /^https?:\/\//i.test(state.sourceUrl || '');
+  state.docLoadToken += 1;
+  abortActiveFetch();
+  if (state.pdfDoc) {
+    returnToDocument();
+    return;
+  }
+  showError('這份 PDF 需要密碼', '還沒有輸入密碼，因此無法開啟。', canRetryUrl);
 }
 
 function abortActiveFetch() {
@@ -1529,6 +1814,13 @@ function abortActiveFetch() {
     } catch (_) {}
     state.activePdfFetchPort = null;
   }
+  if (state.loadingTask) {
+    const task = state.loadingTask;
+    state.loadingTask = null;
+    task.destroy().catch(() => {});
+  }
+  state.submitPassword = null;
+  dom.passwordInput.value = '';
 }
 
 const MAX_REMOTE_PDF_BYTES = 100 * 1024 * 1024;
@@ -1664,7 +1956,32 @@ function fetchPdfViaPort(type, payload, signal, onProgress = null) {
   });
 }
 
-async function fetchDirectRemotePdf(url, signal) {
+// Returns null once the body exceeds the size limit
+async function readBodyWithProgress(resp, expectedBytes, onProgress) {
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    loaded += value.byteLength;
+    if (loaded > MAX_REMOTE_PDF_BYTES) {
+      reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+    onProgress?.(loaded, expectedBytes);
+  }
+  const bytes = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+async function fetchDirectRemotePdf(url, signal, onProgress = null) {
   const attempts = ['include', 'omit'];
   let lastResult = { ok: false, status: 0, isHtml: false, tooLarge: false, error: '' };
   for (const creds of attempts) {
@@ -1701,20 +2018,19 @@ async function fetchDirectRemotePdf(url, signal) {
           status: resp.status,
           isHtml: false,
           tooLarge: true,
-          error: 'PDF 檔案超過 100 MB 上限，請下載後拆分再載入。'
+          error: 'PDF 檔案超過 100 MB 上限，請下載後拆分再載入'
         };
       }
-      const buffer = await resp.arrayBuffer();
-      if (buffer.byteLength > MAX_REMOTE_PDF_BYTES) {
+      const u8 = await readBodyWithProgress(resp, contentLen, onProgress);
+      if (!u8) {
         return {
           ok: false,
           status: resp.status,
           isHtml: false,
           tooLarge: true,
-          error: 'PDF 檔案超過 100 MB 上限，請下載後拆分再載入。'
+          error: 'PDF 檔案超過 100 MB 上限，請下載後拆分再載入'
         };
       }
-      const u8 = new Uint8Array(buffer);
       if (!hasPdfMagicHeader(u8)) {
         lastResult = {
           ok: false,
@@ -1722,11 +2038,11 @@ async function fetchDirectRemotePdf(url, signal) {
           isHtml: true,
           tooLarge: false,
           finalUrl: resp.url || url,
-          error: '網站回傳非 PDF 內容（可能需要登入或驗證）。'
+          error: '網站回傳非 PDF 內容（可能需要登入或驗證）'
         };
         continue;
       }
-      return { ok: true, buffer, finalUrl: resp.url || url };
+      return { ok: true, buffer: u8.buffer, finalUrl: resp.url || url };
     } catch (err) {
       if (signal?.aborted) {
         return { ok: false, aborted: true, status: 0, isHtml: false, tooLarge: false, error: 'AbortError' };
@@ -1759,7 +2075,7 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
 
   const isFileUrl = parsed.protocol === 'file:';
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && !isFileUrl) {
-    showError('不支援的連結協定', '僅支援 http(s):// 連結，或請改用「開啟本機 PDF 檔案」。', false);
+    showError('不支援的連結協定', '只能開啟 http 或 https 網址。本機檔案請按「選擇檔案」。', false);
     return;
   }
 
@@ -1767,7 +2083,33 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
   const loadToken = ++state.docLoadToken;
   const controller = new AbortController();
   state.activeFetchController = controller;
-  const fetchTimer = setTimeout(() => controller.abort(), 50000);
+  let markActivity = () => {};
+  // Runs one download attempt and stops it when no data has arrived for a while
+  const runAttempt = async (start) => {
+    const attempt = new AbortController();
+    const forwardAbort = () => attempt.abort();
+    controller.signal.addEventListener('abort', forwardAbort, { once: true });
+    let timedOut = false;
+    let idleTimer = null;
+    markActivity = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        attempt.abort();
+      }, PDF_FETCH_IDLE_TIMEOUT_MS);
+    };
+    markActivity();
+    try {
+      const res = await start(attempt.signal);
+      return res?.ok ? res : { ...res, timedOut };
+    } finally {
+      clearTimeout(idleTimer);
+      markActivity = () => {};
+      controller.signal.removeEventListener('abort', forwardAbort);
+    }
+  };
+  const isSuperseded = () => loadToken !== state.docLoadToken || controller.signal.aborted;
+  const TIMEOUT_MESSAGE = '下載逾時，太久沒有收到資料';
 
   const resolvedTabId = Number.isInteger(sourceTabId)
     ? sourceTabId
@@ -1781,19 +2123,20 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
 
   try {
     if (isFileUrl) {
-      let response;
-      try {
-        response = await fetch(urlString, { credentials: 'include', signal: controller.signal });
-      } catch (innerErr) {
-        if (controller.signal.aborted) throw innerErr;
-        response = await fetch(urlString, { credentials: 'omit', signal: controller.signal });
-      }
-      if (loadToken !== state.docLoadToken) return;
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} ${response.statusText || ''}`.trim());
-      }
-      const buffer = await response.arrayBuffer();
-      if (loadToken !== state.docLoadToken) return;
+      const { buffer } = await runAttempt(async (signal) => {
+        let response;
+        try {
+          response = await fetch(urlString, { credentials: 'include', signal });
+        } catch (innerErr) {
+          if (signal.aborted) throw innerErr;
+          response = await fetch(urlString, { credentials: 'omit', signal });
+        }
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} ${response.statusText || ''}`.trim());
+        }
+        return { ok: true, buffer: await response.arrayBuffer() };
+      });
+      if (isSuperseded()) return;
       await openPdfFromArrayBuffer(buffer, {
         title: deriveFilenameFromUrl(urlString),
         host: 'local-pdf',
@@ -1803,19 +2146,22 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
     }
 
     const updateProgress = (loaded, total) => {
+      markActivity();
       if (loadToken !== state.docLoadToken || total <= 0) return;
       const pct = Math.min(100, Math.round((loaded / total) * 100));
       dom.loadingTitle.textContent = `正在載入 PDF (${pct}%)...`;
     };
 
     // Tier 1: Same-origin tab/frame bridge fetch (uses active Chrome cache, Referer, Sec-Fetch-Site, cookies)
-    const tier1 = await fetchPdfViaPort(
+    const tier1 = await runAttempt((signal) => fetchPdfViaPort(
       'FETCH_PDF_FROM_TAB',
       { url: urlString, ...(resolvedTabId !== null ? { tabId: resolvedTabId } : {}) },
-      controller.signal,
+      signal,
       updateProgress
-    );
-    if (loadToken !== state.docLoadToken || controller.signal.aborted || tier1?.aborted) return;
+    ));
+    // The tab bridge reports nothing until its download is complete, so a timeout here may be a
+    // healthy slow download: carry on with tier 2, which does see every chunk.
+    if (isSuperseded() || (tier1.aborted && !tier1.timedOut)) return;
 
     if (tier1?.ok && tier1.buffer) {
       const finalUrl = tier1.finalUrl || urlString;
@@ -1828,12 +2174,14 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
       return;
     }
     if (tier1?.tooLarge) {
-      throw new Error('PDF 檔案超過 100 MB 上限，請下載後拆分再載入。');
+      throw new Error('PDF 檔案超過 100 MB 上限，請下載後拆分再載入');
     }
 
     // Tier 2: Direct extension fetch with credentials fallback
-    const tier2 = await fetchDirectRemotePdf(urlString, controller.signal);
-    if (loadToken !== state.docLoadToken || controller.signal.aborted || tier2?.aborted) return;
+    const tier2 = await runAttempt((signal) => fetchDirectRemotePdf(urlString, signal, updateProgress));
+    if (isSuperseded()) return;
+    if (tier2.timedOut) throw new Error(TIMEOUT_MESSAGE);
+    if (tier2.aborted) return;
 
     if (tier2?.ok && tier2.buffer) {
       const finalUrl = tier2.finalUrl || urlString;
@@ -1846,7 +2194,7 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
       return;
     }
     if (tier2?.tooLarge) {
-      throw new Error(tier2.error || 'PDF 檔案超過 100 MB 上限，請下載後拆分再載入。');
+      throw new Error(tier2.error || 'PDF 檔案超過 100 MB 上限，請下載後拆分再載入');
     }
 
     const needBgTab =
@@ -1861,13 +2209,15 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
     if (needBgTab) {
       // Tier 3: Temporary background tab navigation using full browser session (no bypass of HTML/login walls)
       dom.loadingTitle.textContent = '正在透過瀏覽器工作階段載入 PDF...';
-      const tier3 = await fetchPdfViaPort(
+      const tier3 = await runAttempt((signal) => fetchPdfViaPort(
         'FETCH_PDF_VIA_BG_TAB',
         { url: urlString },
-        controller.signal,
+        signal,
         updateProgress
-      );
-      if (loadToken !== state.docLoadToken || controller.signal.aborted || tier3?.aborted) return;
+      ));
+      if (isSuperseded()) return;
+      if (tier3.timedOut) throw new Error(TIMEOUT_MESSAGE);
+      if (tier3.aborted) return;
 
       if (tier3?.ok && tier3.buffer) {
         const finalUrl = tier3.finalUrl || urlString;
@@ -1880,9 +2230,6 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
         return;
       }
 
-      if (tier3?.finalUrl && /^https?:\/\//i.test(tier3.finalUrl)) {
-        state.sourceUrl = tier3.finalUrl;
-      }
       const errStatus =
         tier2.status === 401 || tier2.status === 403
           ? tier2.status
@@ -1892,7 +2239,7 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
       const statusHint = errStatus ? `（HTTP ${errStatus}）` : '';
       showError(
         '需要於原網頁開啟或驗證此 PDF',
-        `此網站需要登入或瀏覽器驗證${statusHint}。請點擊下方「前往原網頁開啟／登入」，待畫面顯示 PDF 後按 Alt+T 或回來點「重試載入」即可直接翻譯，無需下載；或改用「開啟本機 PDF 檔案」。`,
+        `此網站需要登入或瀏覽器驗證${statusHint}。請按「前往原網頁」登入，看到 PDF 後回到這裡按「重試」；也可以自行下載後按「選擇檔案」。`,
         true,
         { canOpenSource: true }
       );
@@ -1906,19 +2253,18 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
       const fileName = deriveFilenameFromUrl(urlString);
       showError(
         '請直接選擇本機 PDF 檔案',
-        `無法直接讀取本機路徑（${fileName}）。請點擊下方「開啟本機 PDF 檔案」、拖曳檔案至此視窗，或於擴充功能設定啟用「允許存取檔案網址」。`,
+        `無法直接讀取本機路徑（${fileName}）。請按「選擇檔案」、把檔案拖進這個視窗，或在擴充功能設定啟用「允許存取檔案網址」。`,
         false
       );
       return;
     }
     showError(
       '無法從網址載入 PDF',
-      `${err?.message || '網路或存取限制'}。請點「重試載入」、「前往原網頁開啟／登入」，或改用「開啟本機 PDF 檔案」。`,
+      `${err?.message || '網路或存取限制'}。請按「重試」或「前往原網頁」，也可以下載後按「選擇檔案」。`,
       true,
       { canOpenSource: true }
     );
   } finally {
-    clearTimeout(fetchTimer);
     if (state.activeFetchController === controller) {
       state.activeFetchController = null;
     }
@@ -1929,12 +2275,18 @@ async function loadPdfFromFile(file) {
   if (!file) return;
   const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
   if (!isPdf) {
+    // Keep whatever is already open or opening on screen
+    if (dom.emptyState.hidden && dom.errorState.hidden) {
+      showNotice(`「${file.name}」不是 PDF，請選擇 .pdf 檔案。`);
+      return;
+    }
     showError('不支援的檔案格式', `「${file.name}」不是 PDF 檔案，請選擇 .pdf 文件。`, false);
     return;
   }
 
   abortActiveFetch();
   const loadToken = ++state.docLoadToken;
+  state.sourceUrl = '';
   showStage('loading');
   dom.loadingTitle.textContent = '正在讀取本機 PDF...';
   dom.loadingSub.textContent = file.name;
@@ -1992,6 +2344,7 @@ async function handleTargetLanguageChange(newLang, { persist = true } = {}) {
   updateStatusBadge();
 
   // Immediately re-translate visible/near-viewport pages (reusing rendered canvases!)
+  if (dom.pagesContainer.hidden) return;
   const vh = window.innerHeight || 800;
   for (const pageRec of state.pages.values()) {
     const rect = pageRec.rowEl.getBoundingClientRect();
@@ -2009,13 +2362,12 @@ function applyZoom(nextZoom) {
   state.zoom = clamped;
   updateZoomUI();
   closeComparePopover();
-  refreshPageShellsForCurrentScale();
+  refreshPageShellsForCurrentScale(captureReadingAnchor());
 }
 
-function refreshPageShellsForCurrentScale() {
+function refreshPageShellsForCurrentScale(anchor) {
   if (!state.pdfDoc) return;
 
-  const vh = window.innerHeight || 800;
   for (const pageRec of state.pages.values()) {
     const baseW = pageRec.baseWidth || state.defaultPageWidth || 612;
     const baseH = pageRec.baseHeight || state.defaultPageHeight || 792;
@@ -2024,16 +2376,21 @@ function refreshPageShellsForCurrentScale() {
 
     pageRec.sheetEl.style.width = `${Math.round(baseW * nextScale)}px`;
     pageRec.sheetEl.style.height = `${Math.round(baseH * nextScale)}px`;
+  }
 
+  // Every row must have its new height, and the reader must be back in place,
+  // before it is known which pages are near the viewport.
+  restoreReadingAnchor(anchor);
+
+  const vh = window.innerHeight || 800;
+  const onScreen = !dom.pagesContainer.hidden;
+  for (const pageRec of state.pages.values()) {
     const rect = pageRec.rowEl.getBoundingClientRect();
-    const nearViewport = pageRec.isVisible || (rect.bottom >= -500 && rect.top <= vh + 500);
+    const nearViewport = onScreen && (pageRec.isVisible || (rect.bottom >= -500 && rect.top <= vh + 500));
     if (nearViewport) {
       renderAndTranslatePage(pageRec.pageNum, { forceCanvas: true });
     } else {
-      cancelPageRender(pageRec);
-      pageRec.rendered = false;
-      pageRec.renderedScale = 0;
-      pageRec.loaderEl.hidden = false;
+      releasePageCanvas(pageRec);
     }
   }
   scheduleSyncCurrentPage();
@@ -2060,17 +2417,22 @@ function bindEvents() {
   window.addEventListener('resize', () => {
     if (!state.pdfDoc) return;
     if (Math.abs(window.innerWidth - lastWindowWidth) < 16) return;
+    // The page reflows before the timer below runs: hold on to the position from before the resize
+    state.readingAnchorLocked = true;
     if (resizeTimer) clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       lastWindowWidth = window.innerWidth;
+      const anchor = state.readingAnchor;
+      state.readingAnchorLocked = false;
       if (!state.pdfDoc) return;
       const baseWidth = Math.max(120, state.defaultPageWidth || 612);
       const nextBaseFitScale = computePageBaseFitScale(baseWidth, state.mode);
       if (Math.abs(nextBaseFitScale - state.baseFitScale) > 0.015) {
         state.baseFitScale = nextBaseFitScale;
         closeComparePopover();
-        refreshPageShellsForCurrentScale();
+        refreshPageShellsForCurrentScale(anchor);
       } else {
+        restoreReadingAnchor(anchor);
         scheduleSyncCurrentPage();
       }
     }, 220);
@@ -2095,7 +2457,17 @@ function bindEvents() {
     const prev = state.settings;
     const hadError = Boolean(state.lastError);
     const switched = switchActiveProviderSettings(prev || {}, val);
-    const saved = await saveSettings(switched);
+    // Set before saving, so the storage listener sees no difference and pages are sent only once
+    state.settings = switched;
+    let saved;
+    try {
+      saved = await saveSettings(switched);
+    } catch (_) {
+      if (state.settings === switched) state.settings = prev;
+      renderProviderSelect(state.settings);
+      showNotice('無法切換服務商，請再試一次。');
+      return;
+    }
     state.settings = saved;
     state.pendingVisibilitySync = false;
     renderProviderSelect(saved);
@@ -2122,6 +2494,23 @@ function bindEvents() {
   dom.openFileBtn.addEventListener('click', triggerFilePicker);
   dom.emptyOpenBtn.addEventListener('click', triggerFilePicker);
   dom.errorOpenFileBtn.addEventListener('click', triggerFilePicker);
+
+  dom.backToDocBtn.addEventListener('click', returnToDocument);
+
+  dom.passwordForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const password = dom.passwordInput.value;
+    const submit = state.submitPassword;
+    if (!password || !submit) {
+      dom.passwordInput.focus();
+      return;
+    }
+    state.submitPassword = null;
+    dom.passwordInput.value = '';
+    showStage('loading');
+    submit(password);
+  });
+  dom.passwordCancelBtn.addEventListener('click', cancelPasswordPrompt);
 
   dom.fileInput.addEventListener('change', () => {
     const file = dom.fileInput.files?.[0];
@@ -2164,12 +2553,16 @@ function bindEvents() {
       state.lastErrorRetryable = false;
       state.fallbackNotice = '';
       state.appliedSettings = snapshotPdfRenderSettings(state.settings);
-      updateStatusBadge();
       for (const pageRec of state.pages.values()) {
+        const unfinished = countUnfinishedParagraphs(pageRec) > 0;
+        if (unfinished) pageRec.translatedEpoch = -1;
         if (pageRec.isVisible && pageRec.translatedEpoch !== state.translationEpoch) {
           renderAndTranslatePage(pageRec.pageNum, { forceCanvas: false });
+        } else if (unfinished) {
+          translatePageParagraphs(pageRec, state.translationEpoch);
         }
       }
+      updateStatusBadge();
       return;
     }
     openOptions();
@@ -2179,15 +2572,17 @@ function bindEvents() {
   dom.compareCloseBtn.addEventListener('click', closeComparePopover);
   dom.comparePopover.addEventListener('click', (e) => e.stopPropagation());
 
+  const copyLabels = new Map([dom.copyOrigBtn, dom.copyTransBtn].map((btn) => [btn, btn.textContent]));
+  const copyTimers = new Map();
   const copyWithFeedback = async (btn, text) => {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      const prev = btn.textContent;
       btn.textContent = '已複製';
-      setTimeout(() => {
-        btn.textContent = prev;
-      }, 1200);
+      clearTimeout(copyTimers.get(btn));
+      copyTimers.set(btn, setTimeout(() => {
+        btn.textContent = copyLabels.get(btn);
+      }, 1200));
     } catch (_) {}
   };
 
@@ -2211,19 +2606,17 @@ function bindEvents() {
       closeComparePopover();
       return;
     }
+    // Leave browser shortcuts such as Ctrl/Cmd+2 alone
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
     if (e.key === '1') setMode('overlay');
     else if (e.key === '2') setMode('split');
     else if (e.key === '3') setMode('original');
-    else if (e.key === '+' || e.key === '=') {
-      if (!e.metaKey && !e.ctrlKey) stepZoom(1);
-    } else if (e.key === '-') {
-      if (!e.metaKey && !e.ctrlKey) stepZoom(-1);
-    } else if (e.key === '0') {
-      if (!e.metaKey && !e.ctrlKey) applyZoom(1.0);
-    }
+    else if (e.key === '+' || e.key === '=') stepZoom(1);
+    else if (e.key === '-') stepZoom(-1);
+    else if (e.key === '0') applyZoom(1.0);
   });
 
   // Global drag-and-drop for local PDF files
@@ -2256,15 +2649,15 @@ function bindEvents() {
     e.preventDefault();
     state.dragDepth = 0;
     dom.dragOverlay.hidden = true;
-    const file = Array.from(e.dataTransfer.files || []).find(
-      (f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name)
-    );
+    const files = Array.from(e.dataTransfer.files || []);
+    const file = files.find((f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) || files[0];
     if (file) {
       loadPdfFromFile(file);
     }
   });
 
   window.addEventListener('pagehide', () => {
+    state.docLoadToken += 1;
     abortActiveFetch();
     cancelAllActiveStreams();
     disconnectObservers();
@@ -2375,7 +2768,7 @@ async function init() {
     const fileName = params.get('name') || 'local.pdf';
     showError(
       '請選擇本機 PDF 檔案',
-      `瀏覽器目前未開啟「允許存取檔案網址」權限（${fileName}）。請點擊下方「開啟本機 PDF 檔案」、拖曳檔案至此視窗，或至擴充功能管理頁開啟該權限。`,
+      `瀏覽器目前未開啟「允許存取檔案網址」權限（${fileName}）。請按「選擇檔案」、把檔案拖進這個視窗，或到擴充功能管理頁開啟這項權限。`,
       false
     );
   } else {

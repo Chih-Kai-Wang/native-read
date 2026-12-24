@@ -25,6 +25,9 @@ const {
   extractAnthropicText,
   extractAnthropicStreamDelta,
   isLocalEndpoint,
+  allowsEmptyApiKey,
+  describeLocalForbidden,
+  normalizeProviderProfiles,
   resolveFallbackSettings,
   formatApiError
 } = globalThis.KCTConfig;
@@ -629,8 +632,18 @@ function computeOverloadBackoffMs(status, attempt, safeBody, response, pacingKey
   return 900 * attempt + Math.floor(Math.random() * 300);
 }
 
-function buildHttpFailureError(status, safeErrBody, apiKey = '') {
-  const cleanBody = redactApiKey(safeErrBody, apiKey);
+function buildHttpFailureError(status, safeErrBody, settings) {
+  const cleanBody = redactApiKey(safeErrBody, settings?.apiKey);
+  const localForbidden = status === 403 ? describeLocalForbidden(settings) : '';
+  if (localForbidden) {
+    const err = new Error(localForbidden);
+    err.httpStatus = status;
+    err.errorCode = 'LOCAL_FORBIDDEN';
+    err.rawError = cleanBody.slice(0, 240);
+    err.noRetry = true;
+    err.noSplit = true;
+    return err;
+  }
   const isOverload =
     status === 503 ||
     status === 529 ||
@@ -656,6 +669,83 @@ function buildHttpFailureError(status, safeErrBody, apiKey = '') {
   return httpErr;
 }
 
+// Some providers accept the request with HTTP 200 and report overload or rate limits inside the body.
+// Returns the equivalent HTTP status, or 0 for any other error.
+function inBandErrorStatus(apiErr) {
+  const tags = [apiErr?.type, apiErr?.code, apiErr?.status].map((v) => String(v ?? '').toLowerCase());
+  if (tags.includes('529') || tags.includes('overloaded_error')) return 529;
+  if (tags.some((t) => ['503', 'unavailable', 'overloaded', 'service_unavailable'].includes(t))) return 503;
+  if (tags.some((t) => ['429', 'rate_limit_error', 'rate_limit_exceeded', 'resource_exhausted', 'insufficient_quota'].includes(t))) {
+    return 429;
+  }
+  return 0;
+}
+
+function isInBandError(apiErr) {
+  return Boolean(apiErr?.message) || inBandErrorStatus(apiErr) > 0;
+}
+
+// Handles an in-band error like the matching HTTP status: returns how long to back off, or throws.
+function planInBandErrorRetry(apiErr, response, attempt, maxAttempts, settings, pacingKey) {
+  const status = inBandErrorStatus(apiErr);
+  const message = redactApiKey(apiErr?.message || 'AI 服務回報錯誤', settings.apiKey);
+  if (status === 429) {
+    const body = JSON.stringify(apiErr);
+    const rl = handleRateLimitResponse(body, response, attempt, maxAttempts, settings.apiKey, pacingKey);
+    if (!rl.shouldRetry) throw rl.error;
+    // The shared cooldown already delays the next request
+    return { status, waitMs: rl.waitMs, sleepMs: 0 };
+  }
+  if (status) {
+    if (attempt >= maxAttempts) throw buildHttpFailureError(status, message, settings);
+    const waitMs = computeOverloadBackoffMs(status, attempt, JSON.stringify(apiErr), response, pacingKey);
+    return { status, waitMs, sleepMs: waitMs };
+  }
+  const err = new Error(message);
+  err.noRetry = true;
+  err.noSplit = true;
+  throw err;
+}
+
+// Some OpenAI-compatible models put their reasoning in the answer as <think>…</think>.
+// `source` is the user's text: when it mentions the tag itself, an ambiguous tag is left alone.
+function stripLeadingThinking(text, source = '') {
+  const raw = String(text || '');
+  const sourceHasTag = /<\/?think>/i.test(source);
+  const close = raw.search(/<\/think>/i);
+  if (/^\s*<think>/i.test(raw)) {
+    if (sourceHasTag && /^\s*<think>/i.test(source)) return raw;
+    return close === -1 ? '' : raw.slice(close + '</think>'.length).trimStart();
+  }
+  // Some chat templates drop the opening tag
+  return close !== -1 && !sourceHasTag ? raw.slice(close + '</think>'.length).trimStart() : raw;
+}
+
+// Streaming counterpart: holds back a leading <think> block, whose tags may be split across chunks.
+function createLeadingThinkingFilter() {
+  const OPEN = '<think>';
+  const CLOSE = '</think>';
+  let state = 'probe';
+  let held = '';
+  return (chunk) => {
+    if (state === 'pass') return chunk;
+    held += chunk;
+    if (state === 'probe') {
+      const head = held.trimStart().toLowerCase();
+      if (head.length < OPEN.length && OPEN.startsWith(head)) return '';
+      if (!head.startsWith(OPEN)) {
+        state = 'pass';
+        return held;
+      }
+      state = 'think';
+    }
+    const close = held.toLowerCase().indexOf(CLOSE);
+    if (close === -1) return '';
+    state = 'pass';
+    return held.slice(close + CLOSE.length);
+  };
+}
+
 function isFallbackEligibleError(err) {
   if (!err || err.isExternalAbort) return false;
   const status = Number(err?.httpStatus || 0);
@@ -671,7 +761,8 @@ function isFallbackEligibleError(err) {
     'HTTP_402',
     'HTTP_403',
     'HTTP_404',
-    'HTTP_422'
+    'HTTP_422',
+    'LOCAL_FORBIDDEN'
   ].includes(code)) {
     return false;
   }
@@ -759,7 +850,18 @@ function buildOpenAIRequestBody(settings, endpoint, messages, { expectJson = fal
   return body;
 }
 
-async function callLLMChat(settings, messages, expectJson = true, externalSignal = null) {
+// The whole answer is generated before a non-streaming response arrives, so slow local or reasoning models
+// need far longer than a stream's first token.
+const NON_STREAM_TIMEOUT_MS = 100000;
+const INTERACTIVE_TIMEOUT_MS = 60000; // selection translation and the connection test
+
+async function callLLMChat(
+  settings,
+  messages,
+  expectJson = true,
+  externalSignal = null,
+  timeoutMs = NON_STREAM_TIMEOUT_MS
+) {
   assertModelConfigured(settings);
   const endpoint = resolveEndpoint(settings);
   if (!endpoint) {
@@ -769,7 +871,6 @@ async function callLLMChat(settings, messages, expectJson = true, externalSignal
   const pacingKey = getProviderPacingKey(settings);
   const maxAttempts = 4;
   const maxNetworkOr5xxAttempts = 4;
-  const maxTimeoutAttempts = 2;
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -791,7 +892,7 @@ async function callLLMChat(settings, messages, expectJson = true, externalSignal
     const timeoutId = setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, 25000);
+    }, timeoutMs);
 
     try {
       let response;
@@ -868,10 +969,16 @@ async function callLLMChat(settings, messages, expectJson = true, externalSignal
           sleepAfterAttemptMs = computeOverloadBackoffMs(status, attempt, safeErrBody, response, pacingKey);
           continue;
         }
-        throw buildHttpFailureError(status, safeErrBody || response.statusText, settings.apiKey);
+        throw buildHttpFailureError(status, safeErrBody || response.statusText, settings);
       }
 
       const data = await response.json();
+      if (inBandErrorStatus(data?.error)) {
+        sleepAfterAttemptMs = planInBandErrorRetry(
+          data.error, response, attempt, maxAttempts, settings, pacingKey
+        ).sleepMs;
+        continue;
+      }
       if (settings.protocol === 'gemini') {
         const candidate = data?.candidates?.[0];
         const parts = candidate?.content?.parts || [];
@@ -892,7 +999,8 @@ async function callLLMChat(settings, messages, expectJson = true, externalSignal
         }
         return text;
       } else {
-        const text = data?.choices?.[0]?.message?.content || '';
+        const source = messages.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+        const text = stripLeadingThinking(data?.choices?.[0]?.message?.content, source);
         if (!text) {
           const msg = data?.error?.message
             ? redactApiKey(data.error.message, settings.apiKey)
@@ -907,13 +1015,10 @@ async function callLLMChat(settings, messages, expectJson = true, externalSignal
       }
       lastError = err;
       if (err.name === 'AbortError' || timedOut) {
-        lastError = new Error('請求逾時 (25s)，請檢查網路或 API 服務狀態');
+        // Not resent: the provider may already have billed the generation
+        lastError = new Error(`請求逾時（${Math.round(timeoutMs / 1000)} 秒），請檢查網路或 API 服務狀態`);
         lastError.errorCode = 'TIMEOUT';
         lastError.noSplit = true;
-        if (attempt < maxTimeoutAttempts) {
-          sleepAfterAttemptMs = 700 * attempt;
-          continue;
-        }
         break;
       }
       if (lastError.noRetry) {
@@ -1241,6 +1346,12 @@ async function streamTranslateItems(settings, items, pageContext, onItem, extern
     };
     resetIdleTimeout();
 
+    const backOffInBand = (apiErr, response) => {
+      const plan = planInBandErrorRetry(apiErr, response, attempt, maxAttempts, settings, pacingKey);
+      sleepAfterAttemptMs = plan.sleepMs;
+      onProgress?.('backoff', { status: plan.status, attempt, waitMs: plan.waitMs });
+    };
+
     try {
       let response;
       const cleanKey = sanitizeApiKey(settings.apiKey);
@@ -1317,24 +1428,20 @@ async function streamTranslateItems(settings, items, pageContext, onItem, extern
           onProgress?.('backoff', { status, attempt, waitMs: sleepAfterAttemptMs });
           continue;
         }
-        throw buildHttpFailureError(status, safeErrBody || response.statusText, settings.apiKey);
+        throw buildHttpFailureError(status, safeErrBody || response.statusText, settings);
       }
 
       const contentType = String(response.headers.get('content-type') || '').toLowerCase();
       if (!response.body || (contentType.includes('application/json') && !contentType.includes('event-stream'))) {
         // Relay returned a non-SSE JSON payload (or Gemini chunk array); extract text and parse via scanner/JSON
         const data = await response.json();
-        const fullText = Array.isArray(data)
-          ? data.map((chunk) => extractStreamTextDelta(settings.protocol, chunk)).join('')
-          : extractStreamTextDelta(settings.protocol, data);
-        const apiErrMsg = Array.isArray(data)
-          ? data.find((chunk) => chunk?.error?.message)?.error?.message
-          : data?.error?.message;
-        if (!fullText && apiErrMsg) {
-          const errObj = new Error(redactApiKey(apiErrMsg, settings.apiKey));
-          errObj.noRetry = true;
-          errObj.noSplit = true;
-          throw errObj;
+        const chunks = Array.isArray(data) ? data : [data];
+        const rawText = chunks.map((chunk) => extractStreamTextDelta(settings.protocol, chunk)).join('');
+        const fullText = settings.protocol === 'openai' ? stripLeadingThinking(rawText, messages[1].content) : rawText;
+        const apiErr = chunks.find((chunk) => isInBandError(chunk?.error))?.error;
+        if (!fullText && apiErr) {
+          backOffInBand(apiErr, response);
+          continue;
         }
         const nonSseScanner = createIncrementalJsonScanner((obj) => {
           for (const entry of extractNdjsonEntriesFromObject(obj)) {
@@ -1358,7 +1465,8 @@ async function streamTranslateItems(settings, items, pageContext, onItem, extern
       const decoder = new TextDecoder('utf-8');
       let sseBuffer = '';
       let fullAccumulatedText = '';
-      let streamApiError = '';
+      let streamApiError = null;
+      const filterThinking = settings.protocol === 'openai' ? createLeadingThinkingFilter() : (text) => text;
 
       const jsonScanner = createIncrementalJsonScanner((obj) => {
         for (const entry of extractNdjsonEntriesFromObject(obj)) {
@@ -1380,10 +1488,10 @@ async function streamTranslateItems(settings, items, pageContext, onItem, extern
         } catch (_) {
           return;
         }
-        if (parsedChunk?.error?.message && !streamApiError) {
-          streamApiError = redactApiKey(parsedChunk.error.message, settings.apiKey);
+        if (!streamApiError && isInBandError(parsedChunk?.error)) {
+          streamApiError = parsedChunk.error;
         }
-        const deltaText = extractStreamTextDelta(settings.protocol, parsedChunk);
+        const deltaText = filterThinking(extractStreamTextDelta(settings.protocol, parsedChunk));
         if (deltaText) {
           fullAccumulatedText += deltaText;
           jsonScanner.feed(deltaText);
@@ -1421,10 +1529,8 @@ async function streamTranslateItems(settings, items, pageContext, onItem, extern
       jsonScanner.flush();
 
       if (emittedCount === 0 && streamApiError) {
-        const errObj = new Error(streamApiError);
-        errObj.noRetry = true;
-        errObj.noSplit = true;
-        throw errObj;
+        backOffInBand(streamApiError, response);
+        continue;
       }
 
       // Defensive recovery for any unemitted items across fenced/array/multi-object outputs
@@ -1683,7 +1789,7 @@ async function handleTranslateBatch(items, pageContext = null) {
   });
 
   const settings = await getSettings();
-  if (!sanitizeApiKey(settings.apiKey) && !isLocalEndpoint(settings.baseUrl)) {
+  if (!sanitizeApiKey(settings.apiKey) && !allowsEmptyApiKey(settings.providerId, settings.baseUrl)) {
     finishBatchEvent(bid, { stage: 'no_key' });
     return {
       ok: false,
@@ -1717,10 +1823,10 @@ async function handleTranslateBatch(items, pageContext = null) {
   recordBatchEvent(bid, { stage: 'calling_llm', uncached: uncached.length, cached: items.length - uncached.length });
   if (uncached.length > 0) {
     let fallbackUsed = null;
+    let activeSettings = settings;
     try {
       let translatedMap = null;
       let activeSig = sig;
-      let activeSettings = settings;
       let itemsToTranslate = uncached;
 
       try {
@@ -1784,7 +1890,7 @@ async function handleTranslateBatch(items, pageContext = null) {
 
 async function handleTranslateSingle(text, mode = 'selection', pageContext = null) {
   const settings = await getSettings();
-  if (!sanitizeApiKey(settings.apiKey) && !isLocalEndpoint(settings.baseUrl)) {
+  if (!sanitizeApiKey(settings.apiKey) && !allowsEmptyApiKey(settings.providerId, settings.baseUrl)) {
     return {
       ok: false,
       errorCode: 'NO_API_KEY',
@@ -1808,11 +1914,11 @@ async function handleTranslateSingle(text, mode = 'selection', pageContext = nul
   let zh;
   let fallbackUsed = null;
   try {
-    zh = await callLLMChat(settings, messages, false);
+    zh = await callLLMChat(settings, messages, false, null, INTERACTIVE_TIMEOUT_MS);
   } catch (err) {
     const fbSettings = isFallbackEligibleError(err) ? resolveFallbackSettings(settings) : null;
     if (!fbSettings) throw err;
-    zh = await callLLMChat(fbSettings, messages, false);
+    zh = await callLLMChat(fbSettings, messages, false, null, INTERACTIVE_TIMEOUT_MS);
     fallbackUsed = {
       providerId: fbSettings.providerId,
       label: PROVIDER_PRESETS[fbSettings.providerId]?.label || fbSettings.providerId,
@@ -1873,7 +1979,7 @@ async function handleListModels(settingsOverride) {
   }
 
   const allowEmptyPublicKey = Boolean(PROVIDER_PRESETS?.[merged.providerId]?.publicModelList);
-  if (!cleanKey && !allowEmptyPublicKey && !isLocalEndpoint(merged.baseUrl)) {
+  if (!cleanKey && !allowEmptyPublicKey && !allowsEmptyApiKey(merged.providerId, merged.baseUrl)) {
     return {
       ok: false,
       errorCode: 'MISSING_API_KEY',
@@ -1935,6 +2041,10 @@ async function handleListModels(settingsOverride) {
 
       if (!response.ok) {
         const status = response.status;
+        const localForbidden = status === 403 ? describeLocalForbidden(merged) : '';
+        if (localForbidden) {
+          return { ok: false, errorCode: 'LOCAL_FORBIDDEN', error: localForbidden };
+        }
         if (status === 401 || status === 403) {
           return {
             ok: false,
@@ -2000,7 +2110,7 @@ async function handleListModels(settingsOverride) {
 async function handleTestConnection(settingsOverride) {
   const saved = await getSettings();
   const merged = { ...saved, ...(settingsOverride || {}) };
-  if (!sanitizeApiKey(merged.apiKey) && !isLocalEndpoint(merged.baseUrl)) {
+  if (!sanitizeApiKey(merged.apiKey) && !allowsEmptyApiKey(merged.providerId, merged.baseUrl)) {
     return { ok: false, error: '請先填寫 API Key' };
   }
   if (!String(merged.model || '').trim()) {
@@ -2018,7 +2128,9 @@ async function handleTestConnection(settingsOverride) {
       },
       { role: 'user', content: 'Cross-validation helps prevent overfitting.' }
     ],
-    false
+    false,
+    null,
+    INTERACTIVE_TIMEOUT_MS
   );
   const latencyMs = Date.now() - start;
   return { ok: true, reply: String(reply || '').trim(), latencyMs };
@@ -2907,6 +3019,118 @@ function validateAndBuildSyncPatch(data) {
   return patch;
 }
 
+// ------------------------------------------------------------
+// Sync gate: anyone can link to the trusted page with a #nr_sync payload, and that page also stores what it
+// receives. A sync that would replace saved credentials therefore waits for the user's decision.
+// ------------------------------------------------------------
+const PENDING_SYNC_KEY = 'nr_pending_sync_v1'; // { patch, host, at }
+const DISMISSED_SYNC_KEY = 'nr_dismissed_sync_v1'; // hash of the last rejected connection, never the key itself
+
+function getUrlHost(url) {
+  try {
+    return new URL(url).host;
+  } catch (_) {
+    return '';
+  }
+}
+
+function isSameConnection(a, b) {
+  const url = (p) => String(p?.baseUrl || '').trim().replace(/\/+$/, '');
+  return Boolean(a && b) && url(a) === url(b) && sanitizeApiKey(a.apiKey) === sanitizeApiKey(b.apiKey);
+}
+
+// Lists the connections in `patch` the user has not approved: [{ providerId, baseUrl, apiKey }].
+// Empty means the patch may be imported directly.
+function findUnapprovedConnections(patch, current) {
+  if (!Object.prototype.hasOwnProperty.call(patch, 'apiKey')) return [];
+  const saved = normalizeProviderProfiles(current.providerProfiles, current);
+  if (Object.keys(saved).length === 0) return [];
+
+  const found = [];
+  const active = { providerId: patch.providerId, baseUrl: patch.baseUrl, apiKey: patch.apiKey };
+  // A keyless connection is guessable, so it may only repeat the current one, not switch to it
+  const activeApproved = isSameConnection(active, saved[active.providerId]) &&
+    (Boolean(patch.apiKey) || active.providerId === current.providerId);
+  if (!activeApproved) found.push(active);
+  // Only someone who already holds the saved key can prove the sync is the user's own
+  const provesOwnership = activeApproved && Boolean(patch.apiKey);
+  for (const [providerId, prof] of Object.entries(patch.providerProfiles || {})) {
+    const existing = saved[providerId];
+    if (isSameConnection(prof, existing)) continue;
+    if (existing ? (!prof.apiKey && existing.apiKey) : provesOwnership) continue; // kept on merge / simply added
+    found.push({ providerId, baseUrl: prof.baseUrl, apiKey: prof.apiKey });
+  }
+  return found;
+}
+
+function hashConnections(list) {
+  const parts = list.map((c) => JSON.stringify([c.providerId, c.baseUrl, c.apiKey]));
+  return hashText(Array.from(new Set(parts)).sort().join('|'));
+}
+
+// Returns 'imported' | 'pending' | 'rejected'. `respectDismissed` is for sources that offer the same
+// settings again on every page load.
+async function importSyncPatch(rawPatch, { respectDismissed = false } = {}) {
+  const current = await getSettings();
+  let patch = rawPatch;
+  if (Object.prototype.hasOwnProperty.call(rawPatch, 'apiKey')) {
+    // Pin what the payload left out, so a later confirmation cannot apply the key to another provider
+    patch = {
+      ...rawPatch,
+      providerId: rawPatch.providerId || current.providerId,
+      protocol: rawPatch.protocol || current.protocol,
+      baseUrl: rawPatch.baseUrl || current.baseUrl
+    };
+  }
+  const unapproved = findUnapprovedConnections(patch, current);
+  if (unapproved.length === 0) {
+    await saveSettings(patch, { mergeProfiles: true });
+    return 'imported';
+  }
+  if (!patch.apiKey && !allowsEmptyApiKey(patch.providerId, patch.baseUrl)) return 'rejected';
+
+  const digest = hashConnections(unapproved);
+  if (respectDismissed) {
+    const stored = await chrome.storage.local.get(DISMISSED_SYNC_KEY);
+    if (stored?.[DISMISSED_SYNC_KEY] === digest) return 'rejected';
+  }
+  // Name every unfamiliar host, not just the active one: a backup provider receives page text too
+  const hosts = new Set([getUrlHost(patch.baseUrl)]);
+  for (const c of unapproved) {
+    if (getUrlHost(c.baseUrl) !== getUrlHost(PROVIDER_PRESETS[c.providerId]?.baseUrl)) hosts.add(getUrlHost(c.baseUrl));
+  }
+  await chrome.storage.local.set({
+    [PENDING_SYNC_KEY]: { patch, host: Array.from(hosts).filter(Boolean).join('、'), at: Date.now() }
+  });
+  return 'pending';
+}
+
+async function readPendingSync() {
+  const stored = await chrome.storage.local.get(PENDING_SYNC_KEY);
+  const pending = stored?.[PENDING_SYNC_KEY];
+  return pending?.patch && typeof pending.patch === 'object' ? pending : null;
+}
+
+async function confirmPendingSync() {
+  const pending = await readPendingSync();
+  if (!pending) return { ok: false, error: '沒有等待確認的同步設定，請重新開啟同步連結' };
+  await saveSettings(pending.patch, { mergeProfiles: true });
+  await chrome.storage.local.remove(PENDING_SYNC_KEY);
+  await chrome.storage.local.remove(DISMISSED_SYNC_KEY);
+  return { ok: true };
+}
+
+async function dismissPendingSync() {
+  const pending = await readPendingSync();
+  if (pending) {
+    const digest = hashConnections(findUnapprovedConnections(pending.patch, await getSettings()));
+    await chrome.storage.local.set({ [DISMISSED_SYNC_KEY]: digest });
+  }
+  await chrome.storage.local.remove(PENDING_SYNC_KEY);
+  return { ok: true };
+}
+
+// Returns true when imported, 'pending' when it waits for confirmation, false otherwise.
 async function tryImportNrSyncFromUrl(urlStr) {
   const trusted = extractTrustedNrSyncToken(urlStr);
   if (!trusted) return false;
@@ -2915,8 +3139,8 @@ async function tryImportNrSyncFromUrl(urlStr) {
     const patch = validateAndBuildSyncPatch(data);
     if (!patch) return false;
     patch.syncedAt = Number(data?.syncedAt) || Date.now();
-    await saveSettings(patch);
-    return true;
+    const outcome = await importSyncPatch(patch);
+    return outcome === 'imported' || (outcome === 'pending' && 'pending');
   } catch (_) {
     return false;
   }
@@ -2947,7 +3171,7 @@ async function tryImportNrSyncRawInput(rawInput) {
       return false;
     }
     patch.syncedAt = Number(data?.syncedAt) || Date.now();
-    await saveSettings(patch);
+    await saveSettings(patch, { mergeProfiles: true });
     return true;
   } catch (_) {
     return false;
@@ -2985,8 +3209,7 @@ async function tryImportFromTrustedPwaTab(tabId, tabUrl) {
     const patch = validateAndBuildSyncPatch(parsed);
     if (!patch || !patch.apiKey) return false;
     patch.syncedAt = incomingTs || Date.now();
-    await saveSettings(patch);
-    return true;
+    return (await importSyncPatch(patch, { respectDismissed: true })) === 'imported';
   } catch (_) {
     return false;
   }
@@ -3101,7 +3324,7 @@ async function trySyncFromNativeHost() {
     const patch = validateAndBuildSyncPatch(parsed);
     if (!patch) return false;
     patch.syncedAt = incomingTs || Date.now();
-    await saveSettings(patch);
+    await saveSettings(patch, { mergeProfiles: true });
     return true;
   } catch (_) {
     return false;
@@ -3248,6 +3471,11 @@ chrome.runtime.onConnect.addListener((port) => {
 
       const controller = new AbortController();
       activeControllers.set(requestId, controller);
+      // Chrome stops the worker after 30 s without extension activity; waiting for a rate limit or a first
+      // token has none, so keep the port busy until this request ends.
+      const keepAliveTimer = setInterval(() => {
+        if (!safePost({ type: 'HEARTBEAT', requestId, stage: 'keepalive' })) clearInterval(keepAliveTimer);
+      }, 15000);
       const toPersist = [];
       let translatedCount = 0;
       let settings = null;
@@ -3255,7 +3483,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
       try {
         settings = await getSettings();
-        if (!sanitizeApiKey(settings.apiKey) && !isLocalEndpoint(settings.baseUrl)) {
+        if (!sanitizeApiKey(settings.apiKey) && !allowsEmptyApiKey(settings.providerId, settings.baseUrl)) {
           finishBatchEvent(bid, { stage: 'no_key' });
           safePost({
             type: 'ERROR',
@@ -3402,8 +3630,7 @@ chrome.runtime.onConnect.addListener((port) => {
           await runWithProvider(settings, uncached);
         } catch (primaryErr) {
           if (portDisconnected || controller.signal.aborted || primaryErr?.isExternalAbort) {
-            finishBatchEvent(bid, { stage: 'aborted' });
-            return;
+            throw primaryErr;
           }
           const fbSettings = isFallbackEligibleError(primaryErr) ? resolveFallbackSettings(settings) : null;
           if (!fbSettings) {
@@ -3457,7 +3684,7 @@ chrome.runtime.onConnect.addListener((port) => {
         });
       } catch (err) {
         if (toPersist.length > 0) {
-          CacheDB.putMany(toPersist).catch(() => {});
+          await CacheDB.putMany(toPersist).catch(() => {});
         }
         if (portDisconnected || controller.signal.aborted || err?.isExternalAbort) {
           finishBatchEvent(bid, { stage: 'aborted' });
@@ -3472,6 +3699,7 @@ chrome.runtime.onConnect.addListener((port) => {
           errorCode: err?.errorCode || (err?.httpStatus ? `HTTP_${err.httpStatus}` : 'STREAM_ERROR')
         });
       } finally {
+        clearInterval(keepAliveTimer);
         activeControllers.delete(requestId);
       }
     })();
@@ -3498,6 +3726,7 @@ async function findCandidatePdfFrame(targetUrl, preferredTabId = null) {
   const targetOrigin = parsedTarget.origin;
   const targetSite = getSiteKeyFromHost(parsedTarget.hostname);
   const inspectedTabIds = new Set();
+  const stripHash = (url) => String(url || '').split('#')[0];
 
   const inspectTab = async (tabId) => {
     if (typeof tabId !== 'number' || inspectedTabIds.has(tabId)) return null;
@@ -3511,12 +3740,13 @@ async function findCandidatePdfFrame(targetUrl, preferredTabId = null) {
     if (!tab?.url || !/^https?:\/\//i.test(tab.url)) return null;
 
     const frames = await probeTabFramesForPdf(tab.id);
-    const exactMatch = frames.find((f) => f.url === targetUrl) ||
-      frames.find((f) => f.isPdf && f.origin === targetOrigin);
+    const exactMatch = frames.find((f) => stripHash(f.url) === stripHash(targetUrl));
     if (exactMatch) {
       return { tabId: tab.id, frameId: exactMatch.frameId, url: exactMatch.url || targetUrl };
     }
-    const sameOriginFrame = frames.find((f) => f.origin === targetOrigin);
+    // A different document on the same site only lends its session for the fetch
+    const sameOriginFrame = frames.find((f) => f.isPdf && f.origin === targetOrigin) ||
+      frames.find((f) => f.origin === targetOrigin);
     if (sameOriginFrame) {
       return { tabId: tab.id, frameId: sameOriginFrame.frameId, url: targetUrl };
     }
@@ -4432,9 +4662,7 @@ function parseImageDataUrl(rawDataUrl) {
   if (sniffed === 'text/invalid') {
     throw makeVisionError('圖片資料內容無效', 'FETCH_FAILED');
   }
-  if (sniffed === 'image/svg+xml') {
-    mimeType = 'image/svg+xml';
-  }
+  if (sniffed) mimeType = sniffed;
   return { mimeType, rawBytes };
 }
 
@@ -4575,10 +4803,8 @@ async function prepareImagePayloadForVision(srcUrl, dataUrl) {
         }
         mimeType = sniffed;
       } else {
-        mimeType = ct === 'image/jpg' ? 'image/jpeg' : ct;
-        if (sniffed === 'image/svg+xml') {
-          mimeType = 'image/svg+xml';
-        }
+        // CDNs often mislabel images; providers check the bytes against the declared type
+        mimeType = sniffed || (ct === 'image/jpg' ? 'image/jpeg' : ct);
       }
     } catch (err) {
       if (err?.errorCode) throw err;
@@ -4947,6 +5173,11 @@ async function callVisionImageLLM(settings, systemPrompt, userPrompt, mimeType, 
         const rawErrText = preReadErrText !== null ? preReadErrText : await resp.text();
         const safeRawText = redactAllKeys(rawErrText, settings);
 
+        const localForbidden = resp.status === 403 ? describeLocalForbidden(settings) : '';
+        if (localForbidden) {
+          throw makeVisionError(localForbidden, 'LOCAL_FORBIDDEN', 403);
+        }
+
         if (resp.status === 429) {
           const isDailyOrZeroQuota = /PerDay|RequestsPerDay|GenerateRequestsPerDay|"quotaValue"\s*:\s*"0"|limit:\s*0/i.test(safeRawText);
           const retryDelayMs = parseRetryDelayMs(safeRawText, resp);
@@ -5018,7 +5249,7 @@ async function callVisionImageLLM(settings, systemPrompt, userPrompt, mimeType, 
       } else if (settings.protocol === 'anthropic') {
         outText = String(extractAnthropicText(data) || '').trim();
       } else {
-        outText = String(data?.choices?.[0]?.message?.content || '').trim();
+        outText = stripLeadingThinking(data?.choices?.[0]?.message?.content).trim();
       }
 
       if (!outText) {
@@ -5081,7 +5312,7 @@ function extractCachedVisionBlocks(cachedRaw) {
 async function handleTranslateImage(message) {
   const settings = await getSettings();
   const cleanKey = sanitizeApiKey(settings.apiKey);
-  if (!cleanKey && !isLocalEndpoint(settings.baseUrl)) {
+  if (!cleanKey && !allowsEmptyApiKey(settings.providerId, settings.baseUrl)) {
     return {
       ok: false,
       errorCode: 'NO_API_KEY',
@@ -5378,6 +5609,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
           }
           sendResponse({ ok: true, settings: await getSettings() });
+          break;
+        }
+        case 'GET_PENDING_SYNC':
+        case 'CONFIRM_PENDING_SYNC':
+        case 'DISMISS_PENDING_SYNC': {
+          if (!isExtensionSender(sender)) {
+            sendResponse({ ok: false, error: '拒絕未授權來源呼叫' });
+            break;
+          }
+          if (message.type === 'CONFIRM_PENDING_SYNC') {
+            sendResponse(await confirmPendingSync());
+          } else if (message.type === 'DISMISS_PENDING_SYNC') {
+            sendResponse(await dismissPendingSync());
+          } else {
+            const pending = await readPendingSync();
+            sendResponse({
+              ok: true,
+              pending: pending
+                ? { providerId: pending.patch.providerId, host: pending.host, model: pending.patch.model || '' }
+                : null
+            });
+          }
           break;
         }
         case 'GET_CACHE_STATS': {

@@ -19,6 +19,8 @@
 // @run-at       document-idle
 // ==/UserScript==
 
+((pageGlobal, globalThis) => {
+
 (() => {
   if (globalThis.KCTConfig) return;
 
@@ -585,6 +587,9 @@
     }
     if (/\/(v\d+|openai|compatible-mode\/v1|api\/paas\/v\d+|openai\/deployments\/[^/]+)$/i.test(pathname) || (isAzureOpenAIEndpoint(raw) && pathname && pathname !== '/')) {
       parsed.pathname = `${pathname}/chat/completions`;
+    } else if (!pathname && isAzureOpenAIEndpoint(raw)) {
+      // The Azure portal shows the bare resource URL without the API path
+      parsed.pathname = '/openai/v1/chat/completions';
     } else {
       parsed.pathname = `${pathname}/v1/chat/completions`;
     }
@@ -1083,6 +1088,33 @@
     return /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(String(baseUrl || '').trim());
   }
 
+  // Self-hosted servers (this machine or the local network) usually run without a key
+  function allowsEmptyApiKey(providerId, baseUrl) {
+    return ['custom', 'ollama', 'lmstudio'].includes(String(providerId || '').trim()) || isLocalEndpoint(baseUrl);
+  }
+
+  // A model server that answers 403 is rejecting the extension's origin, not a key.
+  // Returns '' when the 403 should keep its normal meaning.
+  function describeLocalForbidden(settings) {
+    const providerId = String(settings?.providerId || '').trim();
+    const baseUrl = String(settings?.baseUrl || '').trim();
+    let port = '';
+    try {
+      port = new URL(baseUrl).port;
+    } catch (_) {}
+    const prefix = '本機模型服務拒絕了擴充功能的請求。';
+    if (providerId === 'ollama' || port === '11434') {
+      return `${prefix}請將 OLLAMA_ORIGINS 設為 chrome-extension://*，再重新啟動 Ollama`;
+    }
+    if (providerId === 'lmstudio' || port === '1234') {
+      return `${prefix}請在 LM Studio 的伺服器設定開啟 CORS，再重新啟動伺服器`;
+    }
+    if (isLocalEndpoint(baseUrl) && !sanitizeApiKey(settings?.apiKey)) {
+      return `${prefix}請在該服務的設定中允許瀏覽器擴充功能連線`;
+    }
+    return '';
+  }
+
   const EXTENSIONLESS_PDF_HOSTS = new Set([
     'arxiv.org',
     'export.arxiv.org',
@@ -1283,7 +1315,29 @@
 
   let settingsSaveChain = Promise.resolve();
 
-  function saveSettings(partial) {
+  // Adds incoming profiles to the saved ones; a profile without a key never erases a saved key.
+  function mergeProviderProfiles(saved, incoming) {
+    const out = { ...(saved || {}) };
+    for (const [pid, prof] of Object.entries(incoming || {})) {
+      if (sanitizeApiKey(out[pid]?.apiKey) && !sanitizeApiKey(prof?.apiKey)) continue;
+      out[pid] = prof;
+    }
+    return out;
+  }
+
+  function connectionFingerprint(settings) {
+    const pick = (p) => [p?.protocol || '', p?.baseUrl || '', p?.apiKey || '', p?.model || ''];
+    const profiles = settings?.providerProfiles || {};
+    return JSON.stringify([
+      settings?.providerId || '',
+      pick(settings),
+      Object.keys(profiles).sort().map((pid) => [pid, pick(profiles[pid])])
+    ]);
+  }
+
+  // providerProfiles in `partial` replaces the saved set (the options page deletes profiles that way);
+  // sync imports pass mergeProfiles so providers saved only here survive.
+  function saveSettings(partial, { mergeProfiles = false } = {}) {
     const run = settingsSaveChain.then(async () => {
       const current = await getSettings();
       const hasExplicitProfiles =
@@ -1291,7 +1345,11 @@
         typeof partial.providerProfiles === 'object' &&
         partial.providerProfiles !== null &&
         !Array.isArray(partial.providerProfiles);
-      const baseProfiles = hasExplicitProfiles ? partial.providerProfiles : current.providerProfiles;
+      const baseProfiles = !hasExplicitProfiles
+        ? current.providerProfiles
+        : mergeProfiles
+          ? mergeProviderProfiles(current.providerProfiles, partial.providerProfiles)
+          : partial.providerProfiles;
       const next = {
         ...current,
         ...(partial && typeof partial === 'object' ? partial : {}),
@@ -1311,6 +1369,13 @@
         next.fallbackProviderId = '';
       }
       next.providerProfiles = normalizeProviderProfiles(next.providerProfiles, next);
+      // Stamp local connection edits so an older PWA copy cannot win. Callers may pass a whole settings
+      // object, so an unchanged syncedAt counts as "none given"; imports bring their own.
+      const carriesNewStamp =
+        partial?.syncedAt !== undefined && Number(partial.syncedAt || 0) !== Number(current.syncedAt || 0);
+      if (!carriesNewStamp && connectionFingerprint(next) !== connectionFingerprint(current)) {
+        next.syncedAt = Date.now();
+      }
       await chrome.storage.local.set({ [SETTINGS_KEY]: next });
       return next;
     });
@@ -1398,8 +1463,7 @@
     const rawUrl = profile.baseUrl !== undefined ? profile.baseUrl : (PROVIDER_PRESETS[providerId]?.baseUrl || '');
     const url = String(rawUrl || '').trim();
     const model = String(profile.model || '').trim();
-    if (isLocalEndpoint(url) && model) return true;
-    if (providerId === 'custom' && url && model) return true;
+    if (allowsEmptyApiKey(providerId, url) && url && model) return true;
     return false;
   }
 
@@ -1409,7 +1473,7 @@
     const url = String(rawUrl || '').trim();
     const model = String(profile?.model || PROVIDER_PRESETS[providerId]?.defaultModel || '').trim();
     const hasKey = Boolean(sanitizeApiKey(profile?.apiKey));
-    return Boolean(model) && (hasKey || isLocalEndpoint(url));
+    return Boolean(model) && (hasKey || allowsEmptyApiKey(providerId, url));
   }
 
   function listSavedProviders(settings) {
@@ -1479,7 +1543,7 @@
       const curUrl = String(cur.baseUrl ?? curPreset?.baseUrl ?? '').trim();
       const curModel = String(cur.model || '').trim();
       const isNonDefaultModel = Boolean(curModel && curModel !== (curPreset?.defaultModel || ''));
-      if (curKey || (isLocalEndpoint(curUrl) && curModel) || isNonDefaultModel || Object.prototype.hasOwnProperty.call(nextProfiles, curId)) {
+      if (curKey || (allowsEmptyApiKey(curId, curUrl) && curModel) || isNonDefaultModel || Object.prototype.hasOwnProperty.call(nextProfiles, curId)) {
         nextProfiles[curId] = {
           protocol: String(cur.protocol || curPreset?.protocol || 'openai').trim(),
           baseUrl: curUrl,
@@ -1581,6 +1645,17 @@
         rawMsg,
         retryable: false,
         suggestSwitch: false
+      };
+    }
+
+    // Checked before 401/403, and by text too, because some callers only pass the message on
+    if (code === 'LOCAL_FORBIDDEN' || /本機模型服務拒絕了/.test(rawMsg)) {
+      return {
+        shortMsg: '本機模型拒絕連線',
+        detailMsg: rawMsg || '本機模型服務拒絕了擴充功能的請求，請檢查該服務的連線設定',
+        rawMsg,
+        retryable: false,
+        suggestSwitch: true
       };
     }
 
@@ -1720,6 +1795,8 @@
     extractAnthropicText,
     extractAnthropicStreamDelta,
     isLocalEndpoint,
+    allowsEmptyApiKey,
+    describeLocalForbidden,
     sanitizeApiKey,
     validateApiKey,
     normalizeProviderProfiles,
@@ -1786,6 +1863,24 @@
     '.jp-InternalAnchorLink',
     '[contenteditable]:not([contenteditable="false"])'
   ].join(', ');
+
+  const NO_TRANSLATE_HINTS = ['[translate="no"]', '.notranslate'];
+
+  // SPAs put translate="no" / .notranslate on <html> or <body> to stop the browser's automatic
+  // translation. The reader asked for this translation, so there (and only there) the hint is ignored.
+  function matchesSkipRule(el, selector) {
+    if (!el.matches(selector)) return false;
+    if (el !== document.documentElement && el !== document.body) return true;
+    return el.matches(selector.split(', ').filter((part) => !NO_TRANSLATE_HINTS.includes(part)).join(', '));
+  }
+
+  function isInsideSkippedAncestor(el) {
+    let hit = el.closest(SKIP_ANCESTOR_SELECTOR);
+    while (hit && !matchesSkipRule(hit, SKIP_ANCESTOR_SELECTOR)) {
+      hit = hit.parentElement ? hit.parentElement.closest(SKIP_ANCESTOR_SELECTOR) : null;
+    }
+    return Boolean(hit);
+  }
 
   const NAV_EXCLUDE_SELECTOR = [
     'nav',
@@ -1875,8 +1970,50 @@
     return true;
   }
 
+  // Blocks with text that were display:none / hidden during the last scan (tab panels, accordions).
+  const MAX_HIDDEN_SKIPPED = 300;
+  const hiddenSkipped = new Set();
+
+  function noteHiddenBlock(el) {
+    if (hiddenSkipped.size < MAX_HIDDEN_SKIPPED && LETTER_RE.test(el.textContent || '')) hiddenSkipped.add(el);
+  }
+
+  function resetHiddenSkipped() {
+    hiddenSkipped.clear();
+  }
+
+  function hasRevealedContent() {
+    for (const el of hiddenSkipped) {
+      if (el.isConnected && isElementVisible(el) && el.getClientRects().length > 0) return true;
+    }
+    return false;
+  }
+
+  const CONTENT_CONTAINER_SELECTOR = 'article, main, [role="main"], .markdown-body, .prose, .sl-markdown-content, .rst-content, .md-content, .vp-doc, .theme-doc-markdown, .post-content, .article-content, .entry-content';
+  const CHROME_ASIDE_ROLE_RE = /^(?:navigation|complementary|banner|contentinfo|tablist)$/;
+  const CHROME_ASIDE_NAME_RE = /side-?bar|side-?nav|toc\b|table-of-contents|related|recommend|promo|advert|sponsor|newsletter|subscribe|menu|\bads?\b/i;
+
+  // <aside class="note"> inside an article is a callout (Note, Caution), not page chrome.
+  function isContentAside(el) {
+    if (el.tagName !== 'ASIDE' || CHROME_ASIDE_ROLE_RE.test(el.getAttribute('role') || '')) return false;
+    if (CHROME_ASIDE_NAME_RE.test(`${el.getAttribute('class') || ''} ${el.id || ''}`)) return false;
+    if (!el.parentElement?.closest(CONTENT_CONTAINER_SELECTOR) || el.querySelector('nav, [role="navigation"]')) return false;
+    return plainLinkRatio(el) <= 0.5;
+  }
+
+  function plainLinkRatio(el) {
+    const lengthOf = (node) => String(node.textContent || '').replace(/\s+/g, ' ').trim().length;
+    let linkLen = 0;
+    for (const a of el.querySelectorAll('a')) linkLen += lengthOf(a);
+    return linkLen / Math.max(1, lengthOf(el));
+  }
+
   function isInsideExcludedChrome(el) {
-    if (el.closest(NAV_EXCLUDE_SELECTOR)) return true;
+    let chrome = el.closest(NAV_EXCLUDE_SELECTOR);
+    while (chrome && isContentAside(chrome)) {
+      chrome = chrome.parentElement ? chrome.parentElement.closest(NAV_EXCLUDE_SELECTOR) : null;
+    }
+    if (chrome) return true;
     const hdr = el.closest('header');
     if (hdr) {
       // Allow <article><header><h1>...</h1></header></article> while excluding top site navbars
@@ -1926,7 +2063,13 @@
   }
 
   function dedupeTopmost(nodes) {
-    return nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
+    const set = new Set(nodes);
+    return nodes.filter((node) => {
+      for (let cur = node.parentElement; cur; cur = cur.parentElement) {
+        if (set.has(cur)) return false;
+      }
+      return true;
+    });
   }
 
   function scoreReadabilityContainer(el) {
@@ -2016,6 +2159,35 @@
     return dedupeTopmost([...baseRoots, ...overlays]);
   }
 
+  const SEMANTIC_CLASS_SELECTORS = SEMANTIC_ROOT_SELECTOR.split(', ').filter((part) => /^\.[\w-]+$/.test(part));
+  const SIDEBAR_SELECTOR = '[class*="sidebar" i], [id*="sidebar" i]';
+
+  // Containers of one kind hold the same kind of content (replies of a thread, sections of a page).
+  function containerKind(el) {
+    const cls = SEMANTIC_CLASS_SELECTORS.find((sel) => el.matches(sel)) || String(el.getAttribute('class') || '').trim();
+    if (cls) return `${el.tagName} ${cls}`;
+    return el.tagName === 'SECTION' ? 'SECTION' : '';
+  }
+
+  // Candidates of the same kind as a winner belong to the content however short they are.
+  function addSameKindContainers(winners, candidates) {
+    const kinds = new Set(winners.map(containerKind).filter(Boolean));
+    if (kinds.size === 0) return winners;
+    const taken = new Set(winners);
+    for (const winner of winners) {
+      for (let cur = winner.parentElement; cur; cur = cur.parentElement) taken.add(cur);
+    }
+    const added = candidates.filter((node) => (
+      !taken.has(node) &&
+      (kinds.has(containerKind(node)) || (node.tagName === 'SECTION' && kinds.has('SECTION'))) &&
+      isElementVisible(node) &&
+      !node.closest(SIDEBAR_SELECTOR) &&
+      LETTER_RE.test(node.textContent || '') &&
+      plainLinkRatio(node) <= 0.55
+    ));
+    return [...winners, ...added];
+  }
+
   function findContentRoots(scope) {
     if (scope === 'all') {
       return [document.body].filter(Boolean);
@@ -2054,7 +2226,7 @@
     // Universal main-content detection via semantic containers + Readability scoring
     const semanticNodes = Array.from(document.querySelectorAll(SEMANTIC_ROOT_SELECTOR)).filter(
       (node) =>
-        isElementVisible(node) &&
+        (isElementVisible(node) || noteHiddenBlock(node)) &&
         !node.matches(COOKIE_CONSENT_EXCLUDE_SELECTOR) &&
         !node.matches(VISIBLE_OVERLAY_SELECTOR) &&
         !node.closest(COOKIE_CONSENT_EXCLUDE_SELECTOR) &&
@@ -2080,9 +2252,10 @@
         });
 
         const maxScore = Math.max(...refined.map((x) => x.score));
-        const winners = refined
-          .filter((x) => x.score >= Math.max(40, maxScore * 0.25))
-          .map((x) => x.node);
+        const winners = addSameKindContainers(
+          refined.filter((x) => x.score >= Math.max(40, maxScore * 0.25)).map((x) => x.node),
+          semanticNodes
+        );
 
         // Preserve sibling <article>/<section> panels on multi-panel hub pages (e.g. Documentation / Operators next to Courses),
         // stepping out of single-child layout wrapper <div>s up to 2 levels.
@@ -2119,7 +2292,7 @@
               if (
                 child.matches(COOKIE_CONSENT_EXCLUDE_SELECTOR) ||
                 child.closest(COOKIE_CONSENT_EXCLUDE_SELECTOR) ||
-                child.matches('[class*="sidebar" i], [id*="sidebar" i]') ||
+                child.matches(SIDEBAR_SELECTOR) ||
                 child.closest('[data-kct-ui], [data-testid="notebook-editor-render-tid"], nav, footer, aside, [role="navigation"], [role="complementary"]')
               ) {
                 continue;
@@ -2149,6 +2322,7 @@
     if (document.body) {
       const rawCandidates = [];
       const seenParents = new Set();
+      let bodyTextLen = 0; // prose placed directly in <body>
       const paragraphs = document.querySelectorAll('p, blockquote');
       for (const p of paragraphs) {
         if (
@@ -2159,24 +2333,29 @@
           continue;
         }
         const parent = p.parentElement;
+        if (parent === document.body && isElementVisible(p)) {
+          bodyTextLen += String(p.textContent || '').replace(/\s+/g, ' ').trim().length;
+        }
         if (!parent || parent === document.body || seenParents.has(parent)) continue;
         seenParents.add(parent);
-        rawCandidates.push(parent);
-        if (rawCandidates.length >= 60) break;
+        if (isElementVisible(parent)) rawCandidates.push(parent);
+        else noteHiddenBlock(parent);
       }
 
       if (rawCandidates.length > 0) {
         const scoredFallback = rawCandidates
+          .slice(0, 60)
           .map((node) => ({ node, ...scoreReadabilityContainer(node) }))
           .filter((x) => x.score >= 120 && x.linkRatio <= 0.55)
           .sort((a, b) => b.score - a.score);
 
         if (scoredFallback.length > 0) {
           const topScore = scoredFallback[0].score;
-          const selectedItems = scoredFallback
-            .filter((x) => x.score >= topScore * 0.35)
-            .slice(0, 6);
-          const deduped = dedupeTopmost(selectedItems.map((x) => x.node));
+          if (bodyTextLen >= Math.max(120, topScore * 0.25)) {
+            return withVisibleOverlays([document.body]);
+          }
+          const selectedItems = scoredFallback.filter((x) => x.score >= topScore * 0.35);
+          const deduped = dedupeTopmost(addSameKindContainers(selectedItems.map((x) => x.node), rawCandidates));
           if (deduped.length > 0) {
             const selectedTextLen = selectedItems
               .filter((x) => deduped.includes(x.node))
@@ -2186,6 +2365,15 @@
               document.querySelector('[role="grid"], [role="table"], .ReactTable, table, .monaco-editor')
             ) {
               return [document.body];
+            }
+            const title = Array.from(document.querySelectorAll('h1')).find((h1) => (
+              isElementVisible(h1) &&
+              !isInsideExcludedChrome(h1) &&
+              !h1.closest(COOKIE_CONSENT_EXCLUDE_SELECTOR) &&
+              !h1.closest(VISIBLE_OVERLAY_SELECTOR)
+            ));
+            if (title && !deduped.some((node) => node.contains(title))) {
+              return withVisibleOverlays([title, ...deduped]);
             }
             return withVisibleOverlays(deduped);
           }
@@ -2272,7 +2460,33 @@
     return false;
   }
 
-  function shouldTranslateText(text, targetLangId = 'zh-TW') {
+  // Characters that exist in only one of the two scripts, in matching order. Characters that are also
+  // legitimate in the other script (后, 里, 面, 干, 台, 只, 于, 几, 云 …) are left out on purpose.
+  const SIMPLIFIED_ONLY = '这们时会对说动过还问开关见长门风飞东车书习实现发应该让认识语请读谁调谢设计议论证评译试话详误记许访诉词诗项顺须预领题颜额显驱验龙网络线级红约纯纸组织细终经结给绝统继续维综缓编缩总虑惯愿闭间闻阅队阳阴阶际陈险随难静韩页顾饭饮馆驾骑鸡麦热爱状独环电画疗监盖盘码础确积称稳竞笔筛简类紧纪纳纵练绍绘罗职联脑节艺药营蓝虽补装览觉规视订讲诺贝负财责败货质购费资赛赢趋转轮软轻载较输边达迁运进远违连迟适选递逻遗释钟钱链销锁错镜锋针阵断据储库执护报择换损摄务劳势单历压县参双变叙号员团国图圆场块坏墙处备头夹奖妇妈孙宁宝审宽导将尔层岁岛币师带帮广庆废异弃张弹归录彻态恋恶悬惊战户扩扫扬扰抢担拟拥挡';
+  const TRADITIONAL_ONLY = '這們時會對說動過還問開關見長門風飛東車書習實現發應該讓認識語請讀誰調謝設計議論證評譯試話詳誤記許訪訴詞詩項順須預領題顏額顯驅驗龍網絡線級紅約純紙組織細終經結給絕統繼續維綜緩編縮總慮慣願閉間聞閱隊陽陰階際陳險隨難靜韓頁顧飯飲館駕騎雞麥熱愛狀獨環電畫療監蓋盤碼礎確積稱穩競筆篩簡類緊紀納縱練紹繪羅職聯腦節藝藥營藍雖補裝覽覺規視訂講諾貝負財責敗貨質購費資賽贏趨轉輪軟輕載較輸邊達遷運進遠違連遲適選遞邏遺釋鐘錢鏈銷鎖錯鏡鋒針陣斷據儲庫執護報擇換損攝務勞勢單歷壓縣參雙變敘號員團國圖圓場塊壞牆處備頭夾獎婦媽孫寧寶審寬導將爾層歲島幣師帶幫廣慶廢異棄張彈歸錄徹態戀惡懸驚戰戶擴掃揚擾搶擔擬擁擋';
+  const SIMPLIFIED_SET = new Set(SIMPLIFIED_ONLY);
+  const TRADITIONAL_SET = new Set(TRADITIONAL_ONLY);
+
+  function isOtherChineseScript(text, target) {
+    const [own, other] = target === 'zh-CN'
+      ? [SIMPLIFIED_SET, TRADITIONAL_SET]
+      : [TRADITIONAL_SET, SIMPLIFIED_SET];
+    let ownCount = 0;
+    let otherCount = 0;
+    for (const ch of text) {
+      if (own.has(ch)) ownCount += 1;
+      else if (other.has(ch)) otherCount += 1;
+    }
+    return otherCount >= 2 && otherCount > ownCount;
+  }
+
+  function getSourceLang(el) {
+    return el?.closest?.('[lang]')?.getAttribute('lang') || '';
+  }
+
+  // sourceLang: the page's own lang for this text ('' if unknown). Only used to recognise Japanese
+  // written entirely in kanji, which is otherwise indistinguishable from Chinese.
+  function shouldTranslateText(text, targetLangId = 'zh-TW', sourceLang = '') {
     const clean = String(text || '').replace(/\[\[\s*\/?[CMLAS]\d+\s*\]\]/g, '').trim();
     if (clean.length < 2) return false;
 
@@ -2319,7 +2533,7 @@
         // Check if there is still a substantial foreign sentence mixed in (e.g. >= 6 Latin words)
         const latinWords = clean.match(/[a-zA-Z]{2,}/g) || [];
         if (latinWords.length < 6) {
-          return false;
+          return /^ja\b/i.test(sourceLang) || isOtherChineseScript(clean, target);
         }
       }
     } else if (target === 'ja') {
@@ -2519,16 +2733,35 @@
   // of walking and styling every descendant a second time. Cleared at the start of every scan.
   let segmentationExtractCache = new WeakMap();
 
-  function extractBlockContent(el) {
+  function extractBlockContent(el, targetLangId = 'zh-TW') {
     const cached = segmentationExtractCache.get(el);
     if (cached) {
       segmentationExtractCache.delete(el);
       return cached;
     }
-    return extractBlockContentUncached(el);
+    return extractBlockContentUncached(el, targetLangId);
   }
 
-  function extractBlockContentUncached(el) {
+  // Current text of a block, read from the live DOM (never from the segmentation cache).
+  function readBlockText(el, targetLangId = 'zh-TW') {
+    return extractBlockContentUncached(el, targetLangId).text;
+  }
+
+  const RUBY_READING_TAGS = new Set(['RT', 'RP', 'RTC']);
+  const KEEPS_NEWLINES_RE = /^(?:pre|pre-wrap|pre-line|break-spaces)$/;
+
+  function extractBlockContentUncached(el, targetLangId = 'zh-TW') {
+    const sourceLang = getSourceLang(el);
+    const newlineParents = new Map(); // parent element -> its line breaks are visible
+    const keepsNewlines = (parent) => {
+      if (!parent) return false;
+      if (!newlineParents.has(parent)) {
+        let whiteSpace = '';
+        try { whiteSpace = getComputedStyle(parent).whiteSpace; } catch (_) { /* ignore */ }
+        newlineParents.set(parent, KEEPS_NEWLINES_RE.test(whiteSpace));
+      }
+      return newlineParents.get(parent);
+    };
     const placeholders = new Map();
     const styleSnapshots = new Map();
     placeholders.styleSnapshots = styleSnapshots;
@@ -2580,11 +2813,14 @@
     function walk(node, insideLiRoot, out) {
       if (!node) return;
       if (node.nodeType === Node.TEXT_NODE) {
-        out.push(node.nodeValue);
+        const value = String(node.nodeValue || '');
+        // Line breaks in the HTML source are just spaces on screen; only <br> is a real break.
+        out.push(/[\n\r\f]/.test(value) && !keepsNewlines(node.parentElement) ? value.replace(/[\t\n\r\f ]+/g, ' ') : value);
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       if (node.matches('[data-kct-ui]')) return;
+      if (RUBY_READING_TAGS.has(node.tagName)) return; // furigana repeats the word it annotates
       if (node.matches('script, style, noscript, template')) return;
 
       // For <li>, stop before nested <ul>/<ol> so we only translate the parent bullet's own text
@@ -2658,7 +2894,7 @@
           if (isRenderedNode(node, cs)) keepAtomic(node, out, 'L');
           return;
         }
-        if (!shouldTranslateText(aText)) {
+        if (!shouldTranslateText(aText, targetLangId, sourceLang)) {
           keepAtomic(node, out, 'L');
           return;
         }
@@ -2687,9 +2923,11 @@
     const isLi = el.tagName === 'LI';
     for (const child of el.childNodes) {
       walk(child, isLi, parts);
+      // The renderer replaces an LI only up to its nested list; text after it is a unit of its own.
+      if (nestedListEl) break;
     }
 
-    let text = parts.join('').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    let text = parts.join('').replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
     if (/^H[1-6]$/.test(el.tagName)) {
       text = text.replace(/\s*¶\s*$/g, '').trim();
     }
@@ -3062,7 +3300,7 @@
     if (el.getAttribute('data-kct-pdf-merged') === 'absorbed') return true;
     if (el.classList && el.classList.contains('ndfHFb-c4YZDc-cYSp0e-DARUcf-Df1ZY-tJHJj')) return true;
     if (elementState && elementState.has(el)) return true;
-    if (el.closest(SKIP_ANCESTOR_SELECTOR)) return true;
+    if (isInsideSkippedAncestor(el)) return true;
     if (scope !== 'all' && isInsideExcludedChrome(el)) return true;
     if (!isElementVisible(el)) return true;
 
@@ -3239,6 +3477,7 @@
   function isExcludedChromeElement(el) {
     // Controls are not chrome to skip silently: they must act as barriers so no unit swallows them.
     if (el.matches(LIVE_CONTROL_SELECTOR)) return false;
+    if (isContentAside(el)) return false;
     if (NAV_OUT_TAGS.has(el.tagName)) return true;
     if (el.matches(NAV_EXCLUDE_SELECTOR)) return true;
     if (el.tagName === 'HEADER') {
@@ -3288,7 +3527,7 @@
       });
     }
 
-    if (el.matches(HARD_OUT_ATTR_SELECTOR)) {
+    if (matchesSkipRule(el, HARD_OUT_ATTR_SELECTOR)) {
       const isControl = el.matches('[role="button"], [role="checkbox"], [role="radio"], [role="switch"]');
       return store({
         role: 'OUT',
@@ -3329,7 +3568,7 @@
       return store({ role: 'INLINE', walkableOut: false, atomicInline: true, display, style, hardReason: null });
     }
 
-    if (el.matches(SKIP_ANCESTOR_SELECTOR)) {
+    if (matchesSkipRule(el, SKIP_ANCESTOR_SELECTOR)) {
       return store({ role: 'OUT', walkableOut: false, atomicInline: false, display: 'none', style: null, hardReason: 'skip' });
     }
 
@@ -3340,6 +3579,7 @@
 
     const display = style.display || 'inline';
     if (display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+      noteHiddenBlock(el);
       return store({ role: 'OUT', walkableOut: false, atomicInline: false, display, style, hardReason: 'hidden' });
     }
 
@@ -3561,7 +3801,46 @@
     return stack.length > 0;
   }
 
-  function collectTranslationUnits(roots, scope, elementState) {
+  // Text that shares its parent with a control or a block (<label><input> I agree…</label>) has no
+  // element of its own. Give it a plain inline wrapper so it can be translated in place.
+  function wrapTextRun(nodes) {
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    const parent = first.parentNode;
+    if (!parent || nodes.some((node) => node.parentNode !== parent)) return null;
+    const run = document.createElement('span');
+    run.setAttribute('data-kct-run', '1');
+    const after = last.nextSibling;
+    // Fill it before inserting it, so mutation observers only see the wrapper itself.
+    for (let node = first; node && node !== after;) {
+      const next = node.nextSibling;
+      run.appendChild(node);
+      node = next;
+    }
+    parent.insertBefore(run, after);
+    return run;
+  }
+
+  // Runs that keep failing are put back for good, so a scan does not wrap them again and again.
+  const rejectedRunTexts = new Set();
+
+  function rejectTextRun(run) {
+    // Joined like claimTextRun does: without whitespace-only nodes.
+    rejectedRunTexts.add(Array.from(run.childNodes, (node) => node.textContent).filter((text) => /\S/.test(text)).join(''));
+    unwrapTextRun(run);
+  }
+
+  function resetRejectedRuns() {
+    rejectedRunTexts.clear();
+  }
+
+  function unwrapTextRun(run) {
+    if (!run.parentNode) return;
+    while (run.firstChild) run.parentNode.insertBefore(run.firstChild, run);
+    run.remove();
+  }
+
+  function collectTranslationUnits(roots, scope, elementState, targetLangId = 'zh-TW') {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const stats = { units: 0, mixedSkipped: 0, outSkipped: 0, ms: 0 };
 
@@ -3577,6 +3856,7 @@
     const visited = new Set();
     const claimedSet = new Set();
     const results = [];
+    const liTailRuns = new Set();
 
     const tryClaimUnit = (candidateEl, isSemantic) => {
       if (!candidateEl || !candidateEl.isConnected) return false;
@@ -3596,7 +3876,7 @@
         return false;
       }
 
-      const extracted = extractBlockContentUncached(host);
+      const extracted = extractBlockContentUncached(host, targetLangId);
       const { text } = extracted;
       if (isIdentifierHost(host, text)) {
         return false;
@@ -3647,6 +3927,7 @@
           return;
         }
         if (node.nodeType !== Node.ELEMENT_NODE) return;
+        if (RUBY_READING_TAGS.has(node.tagName)) return;
 
         if (elementState && elementState.has(node)) {
           sub.hasClaimedDescendant = true;
@@ -3736,6 +4017,53 @@
       }
     };
 
+    // Claims a run of sibling text/inline nodes by wrapping it. `lenient`: the parent is semantic, so
+    // short text counts too.
+    const claimTextRun = (nodes, text, lenient) => {
+      if (!LETTER_RE.test(text) || (!lenient && !isMeaningfulLeafText(text))) return null;
+      if (!shouldTranslateText(text, targetLangId, getSourceLang(nodes[0].parentElement))) return null;
+      if (rejectedRunTexts.size > 0 && rejectedRunTexts.has(nodes.map((node) => node.textContent).filter((text) => /\S/.test(text)).join(''))) return null;
+      const run = wrapTextRun(nodes);
+      if (!run) return null;
+      if (tryClaimUnit(run, lenient)) return run;
+      unwrapTextRun(run);
+      return null;
+    };
+
+    // <li>Intro:<ul>…</ul>Tail</li>: the LI unit ends at the nested list, so the tail gets its own unit.
+    const claimLiTail = (li) => {
+      const children = Array.from(li.childNodes);
+      const listIdx = children.findIndex((node) => node.tagName === 'UL' || node.tagName === 'OL');
+      if (listIdx === -1) return;
+      let run = [];
+      let text = '';
+      const flush = () => {
+        const claimed = run.length > 0 && claimTextRun(run, text, true);
+        if (claimed) liTailRuns.add(claimed);
+        run = [];
+        text = '';
+      };
+      for (const node of children.slice(listIdx + 1)) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          if (!/\S/.test(node.nodeValue || '')) continue;
+          run.push(node);
+          text += node.nodeValue;
+          continue;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        const info = getLayoutInfo(node, styleCache);
+        const plainInline = info.role === 'INLINE' && !node.hasAttribute('data-kct-run') &&
+          !node.querySelector('[data-kct-has-trans], [data-kct-run]') && !node.querySelector(LIVE_CONTROL_SELECTOR);
+        if (!plainInline) {
+          flush();
+          continue;
+        }
+        run.push(node);
+        if (!info.atomicInline) text += node.textContent || '';
+      }
+      flush();
+    };
+
     const visitContainer = (el, shadowDepth) => {
       if (!el || el.nodeType !== Node.ELEMENT_NODE || !el.isConnected) return;
       if (visited.has(el)) return;
@@ -3778,6 +4106,7 @@
               visitContainer(child, shadowDepth);
             }
           }
+          claimLiTail(el);
         }
         return;
       }
@@ -3805,6 +4134,7 @@
             continue;
           }
           if (child.nodeType !== Node.ELEMENT_NODE) continue;
+          if (RUBY_READING_TAGS.has(child.tagName)) continue;
 
           if (child.tagName === 'SLOT' && child.assignedNodes && child.assignedNodes().length > 0) {
             items.push({ kind: 'BARRIER', node: child });
@@ -3997,6 +4327,7 @@
             for (const wo of item.sub.innerWalkableOuts) visitContainer(wo, shadowDepth);
           }
         }
+        if (isLi) claimLiTail(el);
         return;
       }
 
@@ -4029,14 +4360,19 @@
           } else if (!isSemantic && loneItem.sub.hasForbiddenControl) {
             visitContainer(loneItem.node, shadowDepth);
           } else {
-            tryClaimUnit(loneItem.node, false);
+            tryClaimUnit(loneItem.node, isSemantic && loneItem.node.hasAttribute('data-kct-run'));
             for (const nl of loneItem.sub.innerNestedLists) visitContainer(nl, shadowDepth);
             for (const wo of loneItem.sub.innerWalkableOuts) visitContainer(wo, shadowDepth);
           }
           return;
         }
 
-        // Run contains bare text nodes (or multiple unwrapped inline siblings): cannot wrap safely.
+        // Bare text (or several inline siblings) next to a control or block: wrap the run, unless it
+        // holds something a wrapper must not take over.
+        const wrappable = significant.every((it) => it.kind !== 'IFC_EL' || !(
+          it.sub.hasClaimedDescendant || it.sub.hasLiveControl || it.sub.innerNestedLists.length || it.sub.innerWalkableOuts.length
+        ));
+        if (wrappable && claimTextRun(significant.map((it) => it.node), runText, isSemantic)) return;
         stats.mixedSkipped += 1;
         for (const it of significant) {
           if (it.kind === 'IFC_EL') {
@@ -4097,7 +4433,7 @@
       : roots.filter((r) => r && r.nodeType === Node.ELEMENT_NODE && r.isConnected);
 
     for (const root of uniqueRoots) {
-      if (root.closest && root.closest(SKIP_ANCESTOR_SELECTOR)) continue;
+      if (root.closest && isInsideSkippedAncestor(root)) continue;
       if (scope !== 'all' && root.closest && isInsideExcludedChrome(root)) continue;
       const rootInfo = getLayoutInfo(root, styleCache);
       if (rootInfo.role === 'OUT' && !rootInfo.walkableOut) {
@@ -4113,7 +4449,7 @@
     if (results.length > 1) {
       const hostSet = new Set(results);
       finalUnits = results.filter((u) => {
-        let crossedNestedList = false;
+        let crossedNestedList = liTailRuns.size > 0 && liTailRuns.has(u.closest('[data-kct-run]'));
         for (let cur = u.parentElement; cur; cur = cur.parentElement) {
           // An LI host only renders its own text up to its nested <ul>/<ol>; units inside that
           // nested list are separate units, not nested ones.
@@ -4272,8 +4608,8 @@
     return combined;
   }
 
-  function collectUniversalCandidateElements(roots, scope, elementState) {
-    return collectTranslationUnits(roots, scope, elementState);
+  function collectUniversalCandidateElements(roots, scope, elementState, targetLangId = 'zh-TW') {
+    return collectTranslationUnits(roots, scope, elementState, targetLangId);
   }
 
   globalThis.KCTSiteAnalyzer = {
@@ -4298,6 +4634,15 @@
     shouldTranslateText,
     probeTypography,
     extractBlockContent,
+    readBlockText,
+    getSourceLang,
+    isInsideSkippedAncestor,
+    isInsideExcludedChrome,
+    resetHiddenSkipped,
+    hasRevealedContent,
+    unwrapTextRun,
+    rejectTextRun,
+    resetRejectedRuns,
     shouldSkipBlock,
     preparePdfOverlayLayers,
     restorePdfOverlayLayers,
@@ -4347,9 +4692,93 @@
     return -1;
   }
 
-  function isCommentOffsetInPythonLine(lineText, targetOffset) {
+  // Which comment markers are real in each editor language. Anything not listed here is unknown and
+  // gets the strict rules below, because a wrong guess covers source code with a translation.
+  const HASH_LANGUAGES = 'python ipython shell shellscript bash sh zsh fish yaml toml dockerfile ruby perl r makefile cmake julia elixir powershell coffeescript coffee graphql properties ini tcl nix';
+  const SLASH_LANGUAGES = 'javascript javascriptreact typescript typescriptreact jsx tsx c cpp csharp java go rust swift kotlin scala dart objective-c scss less groovy proto protobuf solidity sol json jsonc json5';
+  const COMMENT_SYNTAX = new Map([
+    ...HASH_LANGUAGES.split(' ').map((id) => [id, { hash: true, slash: false, block: false }]),
+    ...SLASH_LANGUAGES.split(' ').map((id) => [id, { hash: false, slash: true, block: true }]),
+    ...['php', 'hcl', 'terraform'].map((id) => [id, { hash: true, slash: true, block: true }]),
+    ...['css', 'sql', 'mysql', 'pgsql', 'redshift'].map((id) => [id, { hash: false, slash: false, block: true }]),
+    ...['html', 'xml', 'markdown', 'restructuredtext'].map((id) => [id, { hash: false, slash: false, block: false }])
+  ]);
+  const UNKNOWN_SYNTAX = { hash: true, slash: true, block: true, strict: true };
+
+  function getCommentSyntax(ed) {
+    const id = ed.querySelector('.cm-content[data-language]')?.getAttribute('data-language') ||
+      (ed.closest('[data-mode-id]') || ed.querySelector('[data-mode-id]'))?.getAttribute('data-mode-id') || '';
+    return COMMENT_SYNTAX.get(id.toLowerCase()) || UNKNOWN_SYNTAX;
+  }
+
+  function isHashComment(lineText, index, syntax) {
+    if (index > 0 && !/\s/.test(lineText[index - 1])) return false; // $#, ${x#y}, url#hash
+    return !syntax.strict || /^#+\s/.test(lineText.slice(index)); // not #ffffff, #header, #include
+  }
+
+  // Unknown language: a comment token starts with its marker, so a trailing marker only counts when
+  // the editor gave it a span of its own (Python's `total // size` stays inside the code span).
+  function spanStartsAt(entry, index, marker) {
+    let acc = 0;
+    for (const span of entry.leafSpans) {
+      const text = String(span.textContent || '');
+      if (index < acc + text.length) return text.slice(0, index - acc).trim() === '' && index >= acc && text.length > marker.length ? span : null;
+      acc += text.length;
+    }
+    return null;
+  }
+
+  function isSlashComment(entry, index, syntax) {
+    if (!syntax.strict) return true;
+    const { rawText } = entry;
+    if (rawText[index - 1] === ':' || !/^\/\/+(?:\s|$)/.test(rawText.slice(index))) return false;
+    return rawText.slice(0, index).trim() === '' || spanStartsAt(entry, index, '//') !== null;
+  }
+
+  // Is the /* at `index` of line `lineIdx` really a comment, or a glob such as `rm -rf build/*`?
+  function isBlockCommentOpen(lines, lineIdx, index, syntax) {
+    if (!syntax.strict) return true;
+    const entry = lines[lineIdx];
+    const { rawText } = entry;
+    if (index > 0 && !/[\s;{}(),]/.test(rawText[index - 1])) return false;
+    if (/[./]/.test(rawText[index + 2] || '')) return false;
+    if (rawText.indexOf('*/', index + 2) !== -1) return true;
+    const rest = lines.slice(lineIdx + 1);
+    if (rest.some((line) => line.rawText.includes('*/'))) return true;
+    // Closed below the viewport: every following line must then be drawn as the same comment token.
+    const openSpan = spanStartsAt(entry, index, '/');
+    return Boolean(openSpan) && rest.every((line) => line.leafSpans.every((span) => (
+      span.className === openSpan.className || !String(span.textContent || '').trim()
+    )));
+  }
+
+  // Quote that is still open after `lineText` when it is a Python triple quote, else null.
+  function openTripleQuoteAfter(lineText, initialQuote) {
+    let quote = initialQuote;
+    for (let i = 0; i < lineText.length; i++) {
+      const ch = lineText[i];
+      const tri = lineText.slice(i, i + 3);
+      if (quote) {
+        if (ch === '\\') i += 1;
+        else if (quote.length === 3 ? tri === quote : ch === quote) {
+          i += quote.length - 1;
+          quote = null;
+        }
+      } else if (ch === '#') {
+        break;
+      } else if (tri === "'''" || tri === '"""') {
+        quote = tri;
+        i += 2;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+      }
+    }
+    return quote && quote.length === 3 ? quote : null;
+  }
+
+  function isCommentOffsetInPythonLine(lineText, targetOffset, initialQuote = null) {
     if (targetOffset < 0) return false;
-    let quote = null;
+    let quote = initialQuote;
     for (let i = 0; i < targetOffset; i++) {
       const ch = lineText[i];
       if (quote) {
@@ -4381,7 +4810,7 @@
     return quote === null;
   }
 
-  function findOutsideQuoteToken(lineText, tokens, startIndex = 0) {
+  function findOutsideQuoteToken(lineText, tokens, accept) {
     const str = String(lineText || '');
     let quote = null;
     for (let i = 0; i < str.length; i++) {
@@ -4394,11 +4823,9 @@
         if (ch === quote) quote = null;
         continue;
       }
-      if (i >= startIndex) {
-        for (const tok of tokens) {
-          if (str.startsWith(tok, i)) {
-            return { index: i, token: tok };
-          }
+      for (const tok of tokens) {
+        if (str.startsWith(tok, i) && accept(i, tok)) {
+          return { index: i, token: tok };
         }
       }
       if (ch === "'" || ch === '"' || ch === '`') {
@@ -4408,8 +4835,40 @@
     return null;
   }
 
-  function findSingleLineCommentStart(lineText) {
-    return findOutsideQuoteToken(lineText, ['//', '#'], 0);
+  function findSingleLineCommentStart(entry, syntax) {
+    const markers = [...(syntax.slash ? ['//'] : []), ...(syntax.hash ? ['#'] : [])];
+    return findOutsideQuoteToken(entry.rawText, markers, (index, marker) => (
+      marker === '#' ? isHashComment(entry.rawText, index, syntax) : isSlashComment(entry, index, syntax)
+    ));
+  }
+
+  function findBlockCommentStart(lines, lineIdx, syntax) {
+    if (!syntax.block) return null;
+    return findOutsideQuoteToken(lines[lineIdx].rawText, ['/*'], (index) => isBlockCommentOpen(lines, lineIdx, index, syntax));
+  }
+
+  // # comments of a CodeMirror 6 editor: the element to cover and the parsed comment.
+  function findCmComments(ed, targetLangId) {
+    const syntax = getCommentSyntax(ed);
+    if (!syntax.hash) return [];
+    const found = [];
+    let openQuote = null;
+    for (const line of ed.querySelectorAll('.cm-line')) {
+      const lineText = line.textContent || '';
+      const lineQuote = openQuote;
+      openQuote = openTripleQuoteAfter(lineText, lineQuote);
+      if (!lineText.includes('#')) continue;
+      const leafSpans = Array.from(line.querySelectorAll('span')).filter((s) => s.children.length === 0);
+      for (const target of leafSpans.length > 0 ? leafSpans : [line]) {
+        const info = parseTranslatableComment(target.textContent, targetLangId, false);
+        if (!info) continue;
+        const offset = (target === line ? 0 : getTextOffsetInParent(line, target)) + info.leadWs.length;
+        if (!isCommentOffsetInPythonLine(lineText, offset, lineQuote)) continue;
+        if (!isHashComment(lineText, offset, syntax)) continue;
+        found.push({ target, info });
+      }
+    }
+    return found;
   }
 
   function parseTranslatableComment(rawText, targetLangId = 'zh-TW', allowSlash = false) {
@@ -4562,20 +5021,22 @@
       })
       .sort((a, b) => a.top - b.top);
 
+    const syntax = getCommentSyntax(ed);
+
     // Pre-scan: detect scrolled-in multi-line /* ... */ comment when opening /* is above viewport
     let inBlockComment = false;
     let firstOpenIdx = -1;
     let firstCloseIdx = -1;
     for (let i = 0; i < parsedLines.length; i++) {
       const txt = parsedLines[i].rawText;
-      if (firstOpenIdx === -1 && findOutsideQuoteToken(txt, ['/*'], 0)) {
+      if (firstOpenIdx === -1 && findBlockCommentStart(parsedLines, i, syntax)) {
         firstOpenIdx = i;
       }
       if (firstCloseIdx === -1 && txt.includes('*/')) {
         firstCloseIdx = i;
       }
     }
-    if (firstCloseIdx !== -1 && (firstOpenIdx === -1 || firstCloseIdx < firstOpenIdx)) {
+    if (syntax.block && firstCloseIdx !== -1 && (firstOpenIdx === -1 || firstCloseIdx < firstOpenIdx)) {
       const closeSpan = parsedLines[firstCloseIdx].leafSpans.find((s) => (s.textContent || '').includes('*/'));
       const closeCls = closeSpan?.className || '';
       const prefixLines = parsedLines.slice(0, firstCloseIdx + 1).filter((l) => l.rawText.trim().length > 0);
@@ -4671,7 +5132,7 @@
     const cleanBlockLineText = (rawSegment) =>
       String(rawSegment || '').replace(/^\s*\*+\s?/, '').trim();
 
-    for (const entry of parsedLines) {
+    for (const [lineIdx, entry] of parsedLines.entries()) {
       const { rawText, top, height } = entry;
 
       if (inBlockComment) {
@@ -4689,8 +5150,8 @@
         continue;
       }
 
-      const openTok = findOutsideQuoteToken(rawText, ['/*'], 0);
-      const lineTok = findSingleLineCommentStart(rawText);
+      const openTok = findBlockCommentStart(parsedLines, lineIdx, syntax);
+      const lineTok = findSingleLineCommentStart(entry, syntax);
 
       // Handle whichever comment delimiter appears first on this line
       if (openTok && (!lineTok || openTok.index < lineTok.index)) {
@@ -4836,23 +5297,11 @@
     const editors = document.querySelectorAll('.cm-editor');
     for (const ed of editors) {
       if (ed.closest('.jp-MarkdownCell') || !isElementVisible(ed)) continue;
-      const lines = ed.querySelectorAll('.cm-line');
-      for (const line of lines) {
-        const lineText = line.textContent || '';
-        if (!lineText.includes('#')) continue;
-        const leafSpans = Array.from(line.querySelectorAll('span')).filter((s) => s.children.length === 0);
-        const targets = leafSpans.length > 0 ? leafSpans : [line];
-        for (const t of targets) {
-          const info = parseTranslatableComment(t.textContent, targetLangId, false);
-          if (!info) continue;
-          const spanOffset = t === line ? info.leadWs.length : getTextOffsetInParent(line, t) + info.leadWs.length;
-          if (!isCommentOffsetInPythonLine(lineText, spanOffset)) continue;
-          const cached = state.commentCacheByBody.get(info.body);
-          if (cached) {
-            activeSpans.add(t);
-            renderCmCommentOverlay(ed, t, `${info.leadWs}${info.hashes}${info.midWs}${cached}`, state);
-          }
-        }
+      for (const { target, info } of findCmComments(ed, targetLangId)) {
+        const cached = state.commentCacheByBody.get(info.body);
+        if (!cached) continue;
+        activeSpans.add(target);
+        renderCmCommentOverlay(ed, target, `${info.leadWs}${info.hashes}${info.midWs}${cached}`, state);
       }
     }
 
@@ -4938,64 +5387,26 @@
     for (const ed of cmEditors) {
       if (ed.closest('.jp-MarkdownCell')) continue;
       if (!isElementVisible(ed)) continue;
-      const lines = ed.querySelectorAll('.cm-line');
-      for (const line of lines) {
-        const lineText = line.textContent || '';
-        if (!lineText.includes('#')) continue;
-
-        const leafSpans = Array.from(line.querySelectorAll('span')).filter((s) => s.children.length === 0);
-        if (leafSpans.length > 0) {
-          for (const span of leafSpans) {
-            if (seen.has(span)) continue;
-            const info = parseTranslatableComment(span.textContent, targetLangId, false);
-            if (!info) continue;
-
-            const spanOffset = getTextOffsetInParent(line, span);
-            const hashOffset = spanOffset + info.leadWs.length;
-            if (!isCommentOffsetInPythonLine(lineText, hashOffset)) continue;
-
-            seen.add(span);
-            const cachedTrans = state.commentCacheByBody.get(info.body);
-            if (cachedTrans) {
-              renderCmCommentOverlay(ed, span, `${info.leadWs}${info.hashes}${info.midWs}${cachedTrans}`, state);
-              state.commentState.set(span, 'done');
-              continue;
-            }
-            if (state.commentState.has(span)) continue;
-
-            state.commentState.set(span, 'queued');
-            items.push({
-              kind: 'comment',
-              cmEditor: ed,
-              el: span,
-              key: hashText(`COMMENT::${info.body}`),
-              text: `# ${info.body}`,
-              commentInfo: info
-            });
-          }
-        } else if (!seen.has(line)) {
-          const info = parseTranslatableComment(lineText, targetLangId, false);
-          if (info) {
-            seen.add(line);
-            const cachedTrans = state.commentCacheByBody.get(info.body);
-            if (cachedTrans) {
-              renderCmCommentOverlay(ed, line, `${info.leadWs}${info.hashes}${info.midWs}${cachedTrans}`, state);
-              state.commentState.set(line, 'done');
-              continue;
-            }
-            if (state.commentState.has(line)) continue;
-
-            state.commentState.set(line, 'queued');
-            items.push({
-              kind: 'comment',
-              cmEditor: ed,
-              el: line,
-              key: hashText(`COMMENT::${info.body}`),
-              text: `# ${info.body}`,
-              commentInfo: info
-            });
-          }
+      for (const { target, info } of findCmComments(ed, targetLangId)) {
+        if (seen.has(target)) continue;
+        seen.add(target);
+        const cachedTrans = state.commentCacheByBody.get(info.body);
+        if (cachedTrans) {
+          renderCmCommentOverlay(ed, target, `${info.leadWs}${info.hashes}${info.midWs}${cachedTrans}`, state);
+          state.commentState.set(target, 'done');
+          continue;
         }
+        if (state.commentState.has(target)) continue;
+
+        state.commentState.set(target, 'queued');
+        items.push({
+          kind: 'comment',
+          cmEditor: ed,
+          el: target,
+          key: hashText(`COMMENT::${info.body}`),
+          text: `# ${info.body}`,
+          commentInfo: info
+        });
       }
     }
 
@@ -5208,6 +5619,47 @@
 (() => {
   if (globalThis.KCTRenderer) return;
 
+  // Rendering moves the page's own nodes into wrappers, so a framework that still calls
+  // parent.removeChild(child) with the parent it knows would throw NotFoundError and may unmount the
+  // whole app. Redirect those calls to the wrapper; everything else stays native.
+  // Must run on the page's own window (MAIN world / unsafeWindow) to have any effect.
+  function installFrameworkCompat(pageWindow) {
+    const proto = pageWindow?.Node?.prototype;
+    const MARK = Symbol.for('nativeread.framework-compat');
+    if (!proto || proto[MARK]) return;
+    Object.defineProperty(proto, MARK, { value: true, configurable: true });
+
+    const isWrapper = (node) => node?.nodeType === 1 && (
+      node.hasAttribute('data-kct-run') || /^(?:orig|img-host)$/.test(node.getAttribute('data-kct-ui') || '')
+    );
+    // The wrapper that now holds `child`, if the page still believes it is a direct child of `parent`.
+    const wrapperOf = (child, parent) => {
+      const direct = child?.parentNode;
+      if (!direct || direct === parent || !isWrapper(direct)) return null;
+      let logical = direct;
+      while (isWrapper(logical)) logical = logical.parentNode;
+      return logical === parent ? direct : null;
+    };
+    for (const [method, refIndex] of [['removeChild', 0], ['insertBefore', 1], ['replaceChild', 1]]) {
+      const native = proto[method];
+      const patched = {
+        [method](...args) {
+          const wrapper = wrapperOf(args[refIndex], this);
+          const result = Reflect.apply(native, wrapper || this, args);
+          if (wrapper?.getAttribute('data-kct-ui') === 'img-host' && !wrapper.querySelector('img')) wrapper.remove();
+          return result;
+        }
+      }[method];
+      Object.defineProperty(proto, method, { value: patched, configurable: true, writable: true, enumerable: true });
+    }
+  }
+
+  // Loaded into the page's MAIN world on its own (no KCTConfig there): only install the compat layer.
+  if (!globalThis.KCTConfig) {
+    installFrameworkCompat(globalThis);
+    return;
+  }
+
   const { resolveTargetLanguage } = globalThis.KCTConfig;
   const KCTSiteAnalyzer = globalThis.KCTSiteAnalyzer;
 
@@ -5220,6 +5672,13 @@
     ':host-context(html.kct-mode-bilingual) .kct-trans-wrap { display: block; margin-top: 0.35em; padding-left: 10px; border-left: 2px solid rgba(148,163,184,0.45); font-size: 0.94em; line-height: 1.7; opacity: 0.88; }',
     ':host-context(html.kct-mode-bilingual) .kct-trans-wrap [data-kct-atomic="box"] { display: none !important; }',
     ':host-context(html.kct-mode-replace) [data-kct-structure-fallback="1"] > .kct-orig-wrap { display: contents !important; }',
+    ':host-context(html.kct-mode-replace) [data-kct-bidi] { unicode-bidi: plaintext; }',
+    ':host-context(html.kct-mode-replace) [data-kct-bidi-align="right"] { text-align: right; }',
+    ':host-context(html.kct-mode-replace) [data-kct-bidi-align="left"] { text-align: left; }',
+    ':host-context(html.kct-mode-bilingual) [data-kct-bidi] > .kct-trans-wrap { unicode-bidi: plaintext; }',
+    ':host-context(html.kct-mode-bilingual) [data-kct-bidi-align="right"] > .kct-trans-wrap { text-align: right; }',
+    ':host-context(html.kct-mode-bilingual) [data-kct-bidi-align="left"] > .kct-trans-wrap { text-align: left; }',
+    ':host-context(html.kct-mode-bilingual) [data-kct-bidi="ltr"] > .kct-trans-wrap { padding-left: 0; padding-right: 10px; border-left: 0; border-right: 2px solid rgba(148,163,184,0.45); }',
     '.kct-flex-run { min-width: 0; }'
   ].join('\n');
 
@@ -5315,6 +5774,10 @@
       }
     }
     return false;
+  }
+
+  function syncPageDarkClass() {
+    document.documentElement.classList.toggle('kct-page-dark', detectPageDarkBackground());
   }
 
   function applyDisplayModeClass(settings) {
@@ -6127,6 +6590,51 @@
     }
   }
 
+  const sourceTextByHost = new WeakMap(); // translated host -> its original text when it was rendered
+
+  // Original text of a host, whether or not it is wrapped. An LI ends at its nested list.
+  function readSourceText(host) {
+    let out = '';
+    let ended = false;
+    const walk = (node) => {
+      if (ended) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        out += node.nodeValue ?? node.textContent ?? '';
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const ui = node.getAttribute('data-kct-ui');
+      if (ui && ui !== 'orig' && ui !== 'img-host') return;
+      if (host.tagName === 'LI' && (node.tagName === 'UL' || node.tagName === 'OL')) {
+        ended = true;
+        return;
+      }
+      for (const child of node.childNodes) walk(child);
+    };
+    for (const child of host.childNodes) walk(child);
+    return out.replace(/\s+/g, ' ').trim();
+  }
+
+  function isTranslationOutdated(host) {
+    return sourceTextByHost.has(host) && sourceTextByHost.get(host) !== readSourceText(host);
+  }
+
+  const RTL_LETTER_RE = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/g;
+
+  // The page's base direction no longer fits when the translation is written the other way round
+  // (Arabic page -> Chinese). `direction` itself stays, so list markers keep their side.
+  function markBidiMismatch(el, zh) {
+    const cs = getComputedStyle(el);
+    const text = stripAllTokens(zh);
+    const letters = (text.match(/\p{L}/gu) || []).length;
+    const rtl = (text.match(RTL_LETTER_RE) || []).length;
+    const textDir = letters > 0 && rtl * 2 > letters ? 'rtl' : 'ltr';
+    const pageDir = cs.direction === 'rtl' ? 'rtl' : 'ltr';
+    if (textDir === pageDir) return;
+    el.setAttribute('data-kct-bidi', textDir);
+    if (cs.textAlign === 'start') el.setAttribute('data-kct-bidi-align', pageDir === 'rtl' ? 'right' : 'left');
+  }
+
   function applyBlockTranslation(job, settings, state) {
     const { el, zh, placeholders, nestedListEl, typo } = job;
     if (!el || !el.isConnected) {
@@ -6136,6 +6644,17 @@
       if (state?.elementState) state.elementState.set(el, 'done');
       return 'already';
     }
+    // The page may have rewritten the block while the request was running: its translation belongs to
+    // text that is gone, so never cover the new text with it.
+    if (typeof job.text === 'string' && KCTSiteAnalyzer?.readBlockText) {
+      const plain = (text) => stripAllTokens(text).replace(/\s+/g, ' ').trim();
+      if (plain(KCTSiteAnalyzer.readBlockText(el, settings?.targetLang)) !== plain(job.text)) {
+        if (state?.elementState) state.elementState.delete(el);
+        if (typeof state?.onSourceChanged === 'function') state.onSourceChanged(el);
+        return 'stale';
+      }
+    }
+    markBidiMismatch(el, zh);
 
     ensureShadowModeStyle(el);
 
@@ -6174,6 +6693,12 @@
       console.debug('[NativeRead] structure fallback:', validation.reason);
       el.setAttribute('data-kct-structure-fallback', '1');
       transWrap.appendChild(buildTranslatedFragment(stripAllTokens(normalizedZh), null));
+    }
+
+    if (el.hasAttribute('data-kct-run')) {
+      // Keep the gap to the control or block next to this run.
+      if (/^\s/.test(origWrap.textContent || '')) transWrap.insertBefore(document.createTextNode(' '), transWrap.firstChild);
+      if (/\s$/.test(origWrap.textContent || '')) transWrap.appendChild(document.createTextNode(' '));
     }
 
     if (needsInlineInjection(el)) {
@@ -6218,6 +6743,7 @@
     }
 
     el.setAttribute('data-kct-has-trans', '1');
+    sourceTextByHost.set(el, readSourceText(el));
     restoreCloneTypography(placeholders);
     if (el.getAttribute('data-kct-pdf-block') === '1') {
       if (el.getAttribute('data-kct-pdf-toc') === '1') appendPdfTocTail(el);
@@ -6287,38 +6813,47 @@
     }
   }
 
-  function clearAllInjectedTranslations(state, notebookAdapter) {
-    const wrappedHosts = KCTSiteAnalyzer?.queryAllDeep
-      ? KCTSiteAnalyzer.queryAllDeep(document.body || document.documentElement, '[data-kct-has-trans="1"]')
-      : Array.from(document.querySelectorAll('[data-kct-has-trans="1"]'));
+  // Undo applyBlockTranslation for one host.
+  function restoreBlock(el) {
+    const origWrap = el.querySelector(':scope > [data-kct-ui="orig"]');
+    const transWrap = el.querySelector(':scope > [data-kct-ui="trans"]');
+    if (origWrap) {
+      while (origWrap.firstChild) {
+        el.insertBefore(origWrap.firstChild, origWrap);
+      }
+      origWrap.remove();
+    }
+    if (transWrap) {
+      transWrap.remove();
+    }
+    const tocTail = el.querySelector(':scope > [data-kct-ui="toc"]');
+    if (tocTail) tocTail.remove();
+    el.removeAttribute('data-kct-has-trans');
+    el.removeAttribute('data-kct-structure-fallback');
+    el.removeAttribute('data-kct-inline-layout');
+    el.removeAttribute('data-kct-flex-host');
+    el.removeAttribute('data-kct-typo');
+    el.removeAttribute('data-kct-lh-lift');
+    el.removeAttribute('data-kct-has-orig-font');
+    el.removeAttribute('data-kct-bidi');
+    el.removeAttribute('data-kct-bidi-align');
+    el.style.removeProperty('--kct-orig-font');
+    el.style.removeProperty('--kct-pdf-bg');
+    el.style.removeProperty('--kct-pdf-fg');
+    el.style.removeProperty('--kct-pdf-fs');
+    el.style.removeProperty('--kct-pdf-lh');
+    el.style.removeProperty('--kct-pdf-fw');
+    sourceTextByHost.delete(el);
+  }
 
-    for (const el of wrappedHosts) {
-      const origWrap = el.querySelector(':scope > [data-kct-ui="orig"]');
-      const transWrap = el.querySelector(':scope > [data-kct-ui="trans"]');
-      if (origWrap) {
-        while (origWrap.firstChild) {
-          el.insertBefore(origWrap.firstChild, origWrap);
-        }
-        origWrap.remove();
-      }
-      if (transWrap) {
-        transWrap.remove();
-      }
-      const tocTail = el.querySelector(':scope > [data-kct-ui="toc"]');
-      if (tocTail) tocTail.remove();
-      el.removeAttribute('data-kct-has-trans');
-      el.removeAttribute('data-kct-structure-fallback');
-      el.removeAttribute('data-kct-inline-layout');
-      el.removeAttribute('data-kct-flex-host');
-      el.removeAttribute('data-kct-typo');
-      el.removeAttribute('data-kct-lh-lift');
-      el.removeAttribute('data-kct-has-orig-font');
-      el.style.removeProperty('--kct-orig-font');
-      el.style.removeProperty('--kct-pdf-bg');
-      el.style.removeProperty('--kct-pdf-fg');
-      el.style.removeProperty('--kct-pdf-fs');
-      el.style.removeProperty('--kct-pdf-lh');
-      el.style.removeProperty('--kct-pdf-fw');
+  function clearAllInjectedTranslations(state, notebookAdapter) {
+    const findAll = (selector) => (KCTSiteAnalyzer?.queryAllDeep
+      ? KCTSiteAnalyzer.queryAllDeep(document.body || document.documentElement, selector)
+      : Array.from(document.querySelectorAll(selector)));
+
+    for (const el of findAll('[data-kct-has-trans="1"]')) restoreBlock(el);
+    if (KCTSiteAnalyzer?.unwrapTextRun) {
+      for (const run of findAll('[data-kct-run]')) KCTSiteAnalyzer.unwrapTextRun(run);
     }
 
     if (KCTSiteAnalyzer?.restorePdfOverlayLayers) {
@@ -6401,7 +6936,9 @@
 
   function renderImageVisionOverlay(imgEl, blocks) {
     if (!imgEl || !imgEl.isConnected || !Array.isArray(blocks)) return null;
-    const parent = imgEl.parentElement;
+    // <source> only works while the <img> stays a direct child of its <picture>: wrap both.
+    const wrapTarget = imgEl.parentElement?.tagName === 'PICTURE' ? imgEl.parentElement : imgEl;
+    const parent = wrapTarget.parentElement;
     if (!parent) return null;
 
     // Reuse or wrap inside a dedicated relative host so overlay tracks exact image geometry
@@ -6414,8 +6951,8 @@
       host.style.display = imgCs.display === 'block' ? 'block' : 'inline-block';
       host.style.position = 'relative';
       host.style.maxWidth = '100%';
-      parent.insertBefore(host, imgEl);
-      host.appendChild(imgEl);
+      parent.insertBefore(host, wrapTarget);
+      host.appendChild(wrapTarget);
     }
 
     let layer = host.querySelector(':scope > .kct-img-overlay-layer[data-kct-ui="img-overlay"]');
@@ -6488,21 +7025,36 @@
     }
   }
 
+  function unwrapImageHost(host) {
+    const img = host.querySelector('img');
+    if (img) {
+      img.removeAttribute('data-kct-img-translated');
+      img.removeAttribute('data-kct-img-mode');
+      if (host.parentElement) {
+        const wrapped = img.parentElement?.tagName === 'PICTURE' ? img.parentElement : img;
+        host.parentElement.insertBefore(wrapped, host);
+      }
+    }
+    host.remove();
+  }
+
+  function clearImageVisionOverlay(imgEl) {
+    const host = imgEl.closest('.kct-img-overlay-host[data-kct-ui="img-host"]');
+    if (host) unwrapImageHost(host);
+  }
+
   function clearAllImageVisionOverlays() {
     const hosts = Array.from(document.querySelectorAll('.kct-img-overlay-host[data-kct-ui="img-host"]'));
-    for (const host of hosts) {
-      const img = host.querySelector('img');
-      if (img && host.parentElement) {
-        img.removeAttribute('data-kct-img-translated');
-        img.removeAttribute('data-kct-img-mode');
-        host.parentElement.insertBefore(img, host);
-      }
-      host.remove();
-    }
+    for (const host of hosts) unwrapImageHost(host);
   }
 
   globalThis.KCTRenderer = {
+    installFrameworkCompat,
     applyDisplayModeClass,
+    syncPageDarkClass,
+    isTranslationOutdated,
+    restoreBlock,
+    clearImageVisionOverlay,
     applyBlockTranslation,
     renderJobsWithRAF,
     clearAllInjectedTranslations,
@@ -6519,13 +7071,13 @@
 })();
 
 (() => {
-  if (globalThis.__NATIVEREAD_USERSCRIPT_BOOTED__) {
-    if (typeof globalThis.__NATIVEREAD_OPEN_PILL__ === 'function') {
-      globalThis.__NATIVEREAD_OPEN_PILL__();
+  if (pageGlobal.__NATIVEREAD_USERSCRIPT_BOOTED__) {
+    if (typeof pageGlobal.__NATIVEREAD_OPEN_PILL__ === 'function') {
+      pageGlobal.__NATIVEREAD_OPEN_PILL__();
     }
     return;
   }
-  globalThis.__NATIVEREAD_USERSCRIPT_BOOTED__ = true;
+  pageGlobal.__NATIVEREAD_USERSCRIPT_BOOTED__ = true;
 
   // Run only in top frame or main content frames
   const {
@@ -6547,7 +7099,7 @@
     sanitizeApiKey,
     validateApiKey,
     normalizeProviderProfiles,
-    switchActiveProviderSettings,
+    isProfileSaved,
     resolveFallbackSettings,
     formatApiError,
     hashText
@@ -6557,16 +7109,12 @@
   const KCTRenderer = globalThis.KCTRenderer;
   const KCTCodeOverlay = globalThis.KCTCodeOverlay;
 
-  const PAGE_STYLE_CSS = "/* Universal AI Web & Notebook Translator v2.0 - Page Typography & Mode Rules */\n/* Note: Floating control pill & selection popover are encapsulated in Shadow DOM. */\n\n:root {\n  --kct-accent: #1f3fae;\n  --kct-accent-soft: rgba(31, 63, 174, 0.07);\n  --kct-hairline: rgba(110, 126, 170, 0.5);\n  --kct-border: rgba(15, 23, 42, 0.12);\n  --kct-text: #1e293b;\n  --kct-bilingual-ink: #475569;\n  --kct-bg: rgba(255, 255, 255, 0.9);\n\n  /* Default target language: Traditional Chinese (zh-TW) */\n  --kct-font-serif: \"Noto Serif TC\", \"Songti TC\", \"PMingLiU\", \"Source Han Serif TC\", Georgia, serif;\n  --kct-font-sans: \"PingFang TC\", \"Noto Sans TC\", \"Microsoft JhengHei\", \"Heiti TC\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"PingFang TC\", \"Noto Sans TC\", \"Microsoft JhengHei\", monospace;\n}\n\nhtml.kct-lang-sc {\n  --kct-font-serif: \"Noto Serif SC\", \"Songti SC\", \"STSong\", \"SimSun\", \"Source Han Serif SC\", Georgia, serif;\n  --kct-font-sans: \"PingFang SC\", \"Noto Sans SC\", \"Hiragino Sans GB\", \"Microsoft YaHei\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"PingFang SC\", \"Noto Sans SC\", \"Microsoft YaHei\", monospace;\n}\n\nhtml.kct-lang-ja {\n  --kct-font-serif: \"Hiragino Mincho ProN\", \"Yu Mincho\", \"Noto Serif JP\", \"MS PMincho\", Georgia, serif;\n  --kct-font-sans: \"Hiragino Sans\", \"Hiragino Kaku Gothic ProN\", \"Noto Sans JP\", \"Yu Gothic\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"Hiragino Sans\", \"Noto Sans JP\", monospace;\n}\n\nhtml.kct-lang-ko {\n  --kct-font-serif: \"Noto Serif KR\", \"AppleMyungjo\", \"Batang\", Georgia, serif;\n  --kct-font-sans: \"Apple SD Gothic Neo\", \"Noto Sans KR\", \"Malgun Gothic\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"Apple SD Gothic Neo\", \"Noto Sans KR\", monospace;\n}\n\nhtml.kct-lang-latin {\n  --kct-font-serif: Georgia, \"Charter\", \"Times New Roman\", serif;\n  --kct-font-sans: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Inter\", sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, monospace;\n}\n\nhtml.kct-page-dark,\nbody[data-jp-theme-light=\"false\"],\nhtml[data-theme=\"dark\"],\nhtml.dark,\nbody.theme-dark {\n  --kct-accent: #adc1ff;\n  --kct-accent-soft: rgba(173, 193, 255, 0.14);\n  --kct-hairline: rgba(173, 193, 255, 0.36);\n  --kct-border: rgba(255, 255, 255, 0.16);\n  --kct-text: #f1f5f9;\n  --kct-bilingual-ink: #cbd5e1;\n  --kct-bg: rgba(15, 23, 42, 0.9);\n}\n\n/* Preserve table & Infobox column widths when CJK labels sit next to long unbroken URLs */\nhtml.kct-active:not(.kct-mode-original) table th[data-kct-has-trans=\"1\"] {\n  min-width: 4.5em;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n}\n\nhtml.kct-active:not(.kct-mode-original) table td[data-kct-has-trans=\"1\"],\nhtml.kct-active:not(.kct-mode-original) .infobox td {\n  overflow-wrap: anywhere;\n  word-break: break-word;\n}\n\n/* =========================================================\n   1. Replace Mode (Native-Feel Typography Matching)\n   ========================================================= */\nhtml.kct-mode-replace .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-mode-replace .kct-trans-wrap {\n  display: contents;\n}\n\n/* Bilingual mode shows the original too: hide media/box copies so they are not shown twice. */\nhtml.kct-mode-bilingual .kct-trans-wrap [data-kct-atomic=\"box\"] {\n  display: none !important;\n}\n\n/* Flex/grid hosts: each translated text run is ONE item (.kct-flex-run), atomic clones stay items. */\n.kct-flex-run {\n  min-width: 0;\n}\n\nhtml.kct-mode-replace [data-kct-has-trans=\"1\"] {\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n\n/* Native mode: keep original site Latin font first (when non-generic), fall back to matched Serif/Sans/Mono CJK */\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"serif\"] {\n  font-family: var(--kct-font-serif) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"sans\"] {\n  font-family: var(--kct-font-sans) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"mono\"] {\n  font-family: var(--kct-font-mono) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"serif\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-serif) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"sans\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-sans) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"mono\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-mono) !important;\n}\n\n/* System mode: uniform clean sans font */\nhtml.kct-typo-system.kct-mode-replace [data-kct-has-trans=\"1\"] {\n  font-family: var(--kct-font-sans) !important;\n}\n\n/* Preserve mode: do not override font-family or line-height */\n\n/* Selective line-height lift ONLY on dense multi-line reading prose */\nhtml.kct-mode-replace:not(.kct-typo-preserve) [data-kct-has-trans=\"1\"][data-kct-lh-lift=\"1\"] {\n  line-height: 1.72 !important;\n}\n\n/* =========================================================\n   2. Original Mode (Instant Zero-Cost Compare)\n   ========================================================= */\nhtml.kct-mode-original .kct-trans-wrap {\n  display: none !important;\n}\n\nhtml.kct-mode-original .kct-orig-wrap {\n  display: contents;\n}\n\n/* =========================================================\n   3. Bilingual Mode (Clean Hairline Contrast)\n   ========================================================= */\nhtml.kct-mode-bilingual .kct-orig-wrap {\n  display: contents;\n}\n\nhtml.kct-mode-bilingual .kct-trans-wrap {\n  display: block;\n  color: var(--kct-bilingual-ink);\n  margin-top: 0.35em;\n  padding-left: 10px;\n  border-left: 2px solid var(--kct-hairline);\n  font-size: 0.94em;\n  line-height: 1.7;\n  font-weight: 400;\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"serif\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-serif);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"sans\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-sans);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"mono\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-mono);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"serif\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-serif);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"sans\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-sans);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"mono\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-mono);\n}\n\nhtml.kct-typo-system.kct-mode-bilingual .kct-trans-wrap {\n  font-family: var(--kct-font-sans);\n}\n\nhtml.kct-mode-bilingual [data-kct-inline-layout=\"1\"] > .kct-trans-wrap {\n  display: inline;\n  margin-top: 0;\n  margin-left: 0.45em;\n  padding-left: 0.45em;\n  border-left: 1px solid var(--kct-hairline);\n}\n\n/* =========================================================\n   Non-destructive Code Comment Translation\n   - Static <pre>: CSS attr() + font-size:0 swap\n   - CodeMirror 6 (.cm-editor): non-intrusive .cm-scroller overlay layer\n   ========================================================= */\nhtml.kct-comments-on:not(.kct-mode-original) pre span[data-kct-comment-trans] {\n  font-size: 0 !important;\n  letter-spacing: 0 !important;\n}\n\nhtml.kct-comments-on:not(.kct-mode-original) pre span[data-kct-comment-trans]::after {\n  content: attr(data-kct-comment-trans);\n  font-size: var(--kct-code-font-size, 13px);\n  letter-spacing: normal;\n  font-family: var(--kct-font-mono);\n}\n\n.kct-cm-layer {\n  position: absolute;\n  inset: 0;\n  pointer-events: none;\n  z-index: 4;\n  overflow: visible;\n}\n\n.kct-cm-comment {\n  position: absolute;\n  display: flex;\n  align-items: center;\n  white-space: pre;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  font-family: var(--kct-font-mono);\n  pointer-events: none;\n  box-sizing: border-box;\n}\n\nhtml.kct-mode-original .kct-cm-layer,\nhtml:not(.kct-comments-on) .kct-cm-layer,\nhtml .cm-editor.cm-focused .kct-cm-layer {\n  display: none !important;\n}\n\n/* Monaco Editor (.monaco-editor) non-intrusive .lines-content overlay layer */\n.kct-monaco-layer {\n  position: absolute;\n  inset: 0;\n  pointer-events: none;\n  z-index: 6;\n  overflow: visible;\n}\n\n.kct-monaco-comment {\n  position: absolute;\n  pointer-events: none;\n  box-sizing: border-box;\n  font-family: var(--kct-font-mono);\n  overflow: hidden;\n  padding-right: 6px;\n}\n\n.kct-monaco-comment--block {\n  white-space: pre-wrap;\n  word-break: break-word;\n  overflow-wrap: anywhere;\n}\n\n.kct-monaco-comment--line {\n  display: flex;\n  align-items: center;\n  white-space: pre;\n  text-overflow: ellipsis;\n}\n\nhtml.kct-mode-original .kct-monaco-layer,\nhtml:not(.kct-comments-on) .kct-monaco-layer {\n  display: none !important;\n}\n\n/* =========================================================\n   Jupyter Code Cell Output Quick Translate Button & Result\n   ========================================================= */\n.kct-output-host {\n  position: relative;\n}\n\n.kct-output-btn {\n  all: unset;\n  box-sizing: border-box;\n  position: absolute;\n  top: 6px;\n  right: 8px;\n  z-index: 10;\n  cursor: pointer;\n  font-family: var(--kct-font-sans);\n  font-size: 11px;\n  font-weight: 600;\n  padding: 2px 8px;\n  border-radius: 999px;\n  background: var(--kct-bg);\n  color: var(--kct-accent);\n  border: 1px solid var(--kct-border);\n  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);\n  transition: background 0.15s ease, color 0.15s ease;\n}\n\n.kct-output-btn:hover {\n  opacity: 1;\n  background: var(--kct-accent-soft);\n  color: var(--kct-accent);\n  border-color: var(--kct-accent);\n}\n\n.kct-output-trans {\n  font-family: var(--kct-font-sans);\n  color: var(--kct-text);\n  background: var(--kct-accent-soft);\n  border-radius: 6px;\n  padding: 8px 12px;\n  margin-top: 8px;\n  font-size: 13px;\n  line-height: 1.65;\n  white-space: pre-wrap;\n  word-break: break-word;\n}\n\n/* =========================================================\n   5. Image/Canvas-Backed PDF Text Layer Overlay (Google Drive PDF Viewer)\n   ========================================================= */\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] {\n  z-index: 2 !important;\n  opacity: 1 !important;\n  pointer-events: none !important;\n  overflow: visible !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > :not([data-kct-has-trans=\"1\"]),\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > [data-kct-pdf-merged=\"absorbed\"] {\n  opacity: 0 !important;\n  pointer-events: none !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] {\n  opacity: 1 !important;\n  pointer-events: auto !important;\n  background-color: var(--kct-pdf-bg, #ffffff) !important;\n  box-shadow: 0 0 0 2px var(--kct-pdf-bg, #ffffff) !important;\n  color: var(--kct-pdf-fg, #1e293b) !important;\n  font-size: var(--kct-pdf-fs, 13px) !important;\n  line-height: var(--kct-pdf-lh, 1.42) !important;\n  font-weight: var(--kct-pdf-fw, 400) !important;\n  box-sizing: border-box !important;\n  margin: 0 !important;\n  padding: 1px 4px !important;\n  border-radius: 2px !important;\n  display: block !important;\n  white-space: normal !important;\n  word-break: break-word !important;\n  overflow: hidden !important;\n  transition: box-shadow 0.14s ease;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  z-index: 30 !important;\n  overflow: visible !important;\n  height: auto !important;\n}\n\n/* In fixed-coordinate PDF overlay layers, keep layout clean in Bilingual mode and expand full bilingual card on hover */\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] > .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] > .kct-trans-wrap {\n  display: contents !important;\n  color: var(--kct-pdf-fg, #1e293b) !important;\n  margin: 0 !important;\n  padding: 0 !important;\n  border: none !important;\n  font-size: inherit !important;\n  line-height: inherit !important;\n  font-weight: inherit !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  z-index: 30 !important;\n  height: auto !important;\n  padding: 8px 10px !important;\n  border-radius: 6px !important;\n  border: 1px solid var(--kct-accent) !important;\n  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.25) !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover > .kct-orig-wrap {\n  display: block !important;\n  font-size: 0.86em !important;\n  line-height: 1.4 !important;\n  opacity: 0.76 !important;\n  margin-bottom: 6px !important;\n  padding-bottom: 6px !important;\n  border-bottom: 1px dashed rgba(110, 126, 170, 0.5) !important;\n}\n\n/* =========================================================\n   Google Drive PDF: table-of-contents rows\n   (translated title + native dot leader + right-aligned page number).\n   Placed last so it overrides the generic overlay / bilingual hover rules above.\n   ========================================================= */\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] {\n  display: flex !important;\n  align-items: baseline !important;\n  white-space: nowrap !important;\n  overflow: hidden !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-orig-wrap,\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"]:hover > .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-trans-wrap {\n  display: block !important;\n  flex: 0 1 auto !important;\n  min-width: 0 !important;\n  overflow: hidden !important;\n  text-overflow: ellipsis !important;\n  white-space: nowrap !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  height: auto !important;\n  padding: 1px 4px !important;\n}\n\n[data-kct-pdf-layer=\"1\"] > p > .kct-pdf-toc-tail {\n  display: none;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-pdf-toc-tail {\n  display: flex !important;\n  flex: 1 1 auto !important;\n  align-items: baseline !important;\n  min-width: 2.2em !important;\n}\n\n[data-kct-pdf-layer=\"1\"] .kct-pdf-toc-leader {\n  flex: 1 1 auto;\n  height: 0;\n  margin: 0 0.5em;\n  border-bottom: 0.13em dotted currentColor;\n  opacity: 0.6;\n}\n\n[data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-toc-leader=\"none\"] .kct-pdf-toc-leader {\n  border-bottom-color: transparent;\n}\n\n[data-kct-pdf-layer=\"1\"] .kct-pdf-toc-num {\n  flex: none;\n  font-variant-numeric: tabular-nums;\n}\n\n/* =========================================================\n   6. R4: On-Demand Vision Image Overlay Translation\n   ========================================================= */\n.kct-img-overlay-host {\n  position: relative;\n  line-height: 0;\n}\n\n.kct-img-overlay-layer {\n  position: absolute;\n  pointer-events: none;\n  z-index: 6;\n  overflow: hidden;\n  box-sizing: border-box;\n}\n\nhtml.kct-mode-original .kct-img-overlay-layer,\n.kct-img-overlay-host > img[data-kct-img-mode=\"original\"] ~ .kct-img-overlay-layer {\n  display: none !important;\n}\n\n.kct-img-overlay-block {\n  position: absolute;\n  box-sizing: border-box;\n  background-color: var(--kct-img-bg, #ffffff);\n  box-shadow: 0 0 0 2px var(--kct-img-bg, #ffffff);\n  color: var(--kct-img-fg, #1e293b);\n  font-family: var(--kct-font-sans);\n  line-height: 1.28;\n  padding: 1px 3px;\n  border-radius: 3px;\n  display: flex;\n  align-items: center;\n  white-space: normal;\n  word-break: break-word;\n  overflow: hidden;\n  pointer-events: auto;\n}\n\n.kct-img-overlay-block.kct-img-role-title {\n  font-weight: 700;\n  line-height: 1.22;\n}\n\n.kct-img-overlay-block.kct-img-role-badge {\n  font-weight: 600;\n  justify-content: center;\n  text-align: center;\n  border-radius: 999px;\n}\n\n.kct-img-overlay-block:hover {\n  z-index: 20;\n  overflow: visible;\n  height: auto !important;\n  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18), 0 0 0 1px var(--kct-accent);\n}\n\n/* =========================================================\n   Structure guard: when a translation lost a link or protected node,\n   keep the clickable original visible next to the translation.\n   ========================================================= */\nhtml.kct-mode-replace [data-kct-structure-fallback=\"1\"] > .kct-orig-wrap {\n  display: contents !important;\n}\n\nhtml.kct-mode-replace [data-kct-structure-fallback=\"1\"] > .kct-trans-wrap {\n  display: block;\n  color: var(--kct-bilingual-ink);\n  margin-top: 0.35em;\n  padding-left: 10px;\n  border-left: 2px solid var(--kct-hairline);\n  font-size: 0.94em;\n  line-height: 1.7;\n  font-weight: 400;\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n";
+  const PAGE_STYLE_CSS = "/* Universal AI Web & Notebook Translator v2.0 - Page Typography & Mode Rules */\n/* Note: Floating control pill & selection popover are encapsulated in Shadow DOM. */\n\n:root {\n  --kct-accent: #1f3fae;\n  --kct-accent-soft: rgba(31, 63, 174, 0.07);\n  --kct-hairline: rgba(110, 126, 170, 0.5);\n  --kct-border: rgba(15, 23, 42, 0.12);\n  --kct-text: #1e293b;\n  --kct-bilingual-ink: #475569;\n  --kct-bg: rgba(255, 255, 255, 0.9);\n\n  /* Default target language: Traditional Chinese (zh-TW) */\n  --kct-font-serif: \"Noto Serif TC\", \"Songti TC\", \"PMingLiU\", \"Source Han Serif TC\", Georgia, serif;\n  --kct-font-sans: \"PingFang TC\", \"Noto Sans TC\", \"Microsoft JhengHei\", \"Heiti TC\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"PingFang TC\", \"Noto Sans TC\", \"Microsoft JhengHei\", monospace;\n}\n\nhtml.kct-lang-sc {\n  --kct-font-serif: \"Noto Serif SC\", \"Songti SC\", \"STSong\", \"SimSun\", \"Source Han Serif SC\", Georgia, serif;\n  --kct-font-sans: \"PingFang SC\", \"Noto Sans SC\", \"Hiragino Sans GB\", \"Microsoft YaHei\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"PingFang SC\", \"Noto Sans SC\", \"Microsoft YaHei\", monospace;\n}\n\nhtml.kct-lang-ja {\n  --kct-font-serif: \"Hiragino Mincho ProN\", \"Yu Mincho\", \"Noto Serif JP\", \"MS PMincho\", Georgia, serif;\n  --kct-font-sans: \"Hiragino Sans\", \"Hiragino Kaku Gothic ProN\", \"Noto Sans JP\", \"Yu Gothic\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"Hiragino Sans\", \"Noto Sans JP\", monospace;\n}\n\nhtml.kct-lang-ko {\n  --kct-font-serif: \"Noto Serif KR\", \"AppleMyungjo\", \"Batang\", Georgia, serif;\n  --kct-font-sans: \"Apple SD Gothic Neo\", \"Noto Sans KR\", \"Malgun Gothic\", -apple-system, BlinkMacSystemFont, sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, \"Apple SD Gothic Neo\", \"Noto Sans KR\", monospace;\n}\n\nhtml.kct-lang-latin {\n  --kct-font-serif: Georgia, \"Charter\", \"Times New Roman\", serif;\n  --kct-font-sans: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Inter\", sans-serif;\n  --kct-font-mono: \"JetBrains Mono\", \"SFMono-Regular\", Menlo, Monaco, Consolas, monospace;\n}\n\nhtml.kct-page-dark,\nbody[data-jp-theme-light=\"false\"],\nhtml[data-theme=\"dark\"],\nhtml.dark,\nbody.theme-dark {\n  --kct-accent: #adc1ff;\n  --kct-accent-soft: rgba(173, 193, 255, 0.14);\n  --kct-hairline: rgba(173, 193, 255, 0.36);\n  --kct-border: rgba(255, 255, 255, 0.16);\n  --kct-text: #f1f5f9;\n  --kct-bilingual-ink: #cbd5e1;\n  --kct-bg: rgba(15, 23, 42, 0.9);\n}\n\n/* Preserve table & Infobox column widths when CJK labels sit next to long unbroken URLs */\nhtml.kct-active:not(.kct-mode-original) table th[data-kct-has-trans=\"1\"] {\n  min-width: 4.5em;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n}\n\nhtml.kct-active:not(.kct-mode-original) table td[data-kct-has-trans=\"1\"],\nhtml.kct-active:not(.kct-mode-original) .infobox td {\n  overflow-wrap: anywhere;\n  word-break: break-word;\n}\n\n/* =========================================================\n   1. Replace Mode (Native-Feel Typography Matching)\n   ========================================================= */\nhtml.kct-mode-replace .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-mode-replace .kct-trans-wrap {\n  display: contents;\n}\n\n/* Bilingual mode shows the original too: hide media/box copies so they are not shown twice. */\nhtml.kct-mode-bilingual .kct-trans-wrap [data-kct-atomic=\"box\"] {\n  display: none !important;\n}\n\n/* Flex/grid hosts: each translated text run is ONE item (.kct-flex-run), atomic clones stay items. */\n.kct-flex-run {\n  min-width: 0;\n}\n\nhtml.kct-mode-replace [data-kct-has-trans=\"1\"] {\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n\n/* Native mode: keep original site Latin font first (when non-generic), fall back to matched Serif/Sans/Mono CJK */\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"serif\"] {\n  font-family: var(--kct-font-serif) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"sans\"] {\n  font-family: var(--kct-font-sans) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-typo=\"mono\"] {\n  font-family: var(--kct-font-mono) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"serif\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-serif) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"sans\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-sans) !important;\n}\n\nhtml.kct-typo-native.kct-mode-replace [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"mono\"] {\n  font-family: var(--kct-orig-font), var(--kct-font-mono) !important;\n}\n\n/* System mode: uniform clean sans font */\nhtml.kct-typo-system.kct-mode-replace [data-kct-has-trans=\"1\"] {\n  font-family: var(--kct-font-sans) !important;\n}\n\n/* Preserve mode: do not override font-family or line-height */\n\n/* Selective line-height lift ONLY on dense multi-line reading prose */\nhtml.kct-mode-replace:not(.kct-typo-preserve) [data-kct-has-trans=\"1\"][data-kct-lh-lift=\"1\"] {\n  line-height: 1.72 !important;\n}\n\n/* =========================================================\n   2. Original Mode (Instant Zero-Cost Compare)\n   ========================================================= */\nhtml.kct-mode-original .kct-trans-wrap {\n  display: none !important;\n}\n\nhtml.kct-mode-original .kct-orig-wrap {\n  display: contents;\n}\n\n/* =========================================================\n   3. Bilingual Mode (Clean Hairline Contrast)\n   ========================================================= */\nhtml.kct-mode-bilingual .kct-orig-wrap {\n  display: contents;\n}\n\nhtml.kct-mode-bilingual .kct-trans-wrap {\n  display: block;\n  color: var(--kct-bilingual-ink);\n  margin-top: 0.35em;\n  padding-left: 10px;\n  border-left: 2px solid var(--kct-hairline);\n  font-size: 0.94em;\n  line-height: 1.7;\n  font-weight: 400;\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"serif\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-serif);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"sans\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-sans);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-typo=\"mono\"] > .kct-trans-wrap {\n  font-family: var(--kct-font-mono);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"serif\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-serif);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"sans\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-sans);\n}\n\nhtml.kct-typo-native.kct-mode-bilingual [data-kct-has-trans=\"1\"][data-kct-has-orig-font=\"1\"][data-kct-typo=\"mono\"] > .kct-trans-wrap {\n  font-family: var(--kct-orig-font), var(--kct-font-mono);\n}\n\nhtml.kct-typo-system.kct-mode-bilingual .kct-trans-wrap {\n  font-family: var(--kct-font-sans);\n}\n\nhtml.kct-mode-bilingual [data-kct-inline-layout=\"1\"] > .kct-trans-wrap {\n  display: inline;\n  margin-top: 0;\n  margin-left: 0.45em;\n  padding-left: 0.45em;\n  border-left: 1px solid var(--kct-hairline);\n}\n\nhtml.kct-mode-bilingual [data-kct-inline-layout=\"1\"][data-kct-bidi=\"ltr\"] > .kct-trans-wrap {\n  margin-right: 0.45em;\n  margin-left: 0;\n  padding-right: 0.45em;\n  padding-left: 0;\n  border-right: 1px solid var(--kct-hairline);\n  border-left: 0;\n}\n\n/* Translation written the other way round than the page (Arabic page -> Chinese): each paragraph takes\n   its direction from its text, while the page's own direction (list markers, layout) stays. */\nhtml.kct-mode-replace [data-kct-bidi],\nhtml.kct-mode-bilingual [data-kct-bidi] > .kct-trans-wrap {\n  unicode-bidi: plaintext;\n}\n\nhtml.kct-mode-replace [data-kct-bidi-align=\"right\"],\nhtml.kct-mode-bilingual [data-kct-bidi-align=\"right\"] > .kct-trans-wrap {\n  text-align: right;\n}\n\nhtml.kct-mode-replace [data-kct-bidi-align=\"left\"],\nhtml.kct-mode-bilingual [data-kct-bidi-align=\"left\"] > .kct-trans-wrap {\n  text-align: left;\n}\n\nhtml.kct-mode-bilingual [data-kct-bidi=\"ltr\"] > .kct-trans-wrap {\n  padding-right: 10px;\n  padding-left: 0;\n  border-right: 2px solid var(--kct-hairline);\n  border-left: 0;\n}\n\n/* =========================================================\n   Non-destructive Code Comment Translation\n   - Static <pre>: CSS attr() + font-size:0 swap\n   - CodeMirror 6 (.cm-editor): non-intrusive .cm-scroller overlay layer\n   ========================================================= */\nhtml.kct-comments-on:not(.kct-mode-original) pre span[data-kct-comment-trans] {\n  font-size: 0 !important;\n  letter-spacing: 0 !important;\n}\n\nhtml.kct-comments-on:not(.kct-mode-original) pre span[data-kct-comment-trans]::after {\n  content: attr(data-kct-comment-trans);\n  font-size: var(--kct-code-font-size, 13px);\n  letter-spacing: normal;\n  font-family: var(--kct-font-mono);\n}\n\n.kct-cm-layer {\n  position: absolute;\n  inset: 0;\n  pointer-events: none;\n  z-index: 4;\n  overflow: visible;\n}\n\n.kct-cm-comment {\n  position: absolute;\n  display: flex;\n  align-items: center;\n  white-space: pre;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  font-family: var(--kct-font-mono);\n  pointer-events: none;\n  box-sizing: border-box;\n}\n\nhtml.kct-mode-original .kct-cm-layer,\nhtml:not(.kct-comments-on) .kct-cm-layer,\nhtml .cm-editor.cm-focused .kct-cm-layer {\n  display: none !important;\n}\n\n/* Monaco Editor (.monaco-editor) non-intrusive .lines-content overlay layer */\n.kct-monaco-layer {\n  position: absolute;\n  inset: 0;\n  pointer-events: none;\n  z-index: 6;\n  overflow: visible;\n}\n\n.kct-monaco-comment {\n  position: absolute;\n  pointer-events: none;\n  box-sizing: border-box;\n  font-family: var(--kct-font-mono);\n  overflow: hidden;\n  padding-right: 6px;\n}\n\n.kct-monaco-comment--block {\n  white-space: pre-wrap;\n  word-break: break-word;\n  overflow-wrap: anywhere;\n}\n\n.kct-monaco-comment--line {\n  display: flex;\n  align-items: center;\n  white-space: pre;\n  text-overflow: ellipsis;\n}\n\nhtml.kct-mode-original .kct-monaco-layer,\nhtml:not(.kct-comments-on) .kct-monaco-layer {\n  display: none !important;\n}\n\n/* =========================================================\n   Jupyter Code Cell Output Quick Translate Button & Result\n   ========================================================= */\n.kct-output-host {\n  position: relative;\n}\n\n.kct-output-btn {\n  all: unset;\n  box-sizing: border-box;\n  position: absolute;\n  top: 6px;\n  right: 8px;\n  z-index: 10;\n  cursor: pointer;\n  font-family: var(--kct-font-sans);\n  font-size: 11px;\n  font-weight: 600;\n  padding: 2px 8px;\n  border-radius: 999px;\n  background: var(--kct-bg);\n  color: var(--kct-accent);\n  border: 1px solid var(--kct-border);\n  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);\n  transition: background 0.15s ease, color 0.15s ease;\n}\n\n.kct-output-btn:hover {\n  opacity: 1;\n  background: var(--kct-accent-soft);\n  color: var(--kct-accent);\n  border-color: var(--kct-accent);\n}\n\n.kct-output-trans {\n  font-family: var(--kct-font-sans);\n  color: var(--kct-text);\n  background: var(--kct-accent-soft);\n  border-radius: 6px;\n  padding: 8px 12px;\n  margin-top: 8px;\n  font-size: 13px;\n  line-height: 1.65;\n  white-space: pre-wrap;\n  word-break: break-word;\n}\n\n/* =========================================================\n   5. Image/Canvas-Backed PDF Text Layer Overlay (Google Drive PDF Viewer)\n   ========================================================= */\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] {\n  z-index: 2 !important;\n  opacity: 1 !important;\n  pointer-events: none !important;\n  overflow: visible !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > :not([data-kct-has-trans=\"1\"]),\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > [data-kct-pdf-merged=\"absorbed\"] {\n  opacity: 0 !important;\n  pointer-events: none !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] {\n  opacity: 1 !important;\n  pointer-events: auto !important;\n  background-color: var(--kct-pdf-bg, #ffffff) !important;\n  box-shadow: 0 0 0 2px var(--kct-pdf-bg, #ffffff) !important;\n  color: var(--kct-pdf-fg, #1e293b) !important;\n  font-size: var(--kct-pdf-fs, 13px) !important;\n  line-height: var(--kct-pdf-lh, 1.42) !important;\n  font-weight: var(--kct-pdf-fw, 400) !important;\n  box-sizing: border-box !important;\n  margin: 0 !important;\n  padding: 1px 4px !important;\n  border-radius: 2px !important;\n  display: block !important;\n  white-space: normal !important;\n  word-break: break-word !important;\n  overflow: hidden !important;\n  transition: box-shadow 0.14s ease;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  z-index: 30 !important;\n  overflow: visible !important;\n  height: auto !important;\n}\n\n/* In fixed-coordinate PDF overlay layers, keep layout clean in Bilingual mode and expand full bilingual card on hover */\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] > .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"] > .kct-trans-wrap {\n  display: contents !important;\n  color: var(--kct-pdf-fg, #1e293b) !important;\n  margin: 0 !important;\n  padding: 0 !important;\n  border: none !important;\n  font-size: inherit !important;\n  line-height: inherit !important;\n  font-weight: inherit !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  z-index: 30 !important;\n  height: auto !important;\n  padding: 8px 10px !important;\n  border-radius: 6px !important;\n  border: 1px solid var(--kct-accent) !important;\n  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.25) !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-has-trans=\"1\"]:hover > .kct-orig-wrap {\n  display: block !important;\n  font-size: 0.86em !important;\n  line-height: 1.4 !important;\n  opacity: 0.76 !important;\n  margin-bottom: 6px !important;\n  padding-bottom: 6px !important;\n  border-bottom: 1px dashed rgba(110, 126, 170, 0.5) !important;\n}\n\n/* =========================================================\n   Google Drive PDF: table-of-contents rows\n   (translated title + native dot leader + right-aligned page number).\n   Placed last so it overrides the generic overlay / bilingual hover rules above.\n   ========================================================= */\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] {\n  display: flex !important;\n  align-items: baseline !important;\n  white-space: nowrap !important;\n  overflow: hidden !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-orig-wrap,\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"]:hover > .kct-orig-wrap {\n  display: none !important;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-trans-wrap {\n  display: block !important;\n  flex: 0 1 auto !important;\n  min-width: 0 !important;\n  overflow: hidden !important;\n  text-overflow: ellipsis !important;\n  white-space: nowrap !important;\n}\n\nhtml.kct-active.kct-mode-bilingual [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"]:hover {\n  height: auto !important;\n  padding: 1px 4px !important;\n}\n\n[data-kct-pdf-layer=\"1\"] > p > .kct-pdf-toc-tail {\n  display: none;\n}\n\nhtml.kct-active:not(.kct-mode-original) [data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-block=\"1\"][data-kct-pdf-toc=\"1\"][data-kct-has-trans=\"1\"] > .kct-pdf-toc-tail {\n  display: flex !important;\n  flex: 1 1 auto !important;\n  align-items: baseline !important;\n  min-width: 2.2em !important;\n}\n\n[data-kct-pdf-layer=\"1\"] .kct-pdf-toc-leader {\n  flex: 1 1 auto;\n  height: 0;\n  margin: 0 0.5em;\n  border-bottom: 0.13em dotted currentColor;\n  opacity: 0.6;\n}\n\n[data-kct-pdf-layer=\"1\"] > p[data-kct-pdf-toc-leader=\"none\"] .kct-pdf-toc-leader {\n  border-bottom-color: transparent;\n}\n\n[data-kct-pdf-layer=\"1\"] .kct-pdf-toc-num {\n  flex: none;\n  font-variant-numeric: tabular-nums;\n}\n\n/* =========================================================\n   6. R4: On-Demand Vision Image Overlay Translation\n   ========================================================= */\n.kct-img-overlay-host {\n  position: relative;\n  line-height: 0;\n}\n\n.kct-img-overlay-layer {\n  position: absolute;\n  pointer-events: none;\n  z-index: 6;\n  overflow: hidden;\n  box-sizing: border-box;\n}\n\nhtml.kct-mode-original .kct-img-overlay-layer,\n.kct-img-overlay-host > img[data-kct-img-mode=\"original\"] ~ .kct-img-overlay-layer {\n  display: none !important;\n}\n\n.kct-img-overlay-host:has(> picture > img[data-kct-img-mode=\"original\"]) > .kct-img-overlay-layer {\n  display: none !important;\n}\n\n.kct-img-overlay-block {\n  position: absolute;\n  box-sizing: border-box;\n  background-color: var(--kct-img-bg, #ffffff);\n  box-shadow: 0 0 0 2px var(--kct-img-bg, #ffffff);\n  color: var(--kct-img-fg, #1e293b);\n  font-family: var(--kct-font-sans);\n  line-height: 1.28;\n  padding: 1px 3px;\n  border-radius: 3px;\n  display: flex;\n  align-items: center;\n  white-space: normal;\n  word-break: break-word;\n  overflow: hidden;\n  pointer-events: auto;\n}\n\n.kct-img-overlay-block.kct-img-role-title {\n  font-weight: 700;\n  line-height: 1.22;\n}\n\n.kct-img-overlay-block.kct-img-role-badge {\n  font-weight: 600;\n  justify-content: center;\n  text-align: center;\n  border-radius: 999px;\n}\n\n.kct-img-overlay-block:hover {\n  z-index: 20;\n  overflow: visible;\n  height: auto !important;\n  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18), 0 0 0 1px var(--kct-accent);\n}\n\n/* =========================================================\n   Structure guard: when a translation lost a link or protected node,\n   keep the clickable original visible next to the translation.\n   ========================================================= */\nhtml.kct-mode-replace [data-kct-structure-fallback=\"1\"] > .kct-orig-wrap {\n  display: contents !important;\n}\n\nhtml.kct-mode-replace [data-kct-structure-fallback=\"1\"] > .kct-trans-wrap {\n  display: block;\n  color: var(--kct-bilingual-ink);\n  margin-top: 0.35em;\n  padding-left: 10px;\n  border-left: 2px solid var(--kct-hairline);\n  font-size: 0.94em;\n  line-height: 1.7;\n  font-weight: 400;\n  line-break: strict;\n  font-kerning: normal;\n  text-wrap: pretty;\n  text-autospace: normal;\n  text-rendering: optimizeLegibility;\n  -webkit-font-smoothing: antialiased;\n}\n";
 
   // ============================================================
   // 1. Storage Adapter (GM_getValue / GM.getValue ONLY on untrusted origins;
   //    localStorage fallback strictly restricted to trusted PWA origin)
   // ============================================================
-  function hasGmGet() {
-    return typeof GM_getValue === 'function' || (typeof GM !== 'undefined' && typeof GM.getValue === 'function');
-  }
-
   function hasGmSet() {
     return typeof GM_setValue === 'function' || (typeof GM !== 'undefined' && typeof GM.setValue === 'function');
   }
@@ -6615,23 +7163,34 @@
 
   let cachedSettings = buildDefaultUserscriptSettings();
 
-  async function initStoredSettings() {
+  // Rejects when storage cannot be read, so callers never mistake a failed read for empty settings.
+  async function loadFreshSettings() {
     let raw = null;
-    try {
-      if (typeof GM_getValue === 'function') {
-        raw = await Promise.resolve(GM_getValue(SETTINGS_KEY, null));
-      } else if (typeof GM !== 'undefined' && typeof GM.getValue === 'function') {
-        raw = await GM.getValue(SETTINGS_KEY, null);
-      }
-    } catch (_) {}
-
-    if (!raw && !hasGmGet() && isTrustedOriginForFallback()) {
-      try {
-        raw = localStorage.getItem(SETTINGS_KEY);
-      } catch (_) {}
+    if (typeof GM_getValue === 'function') {
+      raw = await GM_getValue(SETTINGS_KEY, null);
+    } else if (typeof GM !== 'undefined' && typeof GM.getValue === 'function') {
+      raw = await GM.getValue(SETTINGS_KEY, null);
+    } else if (isTrustedOriginForFallback()) {
+      raw = localStorage.getItem(SETTINGS_KEY);
     }
-    cachedSettings = parseStoredRawSettings(raw);
-    return cachedSettings;
+    return parseStoredRawSettings(raw);
+  }
+
+  // Reads and writes run one at a time.
+  let settingsTaskChain = Promise.resolve();
+  function enqueueSettingsTask(task) {
+    const run = settingsTaskChain.then(task);
+    settingsTaskChain = run.catch(() => {});
+    return run;
+  }
+
+  function refreshStoredSettings() {
+    return enqueueSettingsTask(async () => {
+      try {
+        cachedSettings = await loadFreshSettings();
+      } catch (_) {}
+      return cachedSettings;
+    });
   }
 
   function readStoredSettings() {
@@ -6658,8 +7217,20 @@
     return next;
   }
 
-  function writeStoredSettings(partial) {
-    const current = readStoredSettings();
+  // Other tabs may have saved since this page loaded, so a change is always merged into freshly read
+  // settings. `change` is a partial, or a function of the fresh settings that returns one (or null to skip).
+  function updateStoredSettings(change) {
+    return enqueueSettingsTask(async () => {
+      const current = await loadFreshSettings();
+      cachedSettings = current;
+      const partial = typeof change === 'function' ? change(current) : change;
+      if (!partial) return null;
+      cachedSettings = mergeSettings(current, partial);
+      return persistStoredSettings(cachedSettings);
+    });
+  }
+
+  function mergeSettings(current, partial) {
     const hasExplicitProfiles = Boolean(
       partial &&
       typeof partial.providerProfiles === 'object' &&
@@ -6681,18 +7252,8 @@
     if (next.fallbackProviderId === next.providerId) {
       next.fallbackProviderId = '';
     }
-    cachedSettings = next;
-    void persistStoredSettings(next);
     return next;
   }
-
-  // Override KCTConfig.getSettings / saveSettings so shared modules work seamlessly
-  globalThis.KCTConfig.getSettings = async () => readStoredSettings();
-  globalThis.KCTConfig.saveSettings = async (partial) => {
-    const next = writeStoredSettings(partial);
-    await persistStoredSettings(next);
-    return next;
-  };
 
   // ============================================================
   // 2. #nr_sync Zero-Typing Sync Decoder & Trusted PWA Bridge
@@ -6724,8 +7285,8 @@
     return '';
   }
 
-  async function applyNrSyncPayloadObject(payload, syncedAtOverride = null) {
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  function buildNrSyncPatch(payload, syncedAt, current) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
 
     const rawPid = String(payload.providerId || payload.p || '').trim();
     const rawProtoField = String(payload.protocol || payload.r || '').trim().toLowerCase();
@@ -6735,25 +7296,25 @@
       ? payload.apiKey
       : (Object.prototype.hasOwnProperty.call(payload, 'k') ? payload.k : undefined);
     const hasExplicitKey = typeof rawKey === 'string';
-    if (!hasExplicitKey && hasEndpointFields) return false;
+    if (!hasExplicitKey && hasEndpointFields) return null;
 
     const providerId = rawPid
       ? (PROVIDER_PRESETS[rawPid] ? rawPid : 'custom')
       : 'gemini';
     const preset = PROVIDER_PRESETS[providerId] || PROVIDER_PRESETS.gemini;
     const protocol = rawProtoField || String(preset.protocol || 'gemini').toLowerCase();
-    if (!['openai', 'gemini', 'anthropic'].includes(protocol)) return false;
+    if (!['openai', 'gemini', 'anthropic'].includes(protocol)) return null;
 
     const baseUrl = rawBaseField || preset.baseUrl || '';
     try {
       const parsed = new URL(baseUrl);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     } catch (_) {
-      return false;
+      return null;
     }
 
     const keyCheck = validateApiKey(rawKey ?? '');
-    if (!keyCheck.ok) return false;
+    if (!keyCheck.ok) return null;
     const apiKey = keyCheck.cleanKey;
     const model = String(payload.model || payload.m || preset.defaultModel || '').trim();
     const rawLang = String(payload.targetLang || payload.l || 'zh-TW').trim();
@@ -6763,11 +7324,7 @@
     const thinkingEffort = ['fastest', 'balanced', 'deep'].includes(rawEffort) ? rawEffort : 'fastest';
     const rawTypo = String(payload.typographyMatch || payload.t || 'native').trim();
     const typographyMatch = ['native', 'system', 'preserve'].includes(rawTypo) ? rawTypo : 'native';
-    const syncedAt = Number.isFinite(Number(syncedAtOverride)) && Number(syncedAtOverride) > 0
-      ? Number(syncedAtOverride)
-      : Date.now();
 
-    const current = readStoredSettings();
     const baseProfiles =
       payload.providerProfiles && typeof payload.providerProfiles === 'object' && !Array.isArray(payload.providerProfiles)
         ? { ...(current.providerProfiles || {}), ...payload.providerProfiles }
@@ -6798,9 +7355,40 @@
     if (typeof payload.customGlossary === 'string') {
       nextPatch.customGlossary = payload.customGlossary;
     }
-    const next = writeStoredSettings(nextPatch);
-    await persistStoredSettings(next);
-    return true;
+    return nextPatch;
+  }
+
+  function sameCredentials(a, b) {
+    const url = (p) => String(p?.baseUrl || '').trim().replace(/\/+$/, '');
+    return sanitizeApiKey(a?.apiKey) === sanitizeApiKey(b?.apiKey) && url(a) === url(b);
+  }
+
+  function replacesSavedCredentials(current, patch) {
+    const saved = Object.entries(current.providerProfiles || {}).filter(([id, p]) => isProfileSaved(id, p));
+    if (saved.length === 0) return false;
+    if (!sameCredentials(current, patch)) return true;
+    if (patch.fallbackProviderId && patch.fallbackProviderId !== current.fallbackProviderId) return true;
+    return saved.some(([id, p]) => !sameCredentials(p, patch.providerProfiles[id]));
+  }
+
+  // Automatic imports (link hash, PWA storage) ask first when they would replace saved credentials.
+  let pendingSync = null;
+
+  async function applyNrSyncPayloadObject(payload, syncedAt, { askBeforeReplacing = false } = {}) {
+    let conflict = null;
+    const next = await updateStoredSettings((current) => {
+      const patch = buildNrSyncPatch(payload, syncedAt, current);
+      if (patch && askBeforeReplacing && replacesSavedCredentials(current, patch)) {
+        conflict = { payload, syncedAt, host: new URL(patch.baseUrl).host };
+        return null;
+      }
+      return patch;
+    });
+    if (conflict) {
+      pendingSync = conflict;
+      showPendingSync();
+    }
+    return Boolean(next);
   }
 
   async function tryImportNrSyncInput(rawInput) {
@@ -6831,7 +7419,7 @@
 
     try {
       const payload = decodeBase64UrlJson(decodeURIComponent(token));
-      return await applyNrSyncPayloadObject(payload, Date.now());
+      return await applyNrSyncPayloadObject(payload, Date.now(), { askBeforeReplacing: true });
     } catch (_) {
       return false;
     } finally {
@@ -6857,16 +7445,16 @@
         (isLocalEndpoint(parsed.baseUrl) && Boolean(String(parsed.model || '').trim()));
       if (!incomingHasCreds) return false;
 
-      const current = readStoredSettings();
+      const current = await refreshStoredSettings();
       const currentHasCreds =
         Boolean(sanitizeApiKey(current.apiKey)) ||
         (isLocalEndpoint(current.baseUrl) && Boolean(String(current.model || '').trim()));
       const incomingTs = Number(parsed.syncedAt || 0);
       const currentTs = Number(current.syncedAt || 0);
-      if (currentHasCreds && incomingTs <= currentTs) {
+      if (currentHasCreds && incomingTs <= Math.max(currentTs, Number(current.syncDeclinedAt || 0))) {
         return false;
       }
-      return await applyNrSyncPayloadObject(parsed, incomingTs || Date.now());
+      return await applyNrSyncPayloadObject(parsed, incomingTs || Date.now(), { askBeforeReplacing: true });
     } catch (_) {
       return false;
     }
@@ -7094,7 +7682,7 @@
   }
 
   // ============================================================
-  // 4. LLM Request Engine (SSE fetch + GM_xmlhttpRequest CSP bypass fallback)
+  // 4. LLM Request Engine (GM_xmlhttpRequest; page fetch only on the trusted PWA origin)
   // ============================================================
   function buildStreamSystemPrompt(settings, pageContext) {
     const lang = resolveTargetLanguage(settings);
@@ -7230,7 +7818,7 @@
   }
 
   function buildUserscriptHttpError(status, statusText, rawBodyText, settings = null) {
-    const safeBody = redactAllUserscriptKeys(String(rawBodyText || '').slice(0, 260), settings);
+    const safeBody = redactAllUserscriptKeys(rawBodyText, settings).slice(0, 260);
     const msg = `HTTP ${status}: ${safeBody || statusText || 'Request failed'}`;
     const err = new Error(msg);
     err.isHttpError = true;
@@ -7350,12 +7938,16 @@
     }
   }
 
-  function callViaGmXhr(reqConfig, signal, settings = null) {
-    const gmXhr = typeof GM_xmlhttpRequest === 'function'
-      ? GM_xmlhttpRequest
-      : (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function' ? GM.xmlHttpRequest : null);
+  function getGmXhr() {
+    if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest;
+    return typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function' ? GM.xmlHttpRequest : null;
+  }
+
+  // onText receives the response text so far, for managers that report progress.
+  function callViaGmXhr(reqConfig, signal, settings = null, onText = null) {
+    const gmXhr = getGmXhr();
     if (!gmXhr) {
-      const netErr = new Error('此頁面 CSP 阻擋了直接連線，請在 Tampermonkey / Stay Userscript 環境執行');
+      const netErr = new Error('無法安全連線，請改用 Tampermonkey 或 Stay');
       netErr.errorCode = 'NETWORK_ERROR';
       return Promise.reject(netErr);
     }
@@ -7380,7 +7972,19 @@
         url: reqConfig.url,
         headers: reqConfig.headers,
         data: reqConfig.body,
-        timeout: 30000,
+        timeout: onText ? 90000 : 60000,
+        onprogress(res) {
+          if (settled || !onText || typeof res?.responseText !== 'string') return;
+          if (res.status && (res.status < 200 || res.status >= 300)) return;
+          try {
+            onText(res.responseText);
+          } catch (err) {
+            settled = true;
+            cleanup();
+            try { handle?.abort?.(); } catch (_) {}
+            reject(err);
+          }
+        },
         onload(res) {
           if (settled) return;
           settled = true;
@@ -7388,7 +7992,11 @@
           if (res.status >= 200 && res.status < 300) {
             resolve(res.responseText || '');
           } else {
-            reject(buildUserscriptHttpError(res.status, res.statusText || '', res.responseText || '', settings));
+            const httpErr = buildUserscriptHttpError(res.status, res.statusText || '', res.responseText || '', settings);
+            httpErr.retryAfterMs = parseUserscriptRetryAfterMs(
+              String(res.responseHeaders || '').match(/^retry-after:[ \t]*(.+?)\s*$/im)?.[1]
+            );
+            reject(httpErr);
           }
         },
         onerror() {
@@ -7422,6 +8030,69 @@
     if (status === 400 || status === 401 || status === 403 || status === 404) return false;
     if (status === 429 || status === 503 || status === 529 || status >= 500) return true;
     return code === 'OVERLOADED' || code === 'RATE_LIMIT' || code === 'SERVER_ERROR' || code === 'TIMEOUT' || code === 'NETWORK_ERROR' || Boolean(err?.retryable);
+  }
+
+  function createStreamReader(settings, handleLine) {
+    let sseBuf = '';
+    let ndjsonBuf = '';
+    let sawEvent = false;
+    const processSse = (raw) => {
+      const line = raw.trim();
+      if (!line.startsWith('data:')) return;
+      sawEvent = true;
+      const d = line.slice(5).trim();
+      if (!d || d === '[DONE]') return;
+      let chunkObj;
+      try {
+        chunkObj = JSON.parse(d);
+      } catch (_) {
+        return;
+      }
+      if (settings.protocol === 'anthropic') {
+        const ant = extractAnthropicStreamDelta(chunkObj);
+        if (ant.error) {
+          const sErr = new Error(redactAllUserscriptKeys(ant.error, settings));
+          sErr.errorCode = 'SERVER_ERROR';
+          sErr.retryable = true;
+          throw sErr;
+        }
+      }
+      if (chunkObj?.error) {
+        const msg = typeof chunkObj.error === 'string'
+          ? chunkObj.error
+          : (chunkObj.error.message || JSON.stringify(chunkObj.error));
+        const sErr = new Error(redactAllUserscriptKeys(msg, settings));
+        sErr.httpStatus = Number(chunkObj.error?.code || 0) || 0;
+        throw sErr;
+      }
+      const delta = extractDelta(settings.protocol, chunkObj);
+      if (delta) {
+        ndjsonBuf += delta;
+        let nl;
+        while ((nl = ndjsonBuf.indexOf('\n')) !== -1) {
+          const l = ndjsonBuf.slice(0, nl);
+          ndjsonBuf = ndjsonBuf.slice(nl + 1);
+          handleLine(l);
+        }
+      }
+    };
+    return {
+      push(text) {
+        sseBuf += text;
+        let nl;
+        while ((nl = sseBuf.indexOf('\n')) !== -1) {
+          const l = sseBuf.slice(0, nl);
+          sseBuf = sseBuf.slice(nl + 1);
+          processSse(l);
+        }
+      },
+      // Returns false when the response was not an event stream.
+      end() {
+        if (sseBuf.trim()) processSse(sseBuf);
+        if (ndjsonBuf.trim()) handleLine(ndjsonBuf);
+        return sawEvent;
+      }
+    };
   }
 
   const USERSCRIPT_CONNECT_TIMEOUT_MS = 25000;
@@ -7478,7 +8149,10 @@
         if (entry.idx >= 0 && entry.idx < uncached.length && !emitted.has(entry.idx)) {
           emitted.add(entry.idx);
           const item = uncached[entry.idx];
-          onItem(item, entry.text, false);
+          // A block that fails to render must not look like a failed request and be sent again.
+          try {
+            onItem(item, entry.text, false);
+          } catch (_) {}
           if (!isUserscriptEcho(item.text, entry.text, langInfo.id)) {
             toCache.push({ key: `${sig}::${item.key}`, zh: entry.text });
           }
@@ -7512,19 +8186,29 @@
         let retryAfterMs = 0;
 
         try {
-          const preferGmXhr =
-            Boolean(globalThis.__NATIVEREAD_PREFER_GM_XHR__) &&
-            (typeof GM_xmlhttpRequest === 'function' ||
-              (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function'));
-          if (preferGmXhr) {
-            if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
-            const rawResp = await callViaGmXhr(nonStreamConfig, signal, settings);
-            try {
-              const parsed = JSON.parse(rawResp);
-              const fullText = extractDelta(settings.protocol, parsed);
+          // Page script can wrap window.fetch and read the auth headers, so the key only goes through
+          // the userscript manager. Page fetch is used on the trusted PWA origin alone.
+          if (getGmXhr() || !isTrustedOriginForFallback()) {
+            clearTimeout(connectTimer);
+            connectTimer = null;
+            const streaming = !pageGlobal.__NATIVEREAD_PREFER_GM_XHR__;
+            const reader = createStreamReader(settings, handleLine);
+            let consumed = 0;
+            const feed = (text) => {
+              const fresh = text.slice(consumed);
+              consumed = Math.max(consumed, text.length);
+              if (fresh) reader.push(fresh);
+            };
+            const rawResp = String(
+              await callViaGmXhr(streaming ? reqConfig : nonStreamConfig, signal, settings, streaming ? feed : null) || ''
+            );
+            feed(rawResp);
+            if (!reader.end()) {
+              let fullText = rawResp;
+              try {
+                fullText = extractDelta(settings.protocol, JSON.parse(rawResp));
+              } catch (_) {}
               for (const l of String(fullText || '').split('\n')) handleLine(l);
-            } catch (_) {
-              for (const l of String(rawResp || '').split('\n')) handleLine(l);
             }
             succeeded = true;
             lastAttemptErr = null;
@@ -7536,6 +8220,12 @@
             headers: reqConfig.headers,
             body: reqConfig.body,
             signal: ctrl.signal
+          }).catch((fetchErr) => {
+            if (fetchErr?.name === 'AbortError') throw fetchErr;
+            const netErr = new Error('網路請求失敗');
+            netErr.errorCode = 'NETWORK_ERROR';
+            netErr.retryable = true;
+            throw netErr;
           });
           clearTimeout(connectTimer);
           connectTimer = null;
@@ -7549,47 +8239,7 @@
           if (response.body) {
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
-            let sseBuf = '';
-            let ndjsonBuf = '';
-            const processSse = (raw) => {
-              const line = raw.trim();
-              if (!line.startsWith('data:')) return;
-              const d = line.slice(5).trim();
-              if (!d || d === '[DONE]') return;
-              let chunkObj;
-              try {
-                chunkObj = JSON.parse(d);
-              } catch (_) {
-                return;
-              }
-              if (settings.protocol === 'anthropic') {
-                const ant = extractAnthropicStreamDelta(chunkObj);
-                if (ant.error) {
-                  const sErr = new Error(redactAllUserscriptKeys(ant.error, settings));
-                  sErr.errorCode = 'SERVER_ERROR';
-                  sErr.retryable = true;
-                  throw sErr;
-                }
-              }
-              if (chunkObj?.error) {
-                const msg = typeof chunkObj.error === 'string'
-                  ? chunkObj.error
-                  : (chunkObj.error.message || JSON.stringify(chunkObj.error));
-                const sErr = new Error(redactAllUserscriptKeys(msg, settings));
-                sErr.httpStatus = Number(chunkObj.error?.code || 0) || 0;
-                throw sErr;
-              }
-              const delta = extractDelta(settings.protocol, chunkObj);
-              if (delta) {
-                ndjsonBuf += delta;
-                let nl;
-                while ((nl = ndjsonBuf.indexOf('\n')) !== -1) {
-                  const l = ndjsonBuf.slice(0, nl);
-                  ndjsonBuf = ndjsonBuf.slice(nl + 1);
-                  handleLine(l);
-                }
-              }
-            };
+            const streamReader = createStreamReader(settings, handleLine);
             while (true) {
               if (chunkTimer) clearTimeout(chunkTimer);
               timedOut = false;
@@ -7599,17 +8249,10 @@
               }, USERSCRIPT_CHUNK_TIMEOUT_MS);
               const { value, done } = await reader.read();
               if (done) break;
-              sseBuf += decoder.decode(value, { stream: true });
-              let nl;
-              while ((nl = sseBuf.indexOf('\n')) !== -1) {
-                const l = sseBuf.slice(0, nl);
-                sseBuf = sseBuf.slice(nl + 1);
-                processSse(l);
-              }
+              streamReader.push(decoder.decode(value, { stream: true }));
             }
             if (chunkTimer) { clearTimeout(chunkTimer); chunkTimer = null; }
-            if (sseBuf.trim()) processSse(sseBuf);
-            if (ndjsonBuf.trim()) handleLine(ndjsonBuf);
+            streamReader.end();
           } else {
             const rawText = await response.text();
             for (const l of rawText.split('\n')) handleLine(l);
@@ -7629,28 +8272,6 @@
             tErr.errorCode = 'TIMEOUT';
             tErr.retryable = true;
             attemptErr = tErr;
-          } else if (
-            !globalThis.__NATIVEREAD_PREFER_GM_XHR__ &&
-            !err?.isHttpError &&
-            err?.name !== 'AbortError'
-          ) {
-            // Transport / CSP connect-src error ONLY: fall back to GM_xmlhttpRequest!
-            try {
-              const rawResp = await callViaGmXhr(nonStreamConfig, signal, settings);
-              try {
-                const parsed = JSON.parse(rawResp);
-                const fullText = extractDelta(settings.protocol, parsed);
-                for (const l of String(fullText || '').split('\n')) handleLine(l);
-              } catch (_) {
-                for (const l of String(rawResp || '').split('\n')) handleLine(l);
-              }
-              succeeded = true;
-              lastAttemptErr = null;
-              break;
-            } catch (gmErr) {
-              if (signal?.aborted) throw gmErr;
-              attemptErr = gmErr;
-            }
           }
           lastAttemptErr = attemptErr;
           const status = Number(attemptErr?.httpStatus || 0);
@@ -7658,7 +8279,7 @@
           if (!canRetry) {
             break;
           }
-          const waitMs = computeUserscriptBackoffMs(status, attempt, retryAfterMs);
+          const waitMs = computeUserscriptBackoffMs(status, attempt, attemptErr?.retryAfterMs || retryAfterMs);
           await sleepUserscriptWithAbort(waitMs, signal);
         } finally {
           if (connectTimer) clearTimeout(connectTimer);
@@ -7839,6 +8460,8 @@
       state.lastHrefPath = nextHrefPath;
       const wasActive = state.isPageActive;
       revertPageTranslation();
+      // Starting while 原文 is selected would spend quota on translations nobody can see.
+      if (state.settings.displayMode === 'original') return;
       if (wasActive || isHostWhitelisted(location.hostname, state.settings)) {
         setTimeout(() => {
           if (!state.isPageActive) startPageTranslation();
@@ -7944,6 +8567,23 @@
     updatePillStatus();
   }
 
+  function setDisplayMode(mode) {
+    const seq = ++displayModeSeq;
+    state.settings = { ...state.settings, displayMode: mode };
+    KCTRenderer.applyDisplayModeClass({ ...state.settings, enabled: true });
+    updatePillStatus();
+    updateStoredSettings({ displayMode: mode }).then((saved) => {
+      if (seq === displayModeSeq) state.settings = saved;
+    }).catch(() => {});
+  }
+
+  // Every explicit or automatic start goes through here so the result is visible.
+  function beginTranslation() {
+    if (state.settings.displayMode === 'original') setDisplayMode('replace');
+    if (state.isPageActive) revertPageTranslation();
+    startPageTranslation();
+  }
+
   function revertPageTranslation() {
     state.translationEpoch += 1;
     if (state.activeController) {
@@ -7974,13 +8614,36 @@
   // 6. Shadow DOM Edge Tab ("NR") + Expandable Pill + Settings Modal
   // ============================================================
   let uiRefs = null;
+  let displayModeSeq = 0;
+
+  // Page script can dispatch synthetic clicks; only real ones may act on settings or spend quota.
+  function onUserClick(el, handler) {
+    el.addEventListener('click', (e) => {
+      if (e?.isTrusted === false) return;
+      handler(e);
+    });
+  }
+
+  // Keystrokes and pastes cross the shadow boundary, which would let page listeners read a key being
+  // entered. Stopping them at window hides them from the document; typing itself is unaffected.
+  function hideTypingFromPage(host) {
+    const stop = (e) => {
+      if (e.target === host) e.stopImmediatePropagation();
+    };
+    for (const type of [
+      'keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'paste', 'copy', 'cut',
+      'compositionstart', 'compositionupdate', 'compositionend'
+    ]) {
+      window.addEventListener?.(type, stop, true);
+    }
+  }
 
   function buildShadowUI() {
     if (uiRefs || !document.body) return;
     const host = document.createElement('div');
     host.setAttribute('data-kct-ui', 'userscript-host');
     host.setAttribute('translate', 'no');
-    const shadow = host.attachShadow({ mode: 'open' });
+    const shadow = host.attachShadow({ mode: 'closed' });
 
     const style = document.createElement('style');
     style.textContent = `
@@ -8264,7 +8927,6 @@
     const syncLabel = document.createElement('label');
     syncLabel.style.fontSize = '11.5px';
     syncLabel.style.fontWeight = '600';
-    syncLabel.style.color = '#e2e8f0';
     syncLabel.textContent = '從電腦匯入';
     const syncRow = document.createElement('div');
     syncRow.className = 'nr-sync-row';
@@ -8316,7 +8978,7 @@
 
     const apiKeyInput = document.createElement('input');
     apiKeyInput.type = 'password';
-    apiKeyInput.placeholder = '';
+    apiKeyInput.autocomplete = 'off';
 
     const modelInput = document.createElement('input');
     modelInput.type = 'text';
@@ -8340,7 +9002,7 @@
       protocolSelect.value = prof?.protocol || preset.protocol || 'openai';
       baseUrlInput.value = prof?.baseUrl || preset.baseUrl || '';
       modelInput.value = prof?.model || preset.defaultModel || '';
-      apiKeyInput.value = prof?.apiKey || '';
+      showKeyField(pid);
     });
 
     const modalActions = document.createElement('div');
@@ -8370,11 +9032,39 @@
     );
     modalBackdrop.appendChild(modal);
 
+    // Asks before an automatic sync replaces saved credentials
+    const syncConfirm = document.createElement('div');
+    syncConfirm.className = 'nr-modal-backdrop';
+    syncConfirm.hidden = true;
+    const syncConfirmBox = document.createElement('div');
+    syncConfirmBox.className = 'nr-modal';
+    syncConfirmBox.setAttribute('role', 'alertdialog');
+    const syncConfirmTitle = document.createElement('h3');
+    syncConfirmTitle.className = 'nr-modal-title';
+    syncConfirmTitle.textContent = '要取代目前的設定嗎？';
+    const syncConfirmText = document.createElement('div');
+    const syncConfirmActions = document.createElement('div');
+    syncConfirmActions.className = 'nr-modal-actions';
+    const syncKeepBtn = document.createElement('button');
+    syncKeepBtn.id = 'nr-sync-keep';
+    syncKeepBtn.type = 'button';
+    syncKeepBtn.className = 'nr-btn is-primary';
+    syncKeepBtn.textContent = '保留目前設定';
+    const syncReplaceBtn = document.createElement('button');
+    syncReplaceBtn.id = 'nr-sync-replace';
+    syncReplaceBtn.type = 'button';
+    syncReplaceBtn.className = 'nr-btn';
+    syncReplaceBtn.textContent = '取代';
+    syncConfirmActions.append(syncReplaceBtn, syncKeepBtn);
+    syncConfirmBox.append(syncConfirmTitle, syncConfirmText, syncConfirmActions);
+    syncConfirm.appendChild(syncConfirmBox);
+
     const toast = document.createElement('div');
     toast.className = 'nr-toast';
     toast.hidden = true;
 
-    shadow.append(style, edgeTab, pill, modalBackdrop, toast);
+    shadow.append(style, edgeTab, pill, modalBackdrop, syncConfirm, toast);
+    hideTypingFromPage(host);
     document.body.appendChild(host);
 
     uiRefs = {
@@ -8401,6 +9091,8 @@
       langSelect,
       cancelModalBtn,
       saveModalBtn,
+      syncConfirm,
+      syncConfirmText,
       toast
     };
 
@@ -8415,6 +9107,8 @@
       moved = false;
       edgeTab.setPointerCapture(e.pointerId);
     });
+    // The click after a drag must not open the pill; touch drags may never send that click.
+    const endDrag = () => { setTimeout(() => { moved = false; }, 300); };
     edgeTab.addEventListener('pointermove', (e) => {
       if (!edgeTab.hasPointerCapture(e.pointerId)) return;
       const dy = dragStartY - e.clientY;
@@ -8428,51 +9122,43 @@
       if (edgeTab.hasPointerCapture(e.pointerId)) {
         edgeTab.releasePointerCapture(e.pointerId);
       }
-      if (!moved) {
-        edgeTab.hidden = true;
-        pill.hidden = false;
+      endDrag();
+    });
+    edgeTab.addEventListener('pointercancel', endDrag);
+    // Open on click, not pointerup: otherwise a tap's click lands on the pill button now under the finger.
+    onUserClick(edgeTab, (e) => {
+      if (moved && e.detail !== 0) {
+        moved = false;
+        return;
       }
+      edgeTab.hidden = true;
+      pill.hidden = false;
     });
 
-    globalThis.__NATIVEREAD_OPEN_PILL__ = () => {
+    pageGlobal.__NATIVEREAD_OPEN_PILL__ = () => {
       edgeTab.hidden = true;
       pill.hidden = false;
       if (!state.isPageActive) {
-        startPageTranslation();
+        beginTranslation();
       }
     };
 
-    translateBtn.addEventListener('click', () => {
-      if (state.isPageActive) {
-        revertPageTranslation();
-      }
-      startPageTranslation();
-    });
+    onUserClick(translateBtn, beginTranslation);
 
-    const setDisplayMode = (mode) => {
-      state.settings = writeStoredSettings({ displayMode: mode });
-      KCTRenderer.applyDisplayModeClass({ ...state.settings, enabled: true });
-      modeReplaceBtn.classList.toggle('is-active', mode === 'replace');
-      modeBilingualBtn.classList.toggle('is-active', mode === 'bilingual');
-      modeOrigBtn.classList.toggle('is-active', mode === 'original');
+    const chooseDisplayMode = (mode) => {
+      setDisplayMode(mode);
       if (!state.isPageActive && mode !== 'original') {
         startPageTranslation();
       }
     };
 
-    globalThis.__NATIVEREAD_TRANSLATE_NOW__ = () => {
-      if (state.isPageActive) {
-        revertPageTranslation();
-      }
-      startPageTranslation();
-    };
-    globalThis.__NATIVEREAD_SET_MODE__ = (mode) => {
+    pageGlobal.__NATIVEREAD_TRANSLATE_NOW__ = beginTranslation;
+    pageGlobal.__NATIVEREAD_SET_MODE__ = (mode) => {
       const normalized = mode === 'bilingual' || mode === 'original' ? mode : 'replace';
-      setDisplayMode(normalized);
+      chooseDisplayMode(normalized);
     };
-    globalThis.__NATIVEREAD_RELOAD_SETTINGS__ = async () => {
-      await initStoredSettings();
-      state.settings = readStoredSettings();
+    pageGlobal.__NATIVEREAD_RELOAD_SETTINGS__ = async () => {
+      state.settings = await refreshStoredSettings();
       updatePillStatus();
       return {
         hasKey: Boolean(sanitizeApiKey(state.settings?.apiKey)) || isLocalEndpoint(state.settings?.baseUrl || ''),
@@ -8480,7 +9166,7 @@
         targetLang: state.settings?.targetLang || 'zh-TW'
       };
     };
-    globalThis.__NATIVEREAD_GET_STATE__ = () => ({
+    pageGlobal.__NATIVEREAD_GET_STATE__ = () => ({
       isPageActive: Boolean(state.isPageActive),
       isTranslating: Boolean(state.isTranslating),
       totalTranslated: Number(state.totalTranslated || 0),
@@ -8490,49 +9176,68 @@
       lastErrorMsg: String(state.lastErrorMsg || '')
     });
 
-    modeReplaceBtn.addEventListener('click', () => setDisplayMode('replace'));
-    modeBilingualBtn.addEventListener('click', () => setDisplayMode('bilingual'));
-    modeOrigBtn.addEventListener('click', () => setDisplayMode('original'));
+    onUserClick(modeReplaceBtn, () => chooseDisplayMode('replace'));
+    onUserClick(modeBilingualBtn, () => chooseDisplayMode('bilingual'));
+    onUserClick(modeOrigBtn, () => chooseDisplayMode('original'));
 
-    starBtn.addEventListener('click', () => {
+    onUserClick(starBtn, async () => {
       const hostName = normalizeHostname(location.hostname);
-      const cur = Array.isArray(state.settings.autoTranslateHosts) ? state.settings.autoTranslateHosts : [];
-      const exists = isHostWhitelisted(hostName, state.settings);
-      const nextHosts = exists
-        ? cur.filter((h) => !(hostName === h || hostName.endsWith(`.${h}`)))
-        : [...cur, hostName];
-      state.settings = writeStoredSettings({ autoTranslateHosts: nextHosts });
+      const turnOff = isHostWhitelisted(hostName, state.settings);
+      try {
+        state.settings = await updateStoredSettings(({ autoTranslateHosts }) => ({
+          autoTranslateHosts: turnOff
+            ? autoTranslateHosts.filter((h) => !(hostName === h || hostName.endsWith(`.${h}`)))
+            : [...autoTranslateHosts, hostName]
+        }));
+      } catch (_) {
+        showToast('設定無法儲存，請再試一次');
+      }
       updatePillStatus();
     });
 
-    gearBtn.addEventListener('click', () => openSettingsModal());
-    cancelModalBtn.addEventListener('click', () => { modalBackdrop.hidden = true; });
+    onUserClick(gearBtn, async () => {
+      state.settings = await refreshStoredSettings();
+      openSettingsModal();
+    });
+    onUserClick(cancelModalBtn, closeSettingsModal);
 
-    openSyncPageBtn.addEventListener('click', () => {
+    onUserClick(openSyncPageBtn, () => {
       try {
         window.open('https://chih-kai-wang.github.io/native-read/', '_blank', 'noopener');
       } catch (_) {}
     });
 
-    importSyncBtn.addEventListener('click', async () => {
+    onUserClick(importSyncBtn, async () => {
       const ok = await tryImportNrSyncInput(syncLinkInput.value);
       if (!ok) {
         showToast('同步連結格式無效或金鑰不合法');
         return;
       }
       state.settings = readStoredSettings();
-      syncLinkInput.value = '';
-      openSettingsModal();
-      modalBackdrop.hidden = true;
-      updatePillStatus();
+      closeSettingsModal();
       showToast('已匯入電腦端設定！');
-      if (state.isPageActive) {
-        revertPageTranslation();
-      }
-      startPageTranslation();
+      beginTranslation();
     });
 
-    saveModalBtn.addEventListener('click', () => {
+    onUserClick(syncKeepBtn, () => {
+      const declinedAt = pendingSync?.syncedAt;
+      pendingSync = null;
+      syncConfirm.hidden = true;
+      if (declinedAt) updateStoredSettings({ syncDeclinedAt: declinedAt }).catch(() => {});
+    });
+
+    onUserClick(syncReplaceBtn, async () => {
+      const sync = pendingSync;
+      pendingSync = null;
+      syncConfirm.hidden = true;
+      if (!sync) return;
+      const ok = await applyNrSyncPayloadObject(sync.payload, sync.syncedAt).catch(() => false);
+      state.settings = readStoredSettings();
+      updatePillStatus();
+      showToast(ok ? '已更新翻譯設定' : '設定無法儲存，請再試一次');
+    });
+
+    onUserClick(saveModalBtn, async () => {
       const pid = providerSelect.value;
       const preset = PROVIDER_PRESETS[pid] || PROVIDER_PRESETS.gemini;
       const nextUrl = String(baseUrlInput.value || preset.baseUrl || '').trim();
@@ -8553,35 +9258,73 @@
       }
       const nextProtocol = protocolSelect.value || preset.protocol || 'openai';
       const nextModel = modelInput.value.trim() || preset.defaultModel || '';
-      const mergedProfiles = normalizeProviderProfiles(state.settings?.providerProfiles, {
-        providerId: pid,
-        protocol: nextProtocol,
-        baseUrl: nextUrl,
-        apiKey: keyCheck.cleanKey,
-        model: nextModel
-      });
-      state.settings = writeStoredSettings({
-        providerId: pid,
-        protocol: nextProtocol,
-        baseUrl: nextUrl,
-        apiKey: keyCheck.cleanKey,
-        model: nextModel,
-        providerProfiles: mergedProfiles,
-        targetLang: langSelect.value
-      });
-      modalBackdrop.hidden = true;
-      if (state.isPageActive) {
-        revertPageTranslation();
+      const targetLang = langSelect.value;
+      let needsKey = false;
+      let saved = null;
+      try {
+        saved = await updateStoredSettings((current) => {
+          let apiKey = keyCheck.cleanKey;
+          const stored = current.providerProfiles[pid];
+          if (!apiKey && stored?.apiKey) {
+            // A blank field keeps the stored key, but never sends it to a different server.
+            if (sameOrigin(stored.baseUrl, nextUrl)) {
+              apiKey = stored.apiKey;
+            } else if (!isLocalEndpoint(nextUrl)) {
+              needsKey = true;
+              return null;
+            }
+          }
+          const active = { providerId: pid, protocol: nextProtocol, baseUrl: nextUrl, apiKey, model: nextModel };
+          return {
+            ...active,
+            providerProfiles: normalizeProviderProfiles(current.providerProfiles, active),
+            targetLang
+          };
+        });
+      } catch (_) {}
+      if (!saved) {
+        showToast(needsKey ? '服務網址已變更，請重新輸入 API Key' : '設定無法儲存，請再試一次');
+        return;
       }
-      startPageTranslation();
+      state.settings = saved;
+      closeSettingsModal();
+      beginTranslation();
     });
 
-    closeBtn.addEventListener('click', () => {
+    onUserClick(closeBtn, () => {
       pill.hidden = true;
       edgeTab.hidden = false;
     });
 
     updatePillStatus();
+  }
+
+  function sameOrigin(a, b) {
+    try {
+      return new URL(a).origin === new URL(b).origin;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // The stored key never enters the DOM, where page script could read it.
+  function showKeyField(providerId) {
+    const hasKey = Boolean(sanitizeApiKey(state.settings?.providerProfiles?.[providerId]?.apiKey));
+    uiRefs.apiKeyInput.value = '';
+    uiRefs.apiKeyInput.placeholder = hasKey ? '已儲存，留空則沿用' : '';
+  }
+
+  function closeSettingsModal() {
+    uiRefs.modalBackdrop.hidden = true;
+    uiRefs.apiKeyInput.value = '';
+    uiRefs.syncLinkInput.value = '';
+  }
+
+  function showPendingSync() {
+    if (!uiRefs || !pendingSync) return;
+    uiRefs.syncConfirmText.textContent =
+      `同步設定與你已儲存的 API Key 不同。取代後，翻譯內容會傳送到 ${pendingSync.host}。`;
+    uiRefs.syncConfirm.hidden = false;
   }
 
   function openSettingsModal() {
@@ -8596,7 +9339,7 @@
     uiRefs.providerSelect.value = pid;
     if (uiRefs.protocolSelect) uiRefs.protocolSelect.value = state.settings.protocol || preset.protocol || 'openai';
     if (uiRefs.baseUrlInput) uiRefs.baseUrlInput.value = state.settings.baseUrl || preset.baseUrl || '';
-    uiRefs.apiKeyInput.value = state.settings.apiKey || '';
+    showKeyField(pid);
     uiRefs.modelInput.value = state.settings.model || '';
     uiRefs.langSelect.value = state.settings.targetLang || 'zh-TW';
     uiRefs.modalBackdrop.hidden = false;
@@ -8617,6 +9360,15 @@
     const whitelisted = isHostWhitelisted(location.hostname, state.settings);
     uiRefs.starBtn.classList.toggle('is-active', whitelisted);
     uiRefs.starBtn.setAttribute('aria-pressed', String(whitelisted));
+    const mode = state.settings.displayMode || 'replace';
+    for (const [btn, id] of [
+      [uiRefs.modeReplaceBtn, 'replace'],
+      [uiRefs.modeBilingualBtn, 'bilingual'],
+      [uiRefs.modeOrigBtn, 'original']
+    ]) {
+      btn.classList.toggle('is-active', mode === id);
+      btn.setAttribute('aria-pressed', String(mode === id));
+    }
 
     if (state.lastErrorMsg) {
       uiRefs.statusSpan.textContent = state.lastErrorMsg;
@@ -8636,13 +9388,22 @@
   // ============================================================
   async function boot() {
     if (!KCTSiteAnalyzer.isTopFrame()) return;
-    await initStoredSettings();
+    await refreshStoredSettings();
     let synced = await checkAndApplyNrSyncHash();
-    if (!synced) {
+    if (!synced && !pendingSync) {
       synced = await trySyncFromTrustedPwaStorage();
     }
     state.settings = readStoredSettings();
     buildShadowUI();
+    showPendingSync();
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      void refreshStoredSettings().then((settings) => {
+        state.settings = settings;
+        if (state.isPageActive) KCTRenderer.applyDisplayModeClass({ ...settings, enabled: true });
+        updatePillStatus();
+      });
+    });
     if (synced) {
       showToast('已從電腦端同步 API Key 與偏好設定！');
     }
@@ -8668,8 +9429,8 @@
         })();
       });
     }
-    if (globalThis.__NATIVEREAD_AUTO_START__ === true || isHostWhitelisted(location.hostname, state.settings)) {
-      startPageTranslation();
+    if (pageGlobal.__NATIVEREAD_AUTO_START__ === true || isHostWhitelisted(location.hostname, state.settings)) {
+      beginTranslation();
     }
   }
 
@@ -8679,3 +9440,5 @@
     void boot();
   }
 })();
+
+})(globalThis, { scheduler: globalThis.scheduler });

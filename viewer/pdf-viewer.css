@@ -171,6 +171,21 @@
   background: var(--nr-error);
 }
 
+.nr-status[data-state="incomplete"] {
+  color: var(--nr-warn);
+}
+
+.nr-status[data-state="incomplete"] .nr-status-dot {
+  background: var(--nr-warn);
+}
+
+/* The count is the message, so it is never cut to an ellipsis when there is room for it */
+@media (min-width: 641px) {
+  .nr-status[data-state="incomplete"] {
+    flex: none;
+  }
+}
+
 .nr-status-text {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -426,6 +441,35 @@
   gap: 10px;
 }
 
+.nr-password-form {
+  margin-top: 24px;
+}
+
+.nr-password-form > .nr-secondary-btn {
+  margin-top: 16px;
+}
+
+.nr-password-error {
+  margin: 8px 0 0;
+  color: var(--nr-error);
+}
+
+/* ---------- Short message that leaves the document in place ---------- */
+.nr-notice {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  z-index: 260;
+  max-width: calc(100vw - 32px);
+  padding: 10px 18px;
+  border: 1px solid var(--nr-border-strong);
+  border-radius: var(--nr-r-control);
+  background: var(--nr-surface);
+  box-shadow: var(--nr-shadow-float);
+  overflow-wrap: anywhere;
+  transform: translateX(-50%);
+}
+
 /* ---------- Pages and the three modes ---------- */
 .nr-pages-container {
   width: 100%;
@@ -471,6 +515,7 @@
 .nr-page-loader {
   position: absolute;
   inset: 0;
+  z-index: 3; /* above translated paragraphs while the canvas is released */
   display: flex;
   align-items: center;
   justify-content: center;
@@ -478,6 +523,24 @@
   color: #5b6784;
   font-size: 13px;
   pointer-events: none;
+}
+
+/* On the sheet itself, which is white in both themes */
+.nr-page-notice {
+  position: absolute;
+  inset: 24px 24px auto;
+  z-index: 3;
+  padding: 16px 20px;
+  border: 1px solid #b9c2d6;
+  border-radius: var(--nr-r-control);
+  background: #ffffff;
+  color: #121a33;
+  font-size: 15px;
+}
+
+.nr-page-notice p {
+  margin: 4px 0 0;
+  color: #46526f;
 }
 
 .nr-page-num-badge {
@@ -546,6 +609,17 @@
   z-index: 25;
 }
 
+.nr-pdf-para:focus-visible {
+  outline: 2px solid #1f3fae;
+  outline-offset: 1px;
+  z-index: 27;
+}
+
+.nr-pdf-para.is-dark-bg:focus-visible {
+  outline-color: #adc1ff;
+}
+
+.nr-pdf-para.is-clipped:focus-visible,
 .nr-pdf-para.is-clipped:hover {
   overflow: visible;
   height: auto !important;

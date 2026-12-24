@@ -564,6 +564,9 @@
     }
     if (/\/(v\d+|openai|compatible-mode\/v1|api\/paas\/v\d+|openai\/deployments\/[^/]+)$/i.test(pathname) || (isAzureOpenAIEndpoint(raw) && pathname && pathname !== '/')) {
       parsed.pathname = `${pathname}/chat/completions`;
+    } else if (!pathname && isAzureOpenAIEndpoint(raw)) {
+      // The Azure portal shows the bare resource URL without the API path
+      parsed.pathname = '/openai/v1/chat/completions';
     } else {
       parsed.pathname = `${pathname}/v1/chat/completions`;
     }
@@ -1062,6 +1065,33 @@
     return /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(String(baseUrl || '').trim());
   }
 
+  // Self-hosted servers (this machine or the local network) usually run without a key
+  function allowsEmptyApiKey(providerId, baseUrl) {
+    return ['custom', 'ollama', 'lmstudio'].includes(String(providerId || '').trim()) || isLocalEndpoint(baseUrl);
+  }
+
+  // A model server that answers 403 is rejecting the extension's origin, not a key.
+  // Returns '' when the 403 should keep its normal meaning.
+  function describeLocalForbidden(settings) {
+    const providerId = String(settings?.providerId || '').trim();
+    const baseUrl = String(settings?.baseUrl || '').trim();
+    let port = '';
+    try {
+      port = new URL(baseUrl).port;
+    } catch (_) {}
+    const prefix = '本機模型服務拒絕了擴充功能的請求。';
+    if (providerId === 'ollama' || port === '11434') {
+      return `${prefix}請將 OLLAMA_ORIGINS 設為 chrome-extension://*，再重新啟動 Ollama`;
+    }
+    if (providerId === 'lmstudio' || port === '1234') {
+      return `${prefix}請在 LM Studio 的伺服器設定開啟 CORS，再重新啟動伺服器`;
+    }
+    if (isLocalEndpoint(baseUrl) && !sanitizeApiKey(settings?.apiKey)) {
+      return `${prefix}請在該服務的設定中允許瀏覽器擴充功能連線`;
+    }
+    return '';
+  }
+
   const EXTENSIONLESS_PDF_HOSTS = new Set([
     'arxiv.org',
     'export.arxiv.org',
@@ -1262,7 +1292,29 @@
 
   let settingsSaveChain = Promise.resolve();
 
-  function saveSettings(partial) {
+  // Adds incoming profiles to the saved ones; a profile without a key never erases a saved key.
+  function mergeProviderProfiles(saved, incoming) {
+    const out = { ...(saved || {}) };
+    for (const [pid, prof] of Object.entries(incoming || {})) {
+      if (sanitizeApiKey(out[pid]?.apiKey) && !sanitizeApiKey(prof?.apiKey)) continue;
+      out[pid] = prof;
+    }
+    return out;
+  }
+
+  function connectionFingerprint(settings) {
+    const pick = (p) => [p?.protocol || '', p?.baseUrl || '', p?.apiKey || '', p?.model || ''];
+    const profiles = settings?.providerProfiles || {};
+    return JSON.stringify([
+      settings?.providerId || '',
+      pick(settings),
+      Object.keys(profiles).sort().map((pid) => [pid, pick(profiles[pid])])
+    ]);
+  }
+
+  // providerProfiles in `partial` replaces the saved set (the options page deletes profiles that way);
+  // sync imports pass mergeProfiles so providers saved only here survive.
+  function saveSettings(partial, { mergeProfiles = false } = {}) {
     const run = settingsSaveChain.then(async () => {
       const current = await getSettings();
       const hasExplicitProfiles =
@@ -1270,7 +1322,11 @@
         typeof partial.providerProfiles === 'object' &&
         partial.providerProfiles !== null &&
         !Array.isArray(partial.providerProfiles);
-      const baseProfiles = hasExplicitProfiles ? partial.providerProfiles : current.providerProfiles;
+      const baseProfiles = !hasExplicitProfiles
+        ? current.providerProfiles
+        : mergeProfiles
+          ? mergeProviderProfiles(current.providerProfiles, partial.providerProfiles)
+          : partial.providerProfiles;
       const next = {
         ...current,
         ...(partial && typeof partial === 'object' ? partial : {}),
@@ -1290,6 +1346,13 @@
         next.fallbackProviderId = '';
       }
       next.providerProfiles = normalizeProviderProfiles(next.providerProfiles, next);
+      // Stamp local connection edits so an older PWA copy cannot win. Callers may pass a whole settings
+      // object, so an unchanged syncedAt counts as "none given"; imports bring their own.
+      const carriesNewStamp =
+        partial?.syncedAt !== undefined && Number(partial.syncedAt || 0) !== Number(current.syncedAt || 0);
+      if (!carriesNewStamp && connectionFingerprint(next) !== connectionFingerprint(current)) {
+        next.syncedAt = Date.now();
+      }
       await chrome.storage.local.set({ [SETTINGS_KEY]: next });
       return next;
     });
@@ -1377,8 +1440,7 @@
     const rawUrl = profile.baseUrl !== undefined ? profile.baseUrl : (PROVIDER_PRESETS[providerId]?.baseUrl || '');
     const url = String(rawUrl || '').trim();
     const model = String(profile.model || '').trim();
-    if (isLocalEndpoint(url) && model) return true;
-    if (providerId === 'custom' && url && model) return true;
+    if (allowsEmptyApiKey(providerId, url) && url && model) return true;
     return false;
   }
 
@@ -1388,7 +1450,7 @@
     const url = String(rawUrl || '').trim();
     const model = String(profile?.model || PROVIDER_PRESETS[providerId]?.defaultModel || '').trim();
     const hasKey = Boolean(sanitizeApiKey(profile?.apiKey));
-    return Boolean(model) && (hasKey || isLocalEndpoint(url));
+    return Boolean(model) && (hasKey || allowsEmptyApiKey(providerId, url));
   }
 
   function listSavedProviders(settings) {
@@ -1458,7 +1520,7 @@
       const curUrl = String(cur.baseUrl ?? curPreset?.baseUrl ?? '').trim();
       const curModel = String(cur.model || '').trim();
       const isNonDefaultModel = Boolean(curModel && curModel !== (curPreset?.defaultModel || ''));
-      if (curKey || (isLocalEndpoint(curUrl) && curModel) || isNonDefaultModel || Object.prototype.hasOwnProperty.call(nextProfiles, curId)) {
+      if (curKey || (allowsEmptyApiKey(curId, curUrl) && curModel) || isNonDefaultModel || Object.prototype.hasOwnProperty.call(nextProfiles, curId)) {
         nextProfiles[curId] = {
           protocol: String(cur.protocol || curPreset?.protocol || 'openai').trim(),
           baseUrl: curUrl,
@@ -1560,6 +1622,17 @@
         rawMsg,
         retryable: false,
         suggestSwitch: false
+      };
+    }
+
+    // Checked before 401/403, and by text too, because some callers only pass the message on
+    if (code === 'LOCAL_FORBIDDEN' || /本機模型服務拒絕了/.test(rawMsg)) {
+      return {
+        shortMsg: '本機模型拒絕連線',
+        detailMsg: rawMsg || '本機模型服務拒絕了擴充功能的請求，請檢查該服務的連線設定',
+        rawMsg,
+        retryable: false,
+        suggestSwitch: true
       };
     }
 
@@ -1699,6 +1772,8 @@
     extractAnthropicText,
     extractAnthropicStreamDelta,
     isLocalEndpoint,
+    allowsEmptyApiKey,
+    describeLocalForbidden,
     sanitizeApiKey,
     validateApiKey,
     normalizeProviderProfiles,

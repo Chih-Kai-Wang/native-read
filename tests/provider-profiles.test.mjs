@@ -274,3 +274,36 @@ test('formatApiError handles 503 high demand, 429 rate limit, 401 auth, timeout,
   assert.equal(fNoKey.retryable, false);
   assert.equal(fNoKey.suggestSwitch, true);
 });
+
+test('keyless custom, Ollama and LM Studio servers on the local network count as ready', () => {
+  const { KCTConfig } = loadConfig();
+  const lan = { protocol: 'openai', baseUrl: 'http://192.168.1.20:11434/v1', apiKey: '', model: 'qwen2.5' };
+  for (const id of ['custom', 'ollama', 'lmstudio']) {
+    assert.equal(KCTConfig.isProfileReady(id, lan), true, id);
+    assert.equal(KCTConfig.isProfileReady(id, { ...lan, model: '' }), false, `${id} without a model`);
+  }
+  assert.equal(KCTConfig.isProfileReady('openai', { ...lan, baseUrl: 'https://api.openai.com/v1' }), false);
+  assert.equal(KCTConfig.isLocalEndpoint(lan.baseUrl), false, 'sync still treats LAN addresses as non-local');
+});
+
+test('saveSettings replaces profiles by default and merges them only for imports', async () => {
+  const entry = (apiKey) => ({ protocol: 'openai', baseUrl: 'https://api.deepseek.com/v1', apiKey, model: 'm' });
+  const load = () => loadConfig({
+    kct_settings_v1: {
+      settingsSchemaVersion: 6,
+      providerId: 'gemini',
+      apiKey: 'gem-dummy-010',
+      providerProfiles: { deepseek: entry('ds-dummy-011'), openai: entry('oai-dummy-012') }
+    }
+  }).KCTConfig;
+
+  const replaced = await load().saveSettings({ providerProfiles: { openai: entry('oai-dummy-012') } });
+  assert.equal(replaced.providerProfiles.deepseek, undefined);
+
+  const incoming = { openai: entry(''), groq: entry('gsk-dummy-013') };
+  const merged = await load().saveSettings({ providerProfiles: incoming }, { mergeProfiles: true });
+  assert.deepEqual(
+    Object.entries(merged.providerProfiles).map(([id, p]) => [id, p.apiKey]).sort(),
+    [['deepseek', 'ds-dummy-011'], ['gemini', 'gem-dummy-010'], ['groq', 'gsk-dummy-013'], ['openai', 'oai-dummy-012']]
+  );
+});

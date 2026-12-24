@@ -89,6 +89,23 @@ body {
   color: var(--nr-text-secondary);
 }
 
+/* ---------- Sync link waiting for a decision ---------- */
+.pending {
+  margin: 0 -56px;
+  padding: 24px 56px 4px;
+  background: var(--nr-warn-soft);
+}
+
+.pending h2 {
+  margin: 0 0 6px;
+  font-family: var(--nr-font-display);
+  font-size: 20px;
+}
+
+.pending p {
+  margin: 0 0 14px;
+}
+
 /* ---------- Live specimen ---------- */
 .specimen {
   display: flex;
@@ -633,6 +650,11 @@ code {
 @media (max-width: 640px) {
   .sheet {
     padding: 0 20px;
+  }
+
+  .pending {
+    margin: 0 -20px;
+    padding: 20px 20px 2px;
   }
 
   .specimen {

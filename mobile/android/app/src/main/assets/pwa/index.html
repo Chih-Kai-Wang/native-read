@@ -64,7 +64,7 @@
             <button id="pdfZoomResetBtn" type="button" class="nr-zoom-pct" title="符合頁寬">100%</button>
             <button id="pdfZoomInBtn" type="button" class="nr-mini-btn" aria-label="放大">+</button>
           </div>
-          <button id="pdfOpenFileTopBtn" type="button" class="nr-mini-btn" aria-label="開啟 PDF 檔案" title="開啟 PDF 檔案"><svg class="nr-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15.5v-11h5l1.6 2H17v9z"/></svg></button>
+          <button id="pdfOpenFileTopBtn" type="button" class="nr-mini-btn" aria-label="開啟 PDF" title="開啟 PDF"><svg class="nr-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15.5v-11h5l1.6 2H17v9z"/></svg></button>
           <input id="pdfFileInput" type="file" accept="application/pdf,.pdf" hidden>
         </div>
       </div>
@@ -106,7 +106,9 @@
         <div class="nr-actions">
           <button id="pdfErrorOpenFileBtn" type="button" class="nr-primary-btn">選擇檔案</button>
           <button id="pdfRetryUrlBtn" type="button" class="nr-secondary-btn" hidden>重試</button>
+          <button id="pdfErrorUrlBtn" type="button" class="nr-secondary-btn">改用其他網址</button>
           <button id="pdfOpenSourceBtn" type="button" class="nr-secondary-btn" hidden>在新分頁開啟 PDF</button>
+          <button id="pdfErrorBackBtn" type="button" class="nr-outline-btn" hidden>回到原本的 PDF</button>
         </div>
       </div>
 
@@ -151,6 +153,7 @@
           <div class="nr-article-meta">
             <span id="webArticleSource" class="nr-article-domain"></span>
             <span id="webArticleProgress" class="nr-article-progress" role="status"></span>
+            <button id="webArticleRetryBtn" type="button" class="nr-mini-action" hidden>重試</button>
           </div>
           <h1 id="webArticleTitle" class="nr-article-title"></h1>
         </header>
@@ -381,6 +384,32 @@
       <p id="compareTransText" class="nr-compare-trans"></p>
     </div>
   </aside>
+
+  <dialog id="syncConfirmDialog" class="nr-dialog" aria-labelledby="syncConfirmTitle" aria-describedby="syncConfirmDesc syncConfirmHost">
+    <form method="dialog">
+      <h2 id="syncConfirmTitle" class="nr-title">要更換翻譯設定嗎？</h2>
+      <p id="syncConfirmDesc">匯入後會改用這個同步連結裡的服務商與 API Key，之後要翻譯的內容都會傳送到：</p>
+      <p id="syncConfirmHost" class="nr-dialog-host"></p>
+      <p class="nr-field-hint">如果這不是你自己產生的連結，請不要匯入。</p>
+      <div class="nr-actions">
+        <button type="submit" value="cancel" class="nr-primary-btn" autofocus>保留目前設定</button>
+        <button type="submit" value="import" class="nr-secondary-btn">匯入</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="pdfOpenDialog" class="nr-dialog" aria-labelledby="pdfOpenDialogTitle">
+    <h2 id="pdfOpenDialogTitle" class="nr-title">開啟 PDF</h2>
+    <button id="pdfDialogFileBtn" type="button" class="nr-primary-btn">選擇檔案</button>
+    <form id="pdfDialogUrlForm" class="nr-field" autocomplete="off">
+      <label for="pdfDialogUrlInput" class="nr-label">PDF 網址</label>
+      <div class="nr-input-row">
+        <input id="pdfDialogUrlInput" type="url" class="nr-text-input" placeholder="https://arxiv.org/pdf/…">
+        <button type="submit" class="nr-secondary-btn">開啟</button>
+      </div>
+    </form>
+    <button id="pdfDialogCloseBtn" type="button" class="nr-outline-btn">取消</button>
+  </dialog>
 
   <nav class="nr-bottom-nav" aria-label="主選單">
     <button type="button" class="nr-nav-tab is-active" data-tab="pdf" aria-current="page">

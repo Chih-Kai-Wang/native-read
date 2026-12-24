@@ -1,14 +1,16 @@
 // Userscript runtime: the UI, settings, networking and translation queue used by docs/nativeread.user.js.
 // scripts/build-mobile.js appends this file after shared/config.js and the content/ modules, and
 // replaces __NATIVEREAD_PAGE_CSS__ with the text of content/content.css.
+// The whole bundle runs inside a function where `globalThis` is a private object shared by the bundled
+// modules and `pageGlobal` is the real global, so page script can neither read nor replace KCTConfig.
 (() => {
-  if (globalThis.__NATIVEREAD_USERSCRIPT_BOOTED__) {
-    if (typeof globalThis.__NATIVEREAD_OPEN_PILL__ === 'function') {
-      globalThis.__NATIVEREAD_OPEN_PILL__();
+  if (pageGlobal.__NATIVEREAD_USERSCRIPT_BOOTED__) {
+    if (typeof pageGlobal.__NATIVEREAD_OPEN_PILL__ === 'function') {
+      pageGlobal.__NATIVEREAD_OPEN_PILL__();
     }
     return;
   }
-  globalThis.__NATIVEREAD_USERSCRIPT_BOOTED__ = true;
+  pageGlobal.__NATIVEREAD_USERSCRIPT_BOOTED__ = true;
 
   // Run only in top frame or main content frames
   const {
@@ -30,7 +32,7 @@
     sanitizeApiKey,
     validateApiKey,
     normalizeProviderProfiles,
-    switchActiveProviderSettings,
+    isProfileSaved,
     resolveFallbackSettings,
     formatApiError,
     hashText
@@ -46,10 +48,6 @@
   // 1. Storage Adapter (GM_getValue / GM.getValue ONLY on untrusted origins;
   //    localStorage fallback strictly restricted to trusted PWA origin)
   // ============================================================
-  function hasGmGet() {
-    return typeof GM_getValue === 'function' || (typeof GM !== 'undefined' && typeof GM.getValue === 'function');
-  }
-
   function hasGmSet() {
     return typeof GM_setValue === 'function' || (typeof GM !== 'undefined' && typeof GM.setValue === 'function');
   }
@@ -98,23 +96,34 @@
 
   let cachedSettings = buildDefaultUserscriptSettings();
 
-  async function initStoredSettings() {
+  // Rejects when storage cannot be read, so callers never mistake a failed read for empty settings.
+  async function loadFreshSettings() {
     let raw = null;
-    try {
-      if (typeof GM_getValue === 'function') {
-        raw = await Promise.resolve(GM_getValue(SETTINGS_KEY, null));
-      } else if (typeof GM !== 'undefined' && typeof GM.getValue === 'function') {
-        raw = await GM.getValue(SETTINGS_KEY, null);
-      }
-    } catch (_) {}
-
-    if (!raw && !hasGmGet() && isTrustedOriginForFallback()) {
-      try {
-        raw = localStorage.getItem(SETTINGS_KEY);
-      } catch (_) {}
+    if (typeof GM_getValue === 'function') {
+      raw = await GM_getValue(SETTINGS_KEY, null);
+    } else if (typeof GM !== 'undefined' && typeof GM.getValue === 'function') {
+      raw = await GM.getValue(SETTINGS_KEY, null);
+    } else if (isTrustedOriginForFallback()) {
+      raw = localStorage.getItem(SETTINGS_KEY);
     }
-    cachedSettings = parseStoredRawSettings(raw);
-    return cachedSettings;
+    return parseStoredRawSettings(raw);
+  }
+
+  // Reads and writes run one at a time.
+  let settingsTaskChain = Promise.resolve();
+  function enqueueSettingsTask(task) {
+    const run = settingsTaskChain.then(task);
+    settingsTaskChain = run.catch(() => {});
+    return run;
+  }
+
+  function refreshStoredSettings() {
+    return enqueueSettingsTask(async () => {
+      try {
+        cachedSettings = await loadFreshSettings();
+      } catch (_) {}
+      return cachedSettings;
+    });
   }
 
   function readStoredSettings() {
@@ -141,8 +150,20 @@
     return next;
   }
 
-  function writeStoredSettings(partial) {
-    const current = readStoredSettings();
+  // Other tabs may have saved since this page loaded, so a change is always merged into freshly read
+  // settings. `change` is a partial, or a function of the fresh settings that returns one (or null to skip).
+  function updateStoredSettings(change) {
+    return enqueueSettingsTask(async () => {
+      const current = await loadFreshSettings();
+      cachedSettings = current;
+      const partial = typeof change === 'function' ? change(current) : change;
+      if (!partial) return null;
+      cachedSettings = mergeSettings(current, partial);
+      return persistStoredSettings(cachedSettings);
+    });
+  }
+
+  function mergeSettings(current, partial) {
     const hasExplicitProfiles = Boolean(
       partial &&
       typeof partial.providerProfiles === 'object' &&
@@ -164,18 +185,8 @@
     if (next.fallbackProviderId === next.providerId) {
       next.fallbackProviderId = '';
     }
-    cachedSettings = next;
-    void persistStoredSettings(next);
     return next;
   }
-
-  // Override KCTConfig.getSettings / saveSettings so shared modules work seamlessly
-  globalThis.KCTConfig.getSettings = async () => readStoredSettings();
-  globalThis.KCTConfig.saveSettings = async (partial) => {
-    const next = writeStoredSettings(partial);
-    await persistStoredSettings(next);
-    return next;
-  };
 
   // ============================================================
   // 2. #nr_sync Zero-Typing Sync Decoder & Trusted PWA Bridge
@@ -207,8 +218,8 @@
     return '';
   }
 
-  async function applyNrSyncPayloadObject(payload, syncedAtOverride = null) {
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  function buildNrSyncPatch(payload, syncedAt, current) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
 
     const rawPid = String(payload.providerId || payload.p || '').trim();
     const rawProtoField = String(payload.protocol || payload.r || '').trim().toLowerCase();
@@ -218,25 +229,25 @@
       ? payload.apiKey
       : (Object.prototype.hasOwnProperty.call(payload, 'k') ? payload.k : undefined);
     const hasExplicitKey = typeof rawKey === 'string';
-    if (!hasExplicitKey && hasEndpointFields) return false;
+    if (!hasExplicitKey && hasEndpointFields) return null;
 
     const providerId = rawPid
       ? (PROVIDER_PRESETS[rawPid] ? rawPid : 'custom')
       : 'gemini';
     const preset = PROVIDER_PRESETS[providerId] || PROVIDER_PRESETS.gemini;
     const protocol = rawProtoField || String(preset.protocol || 'gemini').toLowerCase();
-    if (!['openai', 'gemini', 'anthropic'].includes(protocol)) return false;
+    if (!['openai', 'gemini', 'anthropic'].includes(protocol)) return null;
 
     const baseUrl = rawBaseField || preset.baseUrl || '';
     try {
       const parsed = new URL(baseUrl);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     } catch (_) {
-      return false;
+      return null;
     }
 
     const keyCheck = validateApiKey(rawKey ?? '');
-    if (!keyCheck.ok) return false;
+    if (!keyCheck.ok) return null;
     const apiKey = keyCheck.cleanKey;
     const model = String(payload.model || payload.m || preset.defaultModel || '').trim();
     const rawLang = String(payload.targetLang || payload.l || 'zh-TW').trim();
@@ -246,11 +257,7 @@
     const thinkingEffort = ['fastest', 'balanced', 'deep'].includes(rawEffort) ? rawEffort : 'fastest';
     const rawTypo = String(payload.typographyMatch || payload.t || 'native').trim();
     const typographyMatch = ['native', 'system', 'preserve'].includes(rawTypo) ? rawTypo : 'native';
-    const syncedAt = Number.isFinite(Number(syncedAtOverride)) && Number(syncedAtOverride) > 0
-      ? Number(syncedAtOverride)
-      : Date.now();
 
-    const current = readStoredSettings();
     const baseProfiles =
       payload.providerProfiles && typeof payload.providerProfiles === 'object' && !Array.isArray(payload.providerProfiles)
         ? { ...(current.providerProfiles || {}), ...payload.providerProfiles }
@@ -281,9 +288,40 @@
     if (typeof payload.customGlossary === 'string') {
       nextPatch.customGlossary = payload.customGlossary;
     }
-    const next = writeStoredSettings(nextPatch);
-    await persistStoredSettings(next);
-    return true;
+    return nextPatch;
+  }
+
+  function sameCredentials(a, b) {
+    const url = (p) => String(p?.baseUrl || '').trim().replace(/\/+$/, '');
+    return sanitizeApiKey(a?.apiKey) === sanitizeApiKey(b?.apiKey) && url(a) === url(b);
+  }
+
+  function replacesSavedCredentials(current, patch) {
+    const saved = Object.entries(current.providerProfiles || {}).filter(([id, p]) => isProfileSaved(id, p));
+    if (saved.length === 0) return false;
+    if (!sameCredentials(current, patch)) return true;
+    if (patch.fallbackProviderId && patch.fallbackProviderId !== current.fallbackProviderId) return true;
+    return saved.some(([id, p]) => !sameCredentials(p, patch.providerProfiles[id]));
+  }
+
+  // Automatic imports (link hash, PWA storage) ask first when they would replace saved credentials.
+  let pendingSync = null;
+
+  async function applyNrSyncPayloadObject(payload, syncedAt, { askBeforeReplacing = false } = {}) {
+    let conflict = null;
+    const next = await updateStoredSettings((current) => {
+      const patch = buildNrSyncPatch(payload, syncedAt, current);
+      if (patch && askBeforeReplacing && replacesSavedCredentials(current, patch)) {
+        conflict = { payload, syncedAt, host: new URL(patch.baseUrl).host };
+        return null;
+      }
+      return patch;
+    });
+    if (conflict) {
+      pendingSync = conflict;
+      showPendingSync();
+    }
+    return Boolean(next);
   }
 
   async function tryImportNrSyncInput(rawInput) {
@@ -314,7 +352,7 @@
 
     try {
       const payload = decodeBase64UrlJson(decodeURIComponent(token));
-      return await applyNrSyncPayloadObject(payload, Date.now());
+      return await applyNrSyncPayloadObject(payload, Date.now(), { askBeforeReplacing: true });
     } catch (_) {
       return false;
     } finally {
@@ -340,16 +378,16 @@
         (isLocalEndpoint(parsed.baseUrl) && Boolean(String(parsed.model || '').trim()));
       if (!incomingHasCreds) return false;
 
-      const current = readStoredSettings();
+      const current = await refreshStoredSettings();
       const currentHasCreds =
         Boolean(sanitizeApiKey(current.apiKey)) ||
         (isLocalEndpoint(current.baseUrl) && Boolean(String(current.model || '').trim()));
       const incomingTs = Number(parsed.syncedAt || 0);
       const currentTs = Number(current.syncedAt || 0);
-      if (currentHasCreds && incomingTs <= currentTs) {
+      if (currentHasCreds && incomingTs <= Math.max(currentTs, Number(current.syncDeclinedAt || 0))) {
         return false;
       }
-      return await applyNrSyncPayloadObject(parsed, incomingTs || Date.now());
+      return await applyNrSyncPayloadObject(parsed, incomingTs || Date.now(), { askBeforeReplacing: true });
     } catch (_) {
       return false;
     }
@@ -577,7 +615,7 @@
   }
 
   // ============================================================
-  // 4. LLM Request Engine (SSE fetch + GM_xmlhttpRequest CSP bypass fallback)
+  // 4. LLM Request Engine (GM_xmlhttpRequest; page fetch only on the trusted PWA origin)
   // ============================================================
   function buildStreamSystemPrompt(settings, pageContext) {
     const lang = resolveTargetLanguage(settings);
@@ -713,7 +751,7 @@
   }
 
   function buildUserscriptHttpError(status, statusText, rawBodyText, settings = null) {
-    const safeBody = redactAllUserscriptKeys(String(rawBodyText || '').slice(0, 260), settings);
+    const safeBody = redactAllUserscriptKeys(rawBodyText, settings).slice(0, 260);
     const msg = `HTTP ${status}: ${safeBody || statusText || 'Request failed'}`;
     const err = new Error(msg);
     err.isHttpError = true;
@@ -833,12 +871,16 @@
     }
   }
 
-  function callViaGmXhr(reqConfig, signal, settings = null) {
-    const gmXhr = typeof GM_xmlhttpRequest === 'function'
-      ? GM_xmlhttpRequest
-      : (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function' ? GM.xmlHttpRequest : null);
+  function getGmXhr() {
+    if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest;
+    return typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function' ? GM.xmlHttpRequest : null;
+  }
+
+  // onText receives the response text so far, for managers that report progress.
+  function callViaGmXhr(reqConfig, signal, settings = null, onText = null) {
+    const gmXhr = getGmXhr();
     if (!gmXhr) {
-      const netErr = new Error('此頁面 CSP 阻擋了直接連線，請在 Tampermonkey / Stay Userscript 環境執行');
+      const netErr = new Error('無法安全連線，請改用 Tampermonkey 或 Stay');
       netErr.errorCode = 'NETWORK_ERROR';
       return Promise.reject(netErr);
     }
@@ -863,7 +905,19 @@
         url: reqConfig.url,
         headers: reqConfig.headers,
         data: reqConfig.body,
-        timeout: 30000,
+        timeout: onText ? 90000 : 60000,
+        onprogress(res) {
+          if (settled || !onText || typeof res?.responseText !== 'string') return;
+          if (res.status && (res.status < 200 || res.status >= 300)) return;
+          try {
+            onText(res.responseText);
+          } catch (err) {
+            settled = true;
+            cleanup();
+            try { handle?.abort?.(); } catch (_) {}
+            reject(err);
+          }
+        },
         onload(res) {
           if (settled) return;
           settled = true;
@@ -871,7 +925,11 @@
           if (res.status >= 200 && res.status < 300) {
             resolve(res.responseText || '');
           } else {
-            reject(buildUserscriptHttpError(res.status, res.statusText || '', res.responseText || '', settings));
+            const httpErr = buildUserscriptHttpError(res.status, res.statusText || '', res.responseText || '', settings);
+            httpErr.retryAfterMs = parseUserscriptRetryAfterMs(
+              String(res.responseHeaders || '').match(/^retry-after:[ \t]*(.+?)\s*$/im)?.[1]
+            );
+            reject(httpErr);
           }
         },
         onerror() {
@@ -905,6 +963,69 @@
     if (status === 400 || status === 401 || status === 403 || status === 404) return false;
     if (status === 429 || status === 503 || status === 529 || status >= 500) return true;
     return code === 'OVERLOADED' || code === 'RATE_LIMIT' || code === 'SERVER_ERROR' || code === 'TIMEOUT' || code === 'NETWORK_ERROR' || Boolean(err?.retryable);
+  }
+
+  function createStreamReader(settings, handleLine) {
+    let sseBuf = '';
+    let ndjsonBuf = '';
+    let sawEvent = false;
+    const processSse = (raw) => {
+      const line = raw.trim();
+      if (!line.startsWith('data:')) return;
+      sawEvent = true;
+      const d = line.slice(5).trim();
+      if (!d || d === '[DONE]') return;
+      let chunkObj;
+      try {
+        chunkObj = JSON.parse(d);
+      } catch (_) {
+        return;
+      }
+      if (settings.protocol === 'anthropic') {
+        const ant = extractAnthropicStreamDelta(chunkObj);
+        if (ant.error) {
+          const sErr = new Error(redactAllUserscriptKeys(ant.error, settings));
+          sErr.errorCode = 'SERVER_ERROR';
+          sErr.retryable = true;
+          throw sErr;
+        }
+      }
+      if (chunkObj?.error) {
+        const msg = typeof chunkObj.error === 'string'
+          ? chunkObj.error
+          : (chunkObj.error.message || JSON.stringify(chunkObj.error));
+        const sErr = new Error(redactAllUserscriptKeys(msg, settings));
+        sErr.httpStatus = Number(chunkObj.error?.code || 0) || 0;
+        throw sErr;
+      }
+      const delta = extractDelta(settings.protocol, chunkObj);
+      if (delta) {
+        ndjsonBuf += delta;
+        let nl;
+        while ((nl = ndjsonBuf.indexOf('\n')) !== -1) {
+          const l = ndjsonBuf.slice(0, nl);
+          ndjsonBuf = ndjsonBuf.slice(nl + 1);
+          handleLine(l);
+        }
+      }
+    };
+    return {
+      push(text) {
+        sseBuf += text;
+        let nl;
+        while ((nl = sseBuf.indexOf('\n')) !== -1) {
+          const l = sseBuf.slice(0, nl);
+          sseBuf = sseBuf.slice(nl + 1);
+          processSse(l);
+        }
+      },
+      // Returns false when the response was not an event stream.
+      end() {
+        if (sseBuf.trim()) processSse(sseBuf);
+        if (ndjsonBuf.trim()) handleLine(ndjsonBuf);
+        return sawEvent;
+      }
+    };
   }
 
   const USERSCRIPT_CONNECT_TIMEOUT_MS = 25000;
@@ -961,7 +1082,10 @@
         if (entry.idx >= 0 && entry.idx < uncached.length && !emitted.has(entry.idx)) {
           emitted.add(entry.idx);
           const item = uncached[entry.idx];
-          onItem(item, entry.text, false);
+          // A block that fails to render must not look like a failed request and be sent again.
+          try {
+            onItem(item, entry.text, false);
+          } catch (_) {}
           if (!isUserscriptEcho(item.text, entry.text, langInfo.id)) {
             toCache.push({ key: `${sig}::${item.key}`, zh: entry.text });
           }
@@ -995,19 +1119,29 @@
         let retryAfterMs = 0;
 
         try {
-          const preferGmXhr =
-            Boolean(globalThis.__NATIVEREAD_PREFER_GM_XHR__) &&
-            (typeof GM_xmlhttpRequest === 'function' ||
-              (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function'));
-          if (preferGmXhr) {
-            if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
-            const rawResp = await callViaGmXhr(nonStreamConfig, signal, settings);
-            try {
-              const parsed = JSON.parse(rawResp);
-              const fullText = extractDelta(settings.protocol, parsed);
+          // Page script can wrap window.fetch and read the auth headers, so the key only goes through
+          // the userscript manager. Page fetch is used on the trusted PWA origin alone.
+          if (getGmXhr() || !isTrustedOriginForFallback()) {
+            clearTimeout(connectTimer);
+            connectTimer = null;
+            const streaming = !pageGlobal.__NATIVEREAD_PREFER_GM_XHR__;
+            const reader = createStreamReader(settings, handleLine);
+            let consumed = 0;
+            const feed = (text) => {
+              const fresh = text.slice(consumed);
+              consumed = Math.max(consumed, text.length);
+              if (fresh) reader.push(fresh);
+            };
+            const rawResp = String(
+              await callViaGmXhr(streaming ? reqConfig : nonStreamConfig, signal, settings, streaming ? feed : null) || ''
+            );
+            feed(rawResp);
+            if (!reader.end()) {
+              let fullText = rawResp;
+              try {
+                fullText = extractDelta(settings.protocol, JSON.parse(rawResp));
+              } catch (_) {}
               for (const l of String(fullText || '').split('\n')) handleLine(l);
-            } catch (_) {
-              for (const l of String(rawResp || '').split('\n')) handleLine(l);
             }
             succeeded = true;
             lastAttemptErr = null;
@@ -1019,6 +1153,12 @@
             headers: reqConfig.headers,
             body: reqConfig.body,
             signal: ctrl.signal
+          }).catch((fetchErr) => {
+            if (fetchErr?.name === 'AbortError') throw fetchErr;
+            const netErr = new Error('網路請求失敗');
+            netErr.errorCode = 'NETWORK_ERROR';
+            netErr.retryable = true;
+            throw netErr;
           });
           clearTimeout(connectTimer);
           connectTimer = null;
@@ -1032,47 +1172,7 @@
           if (response.body) {
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
-            let sseBuf = '';
-            let ndjsonBuf = '';
-            const processSse = (raw) => {
-              const line = raw.trim();
-              if (!line.startsWith('data:')) return;
-              const d = line.slice(5).trim();
-              if (!d || d === '[DONE]') return;
-              let chunkObj;
-              try {
-                chunkObj = JSON.parse(d);
-              } catch (_) {
-                return;
-              }
-              if (settings.protocol === 'anthropic') {
-                const ant = extractAnthropicStreamDelta(chunkObj);
-                if (ant.error) {
-                  const sErr = new Error(redactAllUserscriptKeys(ant.error, settings));
-                  sErr.errorCode = 'SERVER_ERROR';
-                  sErr.retryable = true;
-                  throw sErr;
-                }
-              }
-              if (chunkObj?.error) {
-                const msg = typeof chunkObj.error === 'string'
-                  ? chunkObj.error
-                  : (chunkObj.error.message || JSON.stringify(chunkObj.error));
-                const sErr = new Error(redactAllUserscriptKeys(msg, settings));
-                sErr.httpStatus = Number(chunkObj.error?.code || 0) || 0;
-                throw sErr;
-              }
-              const delta = extractDelta(settings.protocol, chunkObj);
-              if (delta) {
-                ndjsonBuf += delta;
-                let nl;
-                while ((nl = ndjsonBuf.indexOf('\n')) !== -1) {
-                  const l = ndjsonBuf.slice(0, nl);
-                  ndjsonBuf = ndjsonBuf.slice(nl + 1);
-                  handleLine(l);
-                }
-              }
-            };
+            const streamReader = createStreamReader(settings, handleLine);
             while (true) {
               if (chunkTimer) clearTimeout(chunkTimer);
               timedOut = false;
@@ -1082,17 +1182,10 @@
               }, USERSCRIPT_CHUNK_TIMEOUT_MS);
               const { value, done } = await reader.read();
               if (done) break;
-              sseBuf += decoder.decode(value, { stream: true });
-              let nl;
-              while ((nl = sseBuf.indexOf('\n')) !== -1) {
-                const l = sseBuf.slice(0, nl);
-                sseBuf = sseBuf.slice(nl + 1);
-                processSse(l);
-              }
+              streamReader.push(decoder.decode(value, { stream: true }));
             }
             if (chunkTimer) { clearTimeout(chunkTimer); chunkTimer = null; }
-            if (sseBuf.trim()) processSse(sseBuf);
-            if (ndjsonBuf.trim()) handleLine(ndjsonBuf);
+            streamReader.end();
           } else {
             const rawText = await response.text();
             for (const l of rawText.split('\n')) handleLine(l);
@@ -1112,28 +1205,6 @@
             tErr.errorCode = 'TIMEOUT';
             tErr.retryable = true;
             attemptErr = tErr;
-          } else if (
-            !globalThis.__NATIVEREAD_PREFER_GM_XHR__ &&
-            !err?.isHttpError &&
-            err?.name !== 'AbortError'
-          ) {
-            // Transport / CSP connect-src error ONLY: fall back to GM_xmlhttpRequest!
-            try {
-              const rawResp = await callViaGmXhr(nonStreamConfig, signal, settings);
-              try {
-                const parsed = JSON.parse(rawResp);
-                const fullText = extractDelta(settings.protocol, parsed);
-                for (const l of String(fullText || '').split('\n')) handleLine(l);
-              } catch (_) {
-                for (const l of String(rawResp || '').split('\n')) handleLine(l);
-              }
-              succeeded = true;
-              lastAttemptErr = null;
-              break;
-            } catch (gmErr) {
-              if (signal?.aborted) throw gmErr;
-              attemptErr = gmErr;
-            }
           }
           lastAttemptErr = attemptErr;
           const status = Number(attemptErr?.httpStatus || 0);
@@ -1141,7 +1212,7 @@
           if (!canRetry) {
             break;
           }
-          const waitMs = computeUserscriptBackoffMs(status, attempt, retryAfterMs);
+          const waitMs = computeUserscriptBackoffMs(status, attempt, attemptErr?.retryAfterMs || retryAfterMs);
           await sleepUserscriptWithAbort(waitMs, signal);
         } finally {
           if (connectTimer) clearTimeout(connectTimer);
@@ -1322,6 +1393,8 @@
       state.lastHrefPath = nextHrefPath;
       const wasActive = state.isPageActive;
       revertPageTranslation();
+      // Starting while 原文 is selected would spend quota on translations nobody can see.
+      if (state.settings.displayMode === 'original') return;
       if (wasActive || isHostWhitelisted(location.hostname, state.settings)) {
         setTimeout(() => {
           if (!state.isPageActive) startPageTranslation();
@@ -1427,6 +1500,23 @@
     updatePillStatus();
   }
 
+  function setDisplayMode(mode) {
+    const seq = ++displayModeSeq;
+    state.settings = { ...state.settings, displayMode: mode };
+    KCTRenderer.applyDisplayModeClass({ ...state.settings, enabled: true });
+    updatePillStatus();
+    updateStoredSettings({ displayMode: mode }).then((saved) => {
+      if (seq === displayModeSeq) state.settings = saved;
+    }).catch(() => {});
+  }
+
+  // Every explicit or automatic start goes through here so the result is visible.
+  function beginTranslation() {
+    if (state.settings.displayMode === 'original') setDisplayMode('replace');
+    if (state.isPageActive) revertPageTranslation();
+    startPageTranslation();
+  }
+
   function revertPageTranslation() {
     state.translationEpoch += 1;
     if (state.activeController) {
@@ -1457,13 +1547,36 @@
   // 6. Shadow DOM Edge Tab ("NR") + Expandable Pill + Settings Modal
   // ============================================================
   let uiRefs = null;
+  let displayModeSeq = 0;
+
+  // Page script can dispatch synthetic clicks; only real ones may act on settings or spend quota.
+  function onUserClick(el, handler) {
+    el.addEventListener('click', (e) => {
+      if (e?.isTrusted === false) return;
+      handler(e);
+    });
+  }
+
+  // Keystrokes and pastes cross the shadow boundary, which would let page listeners read a key being
+  // entered. Stopping them at window hides them from the document; typing itself is unaffected.
+  function hideTypingFromPage(host) {
+    const stop = (e) => {
+      if (e.target === host) e.stopImmediatePropagation();
+    };
+    for (const type of [
+      'keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'paste', 'copy', 'cut',
+      'compositionstart', 'compositionupdate', 'compositionend'
+    ]) {
+      window.addEventListener?.(type, stop, true);
+    }
+  }
 
   function buildShadowUI() {
     if (uiRefs || !document.body) return;
     const host = document.createElement('div');
     host.setAttribute('data-kct-ui', 'userscript-host');
     host.setAttribute('translate', 'no');
-    const shadow = host.attachShadow({ mode: 'open' });
+    const shadow = host.attachShadow({ mode: 'closed' });
 
     const style = document.createElement('style');
     style.textContent = `
@@ -1747,7 +1860,6 @@
     const syncLabel = document.createElement('label');
     syncLabel.style.fontSize = '11.5px';
     syncLabel.style.fontWeight = '600';
-    syncLabel.style.color = '#e2e8f0';
     syncLabel.textContent = '從電腦匯入';
     const syncRow = document.createElement('div');
     syncRow.className = 'nr-sync-row';
@@ -1799,7 +1911,7 @@
 
     const apiKeyInput = document.createElement('input');
     apiKeyInput.type = 'password';
-    apiKeyInput.placeholder = '';
+    apiKeyInput.autocomplete = 'off';
 
     const modelInput = document.createElement('input');
     modelInput.type = 'text';
@@ -1823,7 +1935,7 @@
       protocolSelect.value = prof?.protocol || preset.protocol || 'openai';
       baseUrlInput.value = prof?.baseUrl || preset.baseUrl || '';
       modelInput.value = prof?.model || preset.defaultModel || '';
-      apiKeyInput.value = prof?.apiKey || '';
+      showKeyField(pid);
     });
 
     const modalActions = document.createElement('div');
@@ -1853,11 +1965,39 @@
     );
     modalBackdrop.appendChild(modal);
 
+    // Asks before an automatic sync replaces saved credentials
+    const syncConfirm = document.createElement('div');
+    syncConfirm.className = 'nr-modal-backdrop';
+    syncConfirm.hidden = true;
+    const syncConfirmBox = document.createElement('div');
+    syncConfirmBox.className = 'nr-modal';
+    syncConfirmBox.setAttribute('role', 'alertdialog');
+    const syncConfirmTitle = document.createElement('h3');
+    syncConfirmTitle.className = 'nr-modal-title';
+    syncConfirmTitle.textContent = '要取代目前的設定嗎？';
+    const syncConfirmText = document.createElement('div');
+    const syncConfirmActions = document.createElement('div');
+    syncConfirmActions.className = 'nr-modal-actions';
+    const syncKeepBtn = document.createElement('button');
+    syncKeepBtn.id = 'nr-sync-keep';
+    syncKeepBtn.type = 'button';
+    syncKeepBtn.className = 'nr-btn is-primary';
+    syncKeepBtn.textContent = '保留目前設定';
+    const syncReplaceBtn = document.createElement('button');
+    syncReplaceBtn.id = 'nr-sync-replace';
+    syncReplaceBtn.type = 'button';
+    syncReplaceBtn.className = 'nr-btn';
+    syncReplaceBtn.textContent = '取代';
+    syncConfirmActions.append(syncReplaceBtn, syncKeepBtn);
+    syncConfirmBox.append(syncConfirmTitle, syncConfirmText, syncConfirmActions);
+    syncConfirm.appendChild(syncConfirmBox);
+
     const toast = document.createElement('div');
     toast.className = 'nr-toast';
     toast.hidden = true;
 
-    shadow.append(style, edgeTab, pill, modalBackdrop, toast);
+    shadow.append(style, edgeTab, pill, modalBackdrop, syncConfirm, toast);
+    hideTypingFromPage(host);
     document.body.appendChild(host);
 
     uiRefs = {
@@ -1884,6 +2024,8 @@
       langSelect,
       cancelModalBtn,
       saveModalBtn,
+      syncConfirm,
+      syncConfirmText,
       toast
     };
 
@@ -1898,6 +2040,8 @@
       moved = false;
       edgeTab.setPointerCapture(e.pointerId);
     });
+    // The click after a drag must not open the pill; touch drags may never send that click.
+    const endDrag = () => { setTimeout(() => { moved = false; }, 300); };
     edgeTab.addEventListener('pointermove', (e) => {
       if (!edgeTab.hasPointerCapture(e.pointerId)) return;
       const dy = dragStartY - e.clientY;
@@ -1911,51 +2055,43 @@
       if (edgeTab.hasPointerCapture(e.pointerId)) {
         edgeTab.releasePointerCapture(e.pointerId);
       }
-      if (!moved) {
-        edgeTab.hidden = true;
-        pill.hidden = false;
+      endDrag();
+    });
+    edgeTab.addEventListener('pointercancel', endDrag);
+    // Open on click, not pointerup: otherwise a tap's click lands on the pill button now under the finger.
+    onUserClick(edgeTab, (e) => {
+      if (moved && e.detail !== 0) {
+        moved = false;
+        return;
       }
+      edgeTab.hidden = true;
+      pill.hidden = false;
     });
 
-    globalThis.__NATIVEREAD_OPEN_PILL__ = () => {
+    pageGlobal.__NATIVEREAD_OPEN_PILL__ = () => {
       edgeTab.hidden = true;
       pill.hidden = false;
       if (!state.isPageActive) {
-        startPageTranslation();
+        beginTranslation();
       }
     };
 
-    translateBtn.addEventListener('click', () => {
-      if (state.isPageActive) {
-        revertPageTranslation();
-      }
-      startPageTranslation();
-    });
+    onUserClick(translateBtn, beginTranslation);
 
-    const setDisplayMode = (mode) => {
-      state.settings = writeStoredSettings({ displayMode: mode });
-      KCTRenderer.applyDisplayModeClass({ ...state.settings, enabled: true });
-      modeReplaceBtn.classList.toggle('is-active', mode === 'replace');
-      modeBilingualBtn.classList.toggle('is-active', mode === 'bilingual');
-      modeOrigBtn.classList.toggle('is-active', mode === 'original');
+    const chooseDisplayMode = (mode) => {
+      setDisplayMode(mode);
       if (!state.isPageActive && mode !== 'original') {
         startPageTranslation();
       }
     };
 
-    globalThis.__NATIVEREAD_TRANSLATE_NOW__ = () => {
-      if (state.isPageActive) {
-        revertPageTranslation();
-      }
-      startPageTranslation();
-    };
-    globalThis.__NATIVEREAD_SET_MODE__ = (mode) => {
+    pageGlobal.__NATIVEREAD_TRANSLATE_NOW__ = beginTranslation;
+    pageGlobal.__NATIVEREAD_SET_MODE__ = (mode) => {
       const normalized = mode === 'bilingual' || mode === 'original' ? mode : 'replace';
-      setDisplayMode(normalized);
+      chooseDisplayMode(normalized);
     };
-    globalThis.__NATIVEREAD_RELOAD_SETTINGS__ = async () => {
-      await initStoredSettings();
-      state.settings = readStoredSettings();
+    pageGlobal.__NATIVEREAD_RELOAD_SETTINGS__ = async () => {
+      state.settings = await refreshStoredSettings();
       updatePillStatus();
       return {
         hasKey: Boolean(sanitizeApiKey(state.settings?.apiKey)) || isLocalEndpoint(state.settings?.baseUrl || ''),
@@ -1963,7 +2099,7 @@
         targetLang: state.settings?.targetLang || 'zh-TW'
       };
     };
-    globalThis.__NATIVEREAD_GET_STATE__ = () => ({
+    pageGlobal.__NATIVEREAD_GET_STATE__ = () => ({
       isPageActive: Boolean(state.isPageActive),
       isTranslating: Boolean(state.isTranslating),
       totalTranslated: Number(state.totalTranslated || 0),
@@ -1973,49 +2109,68 @@
       lastErrorMsg: String(state.lastErrorMsg || '')
     });
 
-    modeReplaceBtn.addEventListener('click', () => setDisplayMode('replace'));
-    modeBilingualBtn.addEventListener('click', () => setDisplayMode('bilingual'));
-    modeOrigBtn.addEventListener('click', () => setDisplayMode('original'));
+    onUserClick(modeReplaceBtn, () => chooseDisplayMode('replace'));
+    onUserClick(modeBilingualBtn, () => chooseDisplayMode('bilingual'));
+    onUserClick(modeOrigBtn, () => chooseDisplayMode('original'));
 
-    starBtn.addEventListener('click', () => {
+    onUserClick(starBtn, async () => {
       const hostName = normalizeHostname(location.hostname);
-      const cur = Array.isArray(state.settings.autoTranslateHosts) ? state.settings.autoTranslateHosts : [];
-      const exists = isHostWhitelisted(hostName, state.settings);
-      const nextHosts = exists
-        ? cur.filter((h) => !(hostName === h || hostName.endsWith(`.${h}`)))
-        : [...cur, hostName];
-      state.settings = writeStoredSettings({ autoTranslateHosts: nextHosts });
+      const turnOff = isHostWhitelisted(hostName, state.settings);
+      try {
+        state.settings = await updateStoredSettings(({ autoTranslateHosts }) => ({
+          autoTranslateHosts: turnOff
+            ? autoTranslateHosts.filter((h) => !(hostName === h || hostName.endsWith(`.${h}`)))
+            : [...autoTranslateHosts, hostName]
+        }));
+      } catch (_) {
+        showToast('設定無法儲存，請再試一次');
+      }
       updatePillStatus();
     });
 
-    gearBtn.addEventListener('click', () => openSettingsModal());
-    cancelModalBtn.addEventListener('click', () => { modalBackdrop.hidden = true; });
+    onUserClick(gearBtn, async () => {
+      state.settings = await refreshStoredSettings();
+      openSettingsModal();
+    });
+    onUserClick(cancelModalBtn, closeSettingsModal);
 
-    openSyncPageBtn.addEventListener('click', () => {
+    onUserClick(openSyncPageBtn, () => {
       try {
         window.open('https://chih-kai-wang.github.io/native-read/', '_blank', 'noopener');
       } catch (_) {}
     });
 
-    importSyncBtn.addEventListener('click', async () => {
+    onUserClick(importSyncBtn, async () => {
       const ok = await tryImportNrSyncInput(syncLinkInput.value);
       if (!ok) {
         showToast('同步連結格式無效或金鑰不合法');
         return;
       }
       state.settings = readStoredSettings();
-      syncLinkInput.value = '';
-      openSettingsModal();
-      modalBackdrop.hidden = true;
-      updatePillStatus();
+      closeSettingsModal();
       showToast('已匯入電腦端設定！');
-      if (state.isPageActive) {
-        revertPageTranslation();
-      }
-      startPageTranslation();
+      beginTranslation();
     });
 
-    saveModalBtn.addEventListener('click', () => {
+    onUserClick(syncKeepBtn, () => {
+      const declinedAt = pendingSync?.syncedAt;
+      pendingSync = null;
+      syncConfirm.hidden = true;
+      if (declinedAt) updateStoredSettings({ syncDeclinedAt: declinedAt }).catch(() => {});
+    });
+
+    onUserClick(syncReplaceBtn, async () => {
+      const sync = pendingSync;
+      pendingSync = null;
+      syncConfirm.hidden = true;
+      if (!sync) return;
+      const ok = await applyNrSyncPayloadObject(sync.payload, sync.syncedAt).catch(() => false);
+      state.settings = readStoredSettings();
+      updatePillStatus();
+      showToast(ok ? '已更新翻譯設定' : '設定無法儲存，請再試一次');
+    });
+
+    onUserClick(saveModalBtn, async () => {
       const pid = providerSelect.value;
       const preset = PROVIDER_PRESETS[pid] || PROVIDER_PRESETS.gemini;
       const nextUrl = String(baseUrlInput.value || preset.baseUrl || '').trim();
@@ -2036,35 +2191,73 @@
       }
       const nextProtocol = protocolSelect.value || preset.protocol || 'openai';
       const nextModel = modelInput.value.trim() || preset.defaultModel || '';
-      const mergedProfiles = normalizeProviderProfiles(state.settings?.providerProfiles, {
-        providerId: pid,
-        protocol: nextProtocol,
-        baseUrl: nextUrl,
-        apiKey: keyCheck.cleanKey,
-        model: nextModel
-      });
-      state.settings = writeStoredSettings({
-        providerId: pid,
-        protocol: nextProtocol,
-        baseUrl: nextUrl,
-        apiKey: keyCheck.cleanKey,
-        model: nextModel,
-        providerProfiles: mergedProfiles,
-        targetLang: langSelect.value
-      });
-      modalBackdrop.hidden = true;
-      if (state.isPageActive) {
-        revertPageTranslation();
+      const targetLang = langSelect.value;
+      let needsKey = false;
+      let saved = null;
+      try {
+        saved = await updateStoredSettings((current) => {
+          let apiKey = keyCheck.cleanKey;
+          const stored = current.providerProfiles[pid];
+          if (!apiKey && stored?.apiKey) {
+            // A blank field keeps the stored key, but never sends it to a different server.
+            if (sameOrigin(stored.baseUrl, nextUrl)) {
+              apiKey = stored.apiKey;
+            } else if (!isLocalEndpoint(nextUrl)) {
+              needsKey = true;
+              return null;
+            }
+          }
+          const active = { providerId: pid, protocol: nextProtocol, baseUrl: nextUrl, apiKey, model: nextModel };
+          return {
+            ...active,
+            providerProfiles: normalizeProviderProfiles(current.providerProfiles, active),
+            targetLang
+          };
+        });
+      } catch (_) {}
+      if (!saved) {
+        showToast(needsKey ? '服務網址已變更，請重新輸入 API Key' : '設定無法儲存，請再試一次');
+        return;
       }
-      startPageTranslation();
+      state.settings = saved;
+      closeSettingsModal();
+      beginTranslation();
     });
 
-    closeBtn.addEventListener('click', () => {
+    onUserClick(closeBtn, () => {
       pill.hidden = true;
       edgeTab.hidden = false;
     });
 
     updatePillStatus();
+  }
+
+  function sameOrigin(a, b) {
+    try {
+      return new URL(a).origin === new URL(b).origin;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // The stored key never enters the DOM, where page script could read it.
+  function showKeyField(providerId) {
+    const hasKey = Boolean(sanitizeApiKey(state.settings?.providerProfiles?.[providerId]?.apiKey));
+    uiRefs.apiKeyInput.value = '';
+    uiRefs.apiKeyInput.placeholder = hasKey ? '已儲存，留空則沿用' : '';
+  }
+
+  function closeSettingsModal() {
+    uiRefs.modalBackdrop.hidden = true;
+    uiRefs.apiKeyInput.value = '';
+    uiRefs.syncLinkInput.value = '';
+  }
+
+  function showPendingSync() {
+    if (!uiRefs || !pendingSync) return;
+    uiRefs.syncConfirmText.textContent =
+      `同步設定與你已儲存的 API Key 不同。取代後，翻譯內容會傳送到 ${pendingSync.host}。`;
+    uiRefs.syncConfirm.hidden = false;
   }
 
   function openSettingsModal() {
@@ -2079,7 +2272,7 @@
     uiRefs.providerSelect.value = pid;
     if (uiRefs.protocolSelect) uiRefs.protocolSelect.value = state.settings.protocol || preset.protocol || 'openai';
     if (uiRefs.baseUrlInput) uiRefs.baseUrlInput.value = state.settings.baseUrl || preset.baseUrl || '';
-    uiRefs.apiKeyInput.value = state.settings.apiKey || '';
+    showKeyField(pid);
     uiRefs.modelInput.value = state.settings.model || '';
     uiRefs.langSelect.value = state.settings.targetLang || 'zh-TW';
     uiRefs.modalBackdrop.hidden = false;
@@ -2100,6 +2293,15 @@
     const whitelisted = isHostWhitelisted(location.hostname, state.settings);
     uiRefs.starBtn.classList.toggle('is-active', whitelisted);
     uiRefs.starBtn.setAttribute('aria-pressed', String(whitelisted));
+    const mode = state.settings.displayMode || 'replace';
+    for (const [btn, id] of [
+      [uiRefs.modeReplaceBtn, 'replace'],
+      [uiRefs.modeBilingualBtn, 'bilingual'],
+      [uiRefs.modeOrigBtn, 'original']
+    ]) {
+      btn.classList.toggle('is-active', mode === id);
+      btn.setAttribute('aria-pressed', String(mode === id));
+    }
 
     if (state.lastErrorMsg) {
       uiRefs.statusSpan.textContent = state.lastErrorMsg;
@@ -2119,13 +2321,22 @@
   // ============================================================
   async function boot() {
     if (!KCTSiteAnalyzer.isTopFrame()) return;
-    await initStoredSettings();
+    await refreshStoredSettings();
     let synced = await checkAndApplyNrSyncHash();
-    if (!synced) {
+    if (!synced && !pendingSync) {
       synced = await trySyncFromTrustedPwaStorage();
     }
     state.settings = readStoredSettings();
     buildShadowUI();
+    showPendingSync();
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      void refreshStoredSettings().then((settings) => {
+        state.settings = settings;
+        if (state.isPageActive) KCTRenderer.applyDisplayModeClass({ ...settings, enabled: true });
+        updatePillStatus();
+      });
+    });
     if (synced) {
       showToast('已從電腦端同步 API Key 與偏好設定！');
     }
@@ -2151,8 +2362,8 @@
         })();
       });
     }
-    if (globalThis.__NATIVEREAD_AUTO_START__ === true || isHostWhitelisted(location.hostname, state.settings)) {
-      startPageTranslation();
+    if (pageGlobal.__NATIVEREAD_AUTO_START__ === true || isHostWhitelisted(location.hostname, state.settings)) {
+      beginTranslation();
     }
   }
 

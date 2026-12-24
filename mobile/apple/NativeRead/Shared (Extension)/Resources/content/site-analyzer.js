@@ -49,6 +49,24 @@
     '[contenteditable]:not([contenteditable="false"])'
   ].join(', ');
 
+  const NO_TRANSLATE_HINTS = ['[translate="no"]', '.notranslate'];
+
+  // SPAs put translate="no" / .notranslate on <html> or <body> to stop the browser's automatic
+  // translation. The reader asked for this translation, so there (and only there) the hint is ignored.
+  function matchesSkipRule(el, selector) {
+    if (!el.matches(selector)) return false;
+    if (el !== document.documentElement && el !== document.body) return true;
+    return el.matches(selector.split(', ').filter((part) => !NO_TRANSLATE_HINTS.includes(part)).join(', '));
+  }
+
+  function isInsideSkippedAncestor(el) {
+    let hit = el.closest(SKIP_ANCESTOR_SELECTOR);
+    while (hit && !matchesSkipRule(hit, SKIP_ANCESTOR_SELECTOR)) {
+      hit = hit.parentElement ? hit.parentElement.closest(SKIP_ANCESTOR_SELECTOR) : null;
+    }
+    return Boolean(hit);
+  }
+
   const NAV_EXCLUDE_SELECTOR = [
     'nav',
     'footer',
@@ -137,8 +155,50 @@
     return true;
   }
 
+  // Blocks with text that were display:none / hidden during the last scan (tab panels, accordions).
+  const MAX_HIDDEN_SKIPPED = 300;
+  const hiddenSkipped = new Set();
+
+  function noteHiddenBlock(el) {
+    if (hiddenSkipped.size < MAX_HIDDEN_SKIPPED && LETTER_RE.test(el.textContent || '')) hiddenSkipped.add(el);
+  }
+
+  function resetHiddenSkipped() {
+    hiddenSkipped.clear();
+  }
+
+  function hasRevealedContent() {
+    for (const el of hiddenSkipped) {
+      if (el.isConnected && isElementVisible(el) && el.getClientRects().length > 0) return true;
+    }
+    return false;
+  }
+
+  const CONTENT_CONTAINER_SELECTOR = 'article, main, [role="main"], .markdown-body, .prose, .sl-markdown-content, .rst-content, .md-content, .vp-doc, .theme-doc-markdown, .post-content, .article-content, .entry-content';
+  const CHROME_ASIDE_ROLE_RE = /^(?:navigation|complementary|banner|contentinfo|tablist)$/;
+  const CHROME_ASIDE_NAME_RE = /side-?bar|side-?nav|toc\b|table-of-contents|related|recommend|promo|advert|sponsor|newsletter|subscribe|menu|\bads?\b/i;
+
+  // <aside class="note"> inside an article is a callout (Note, Caution), not page chrome.
+  function isContentAside(el) {
+    if (el.tagName !== 'ASIDE' || CHROME_ASIDE_ROLE_RE.test(el.getAttribute('role') || '')) return false;
+    if (CHROME_ASIDE_NAME_RE.test(`${el.getAttribute('class') || ''} ${el.id || ''}`)) return false;
+    if (!el.parentElement?.closest(CONTENT_CONTAINER_SELECTOR) || el.querySelector('nav, [role="navigation"]')) return false;
+    return plainLinkRatio(el) <= 0.5;
+  }
+
+  function plainLinkRatio(el) {
+    const lengthOf = (node) => String(node.textContent || '').replace(/\s+/g, ' ').trim().length;
+    let linkLen = 0;
+    for (const a of el.querySelectorAll('a')) linkLen += lengthOf(a);
+    return linkLen / Math.max(1, lengthOf(el));
+  }
+
   function isInsideExcludedChrome(el) {
-    if (el.closest(NAV_EXCLUDE_SELECTOR)) return true;
+    let chrome = el.closest(NAV_EXCLUDE_SELECTOR);
+    while (chrome && isContentAside(chrome)) {
+      chrome = chrome.parentElement ? chrome.parentElement.closest(NAV_EXCLUDE_SELECTOR) : null;
+    }
+    if (chrome) return true;
     const hdr = el.closest('header');
     if (hdr) {
       // Allow <article><header><h1>...</h1></header></article> while excluding top site navbars
@@ -188,7 +248,13 @@
   }
 
   function dedupeTopmost(nodes) {
-    return nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
+    const set = new Set(nodes);
+    return nodes.filter((node) => {
+      for (let cur = node.parentElement; cur; cur = cur.parentElement) {
+        if (set.has(cur)) return false;
+      }
+      return true;
+    });
   }
 
   function scoreReadabilityContainer(el) {
@@ -278,6 +344,35 @@
     return dedupeTopmost([...baseRoots, ...overlays]);
   }
 
+  const SEMANTIC_CLASS_SELECTORS = SEMANTIC_ROOT_SELECTOR.split(', ').filter((part) => /^\.[\w-]+$/.test(part));
+  const SIDEBAR_SELECTOR = '[class*="sidebar" i], [id*="sidebar" i]';
+
+  // Containers of one kind hold the same kind of content (replies of a thread, sections of a page).
+  function containerKind(el) {
+    const cls = SEMANTIC_CLASS_SELECTORS.find((sel) => el.matches(sel)) || String(el.getAttribute('class') || '').trim();
+    if (cls) return `${el.tagName} ${cls}`;
+    return el.tagName === 'SECTION' ? 'SECTION' : '';
+  }
+
+  // Candidates of the same kind as a winner belong to the content however short they are.
+  function addSameKindContainers(winners, candidates) {
+    const kinds = new Set(winners.map(containerKind).filter(Boolean));
+    if (kinds.size === 0) return winners;
+    const taken = new Set(winners);
+    for (const winner of winners) {
+      for (let cur = winner.parentElement; cur; cur = cur.parentElement) taken.add(cur);
+    }
+    const added = candidates.filter((node) => (
+      !taken.has(node) &&
+      (kinds.has(containerKind(node)) || (node.tagName === 'SECTION' && kinds.has('SECTION'))) &&
+      isElementVisible(node) &&
+      !node.closest(SIDEBAR_SELECTOR) &&
+      LETTER_RE.test(node.textContent || '') &&
+      plainLinkRatio(node) <= 0.55
+    ));
+    return [...winners, ...added];
+  }
+
   function findContentRoots(scope) {
     if (scope === 'all') {
       return [document.body].filter(Boolean);
@@ -316,7 +411,7 @@
     // Universal main-content detection via semantic containers + Readability scoring
     const semanticNodes = Array.from(document.querySelectorAll(SEMANTIC_ROOT_SELECTOR)).filter(
       (node) =>
-        isElementVisible(node) &&
+        (isElementVisible(node) || noteHiddenBlock(node)) &&
         !node.matches(COOKIE_CONSENT_EXCLUDE_SELECTOR) &&
         !node.matches(VISIBLE_OVERLAY_SELECTOR) &&
         !node.closest(COOKIE_CONSENT_EXCLUDE_SELECTOR) &&
@@ -342,9 +437,10 @@
         });
 
         const maxScore = Math.max(...refined.map((x) => x.score));
-        const winners = refined
-          .filter((x) => x.score >= Math.max(40, maxScore * 0.25))
-          .map((x) => x.node);
+        const winners = addSameKindContainers(
+          refined.filter((x) => x.score >= Math.max(40, maxScore * 0.25)).map((x) => x.node),
+          semanticNodes
+        );
 
         // Preserve sibling <article>/<section> panels on multi-panel hub pages (e.g. Documentation / Operators next to Courses),
         // stepping out of single-child layout wrapper <div>s up to 2 levels.
@@ -381,7 +477,7 @@
               if (
                 child.matches(COOKIE_CONSENT_EXCLUDE_SELECTOR) ||
                 child.closest(COOKIE_CONSENT_EXCLUDE_SELECTOR) ||
-                child.matches('[class*="sidebar" i], [id*="sidebar" i]') ||
+                child.matches(SIDEBAR_SELECTOR) ||
                 child.closest('[data-kct-ui], [data-testid="notebook-editor-render-tid"], nav, footer, aside, [role="navigation"], [role="complementary"]')
               ) {
                 continue;
@@ -411,6 +507,7 @@
     if (document.body) {
       const rawCandidates = [];
       const seenParents = new Set();
+      let bodyTextLen = 0; // prose placed directly in <body>
       const paragraphs = document.querySelectorAll('p, blockquote');
       for (const p of paragraphs) {
         if (
@@ -421,24 +518,29 @@
           continue;
         }
         const parent = p.parentElement;
+        if (parent === document.body && isElementVisible(p)) {
+          bodyTextLen += String(p.textContent || '').replace(/\s+/g, ' ').trim().length;
+        }
         if (!parent || parent === document.body || seenParents.has(parent)) continue;
         seenParents.add(parent);
-        rawCandidates.push(parent);
-        if (rawCandidates.length >= 60) break;
+        if (isElementVisible(parent)) rawCandidates.push(parent);
+        else noteHiddenBlock(parent);
       }
 
       if (rawCandidates.length > 0) {
         const scoredFallback = rawCandidates
+          .slice(0, 60)
           .map((node) => ({ node, ...scoreReadabilityContainer(node) }))
           .filter((x) => x.score >= 120 && x.linkRatio <= 0.55)
           .sort((a, b) => b.score - a.score);
 
         if (scoredFallback.length > 0) {
           const topScore = scoredFallback[0].score;
-          const selectedItems = scoredFallback
-            .filter((x) => x.score >= topScore * 0.35)
-            .slice(0, 6);
-          const deduped = dedupeTopmost(selectedItems.map((x) => x.node));
+          if (bodyTextLen >= Math.max(120, topScore * 0.25)) {
+            return withVisibleOverlays([document.body]);
+          }
+          const selectedItems = scoredFallback.filter((x) => x.score >= topScore * 0.35);
+          const deduped = dedupeTopmost(addSameKindContainers(selectedItems.map((x) => x.node), rawCandidates));
           if (deduped.length > 0) {
             const selectedTextLen = selectedItems
               .filter((x) => deduped.includes(x.node))
@@ -448,6 +550,15 @@
               document.querySelector('[role="grid"], [role="table"], .ReactTable, table, .monaco-editor')
             ) {
               return [document.body];
+            }
+            const title = Array.from(document.querySelectorAll('h1')).find((h1) => (
+              isElementVisible(h1) &&
+              !isInsideExcludedChrome(h1) &&
+              !h1.closest(COOKIE_CONSENT_EXCLUDE_SELECTOR) &&
+              !h1.closest(VISIBLE_OVERLAY_SELECTOR)
+            ));
+            if (title && !deduped.some((node) => node.contains(title))) {
+              return withVisibleOverlays([title, ...deduped]);
             }
             return withVisibleOverlays(deduped);
           }
@@ -534,7 +645,33 @@
     return false;
   }
 
-  function shouldTranslateText(text, targetLangId = 'zh-TW') {
+  // Characters that exist in only one of the two scripts, in matching order. Characters that are also
+  // legitimate in the other script (后, 里, 面, 干, 台, 只, 于, 几, 云 …) are left out on purpose.
+  const SIMPLIFIED_ONLY = '这们时会对说动过还问开关见长门风飞东车书习实现发应该让认识语请读谁调谢设计议论证评译试话详误记许访诉词诗项顺须预领题颜额显驱验龙网络线级红约纯纸组织细终经结给绝统继续维综缓编缩总虑惯愿闭间闻阅队阳阴阶际陈险随难静韩页顾饭饮馆驾骑鸡麦热爱状独环电画疗监盖盘码础确积称稳竞笔筛简类紧纪纳纵练绍绘罗职联脑节艺药营蓝虽补装览觉规视订讲诺贝负财责败货质购费资赛赢趋转轮软轻载较输边达迁运进远违连迟适选递逻遗释钟钱链销锁错镜锋针阵断据储库执护报择换损摄务劳势单历压县参双变叙号员团国图圆场块坏墙处备头夹奖妇妈孙宁宝审宽导将尔层岁岛币师带帮广庆废异弃张弹归录彻态恋恶悬惊战户扩扫扬扰抢担拟拥挡';
+  const TRADITIONAL_ONLY = '這們時會對說動過還問開關見長門風飛東車書習實現發應該讓認識語請讀誰調謝設計議論證評譯試話詳誤記許訪訴詞詩項順須預領題顏額顯驅驗龍網絡線級紅約純紙組織細終經結給絕統繼續維綜緩編縮總慮慣願閉間聞閱隊陽陰階際陳險隨難靜韓頁顧飯飲館駕騎雞麥熱愛狀獨環電畫療監蓋盤碼礎確積稱穩競筆篩簡類緊紀納縱練紹繪羅職聯腦節藝藥營藍雖補裝覽覺規視訂講諾貝負財責敗貨質購費資賽贏趨轉輪軟輕載較輸邊達遷運進遠違連遲適選遞邏遺釋鐘錢鏈銷鎖錯鏡鋒針陣斷據儲庫執護報擇換損攝務勞勢單歷壓縣參雙變敘號員團國圖圓場塊壞牆處備頭夾獎婦媽孫寧寶審寬導將爾層歲島幣師帶幫廣慶廢異棄張彈歸錄徹態戀惡懸驚戰戶擴掃揚擾搶擔擬擁擋';
+  const SIMPLIFIED_SET = new Set(SIMPLIFIED_ONLY);
+  const TRADITIONAL_SET = new Set(TRADITIONAL_ONLY);
+
+  function isOtherChineseScript(text, target) {
+    const [own, other] = target === 'zh-CN'
+      ? [SIMPLIFIED_SET, TRADITIONAL_SET]
+      : [TRADITIONAL_SET, SIMPLIFIED_SET];
+    let ownCount = 0;
+    let otherCount = 0;
+    for (const ch of text) {
+      if (own.has(ch)) ownCount += 1;
+      else if (other.has(ch)) otherCount += 1;
+    }
+    return otherCount >= 2 && otherCount > ownCount;
+  }
+
+  function getSourceLang(el) {
+    return el?.closest?.('[lang]')?.getAttribute('lang') || '';
+  }
+
+  // sourceLang: the page's own lang for this text ('' if unknown). Only used to recognise Japanese
+  // written entirely in kanji, which is otherwise indistinguishable from Chinese.
+  function shouldTranslateText(text, targetLangId = 'zh-TW', sourceLang = '') {
     const clean = String(text || '').replace(/\[\[\s*\/?[CMLAS]\d+\s*\]\]/g, '').trim();
     if (clean.length < 2) return false;
 
@@ -581,7 +718,7 @@
         // Check if there is still a substantial foreign sentence mixed in (e.g. >= 6 Latin words)
         const latinWords = clean.match(/[a-zA-Z]{2,}/g) || [];
         if (latinWords.length < 6) {
-          return false;
+          return /^ja\b/i.test(sourceLang) || isOtherChineseScript(clean, target);
         }
       }
     } else if (target === 'ja') {
@@ -781,16 +918,35 @@
   // of walking and styling every descendant a second time. Cleared at the start of every scan.
   let segmentationExtractCache = new WeakMap();
 
-  function extractBlockContent(el) {
+  function extractBlockContent(el, targetLangId = 'zh-TW') {
     const cached = segmentationExtractCache.get(el);
     if (cached) {
       segmentationExtractCache.delete(el);
       return cached;
     }
-    return extractBlockContentUncached(el);
+    return extractBlockContentUncached(el, targetLangId);
   }
 
-  function extractBlockContentUncached(el) {
+  // Current text of a block, read from the live DOM (never from the segmentation cache).
+  function readBlockText(el, targetLangId = 'zh-TW') {
+    return extractBlockContentUncached(el, targetLangId).text;
+  }
+
+  const RUBY_READING_TAGS = new Set(['RT', 'RP', 'RTC']);
+  const KEEPS_NEWLINES_RE = /^(?:pre|pre-wrap|pre-line|break-spaces)$/;
+
+  function extractBlockContentUncached(el, targetLangId = 'zh-TW') {
+    const sourceLang = getSourceLang(el);
+    const newlineParents = new Map(); // parent element -> its line breaks are visible
+    const keepsNewlines = (parent) => {
+      if (!parent) return false;
+      if (!newlineParents.has(parent)) {
+        let whiteSpace = '';
+        try { whiteSpace = getComputedStyle(parent).whiteSpace; } catch (_) { /* ignore */ }
+        newlineParents.set(parent, KEEPS_NEWLINES_RE.test(whiteSpace));
+      }
+      return newlineParents.get(parent);
+    };
     const placeholders = new Map();
     const styleSnapshots = new Map();
     placeholders.styleSnapshots = styleSnapshots;
@@ -842,11 +998,14 @@
     function walk(node, insideLiRoot, out) {
       if (!node) return;
       if (node.nodeType === Node.TEXT_NODE) {
-        out.push(node.nodeValue);
+        const value = String(node.nodeValue || '');
+        // Line breaks in the HTML source are just spaces on screen; only <br> is a real break.
+        out.push(/[\n\r\f]/.test(value) && !keepsNewlines(node.parentElement) ? value.replace(/[\t\n\r\f ]+/g, ' ') : value);
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       if (node.matches('[data-kct-ui]')) return;
+      if (RUBY_READING_TAGS.has(node.tagName)) return; // furigana repeats the word it annotates
       if (node.matches('script, style, noscript, template')) return;
 
       // For <li>, stop before nested <ul>/<ol> so we only translate the parent bullet's own text
@@ -920,7 +1079,7 @@
           if (isRenderedNode(node, cs)) keepAtomic(node, out, 'L');
           return;
         }
-        if (!shouldTranslateText(aText)) {
+        if (!shouldTranslateText(aText, targetLangId, sourceLang)) {
           keepAtomic(node, out, 'L');
           return;
         }
@@ -949,9 +1108,11 @@
     const isLi = el.tagName === 'LI';
     for (const child of el.childNodes) {
       walk(child, isLi, parts);
+      // The renderer replaces an LI only up to its nested list; text after it is a unit of its own.
+      if (nestedListEl) break;
     }
 
-    let text = parts.join('').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    let text = parts.join('').replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
     if (/^H[1-6]$/.test(el.tagName)) {
       text = text.replace(/\s*¶\s*$/g, '').trim();
     }
@@ -1324,7 +1485,7 @@
     if (el.getAttribute('data-kct-pdf-merged') === 'absorbed') return true;
     if (el.classList && el.classList.contains('ndfHFb-c4YZDc-cYSp0e-DARUcf-Df1ZY-tJHJj')) return true;
     if (elementState && elementState.has(el)) return true;
-    if (el.closest(SKIP_ANCESTOR_SELECTOR)) return true;
+    if (isInsideSkippedAncestor(el)) return true;
     if (scope !== 'all' && isInsideExcludedChrome(el)) return true;
     if (!isElementVisible(el)) return true;
 
@@ -1501,6 +1662,7 @@
   function isExcludedChromeElement(el) {
     // Controls are not chrome to skip silently: they must act as barriers so no unit swallows them.
     if (el.matches(LIVE_CONTROL_SELECTOR)) return false;
+    if (isContentAside(el)) return false;
     if (NAV_OUT_TAGS.has(el.tagName)) return true;
     if (el.matches(NAV_EXCLUDE_SELECTOR)) return true;
     if (el.tagName === 'HEADER') {
@@ -1550,7 +1712,7 @@
       });
     }
 
-    if (el.matches(HARD_OUT_ATTR_SELECTOR)) {
+    if (matchesSkipRule(el, HARD_OUT_ATTR_SELECTOR)) {
       const isControl = el.matches('[role="button"], [role="checkbox"], [role="radio"], [role="switch"]');
       return store({
         role: 'OUT',
@@ -1591,7 +1753,7 @@
       return store({ role: 'INLINE', walkableOut: false, atomicInline: true, display, style, hardReason: null });
     }
 
-    if (el.matches(SKIP_ANCESTOR_SELECTOR)) {
+    if (matchesSkipRule(el, SKIP_ANCESTOR_SELECTOR)) {
       return store({ role: 'OUT', walkableOut: false, atomicInline: false, display: 'none', style: null, hardReason: 'skip' });
     }
 
@@ -1602,6 +1764,7 @@
 
     const display = style.display || 'inline';
     if (display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+      noteHiddenBlock(el);
       return store({ role: 'OUT', walkableOut: false, atomicInline: false, display, style, hardReason: 'hidden' });
     }
 
@@ -1823,7 +1986,46 @@
     return stack.length > 0;
   }
 
-  function collectTranslationUnits(roots, scope, elementState) {
+  // Text that shares its parent with a control or a block (<label><input> I agree…</label>) has no
+  // element of its own. Give it a plain inline wrapper so it can be translated in place.
+  function wrapTextRun(nodes) {
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    const parent = first.parentNode;
+    if (!parent || nodes.some((node) => node.parentNode !== parent)) return null;
+    const run = document.createElement('span');
+    run.setAttribute('data-kct-run', '1');
+    const after = last.nextSibling;
+    // Fill it before inserting it, so mutation observers only see the wrapper itself.
+    for (let node = first; node && node !== after;) {
+      const next = node.nextSibling;
+      run.appendChild(node);
+      node = next;
+    }
+    parent.insertBefore(run, after);
+    return run;
+  }
+
+  // Runs that keep failing are put back for good, so a scan does not wrap them again and again.
+  const rejectedRunTexts = new Set();
+
+  function rejectTextRun(run) {
+    // Joined like claimTextRun does: without whitespace-only nodes.
+    rejectedRunTexts.add(Array.from(run.childNodes, (node) => node.textContent).filter((text) => /\S/.test(text)).join(''));
+    unwrapTextRun(run);
+  }
+
+  function resetRejectedRuns() {
+    rejectedRunTexts.clear();
+  }
+
+  function unwrapTextRun(run) {
+    if (!run.parentNode) return;
+    while (run.firstChild) run.parentNode.insertBefore(run.firstChild, run);
+    run.remove();
+  }
+
+  function collectTranslationUnits(roots, scope, elementState, targetLangId = 'zh-TW') {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const stats = { units: 0, mixedSkipped: 0, outSkipped: 0, ms: 0 };
 
@@ -1839,6 +2041,7 @@
     const visited = new Set();
     const claimedSet = new Set();
     const results = [];
+    const liTailRuns = new Set();
 
     const tryClaimUnit = (candidateEl, isSemantic) => {
       if (!candidateEl || !candidateEl.isConnected) return false;
@@ -1858,7 +2061,7 @@
         return false;
       }
 
-      const extracted = extractBlockContentUncached(host);
+      const extracted = extractBlockContentUncached(host, targetLangId);
       const { text } = extracted;
       if (isIdentifierHost(host, text)) {
         return false;
@@ -1909,6 +2112,7 @@
           return;
         }
         if (node.nodeType !== Node.ELEMENT_NODE) return;
+        if (RUBY_READING_TAGS.has(node.tagName)) return;
 
         if (elementState && elementState.has(node)) {
           sub.hasClaimedDescendant = true;
@@ -1998,6 +2202,53 @@
       }
     };
 
+    // Claims a run of sibling text/inline nodes by wrapping it. `lenient`: the parent is semantic, so
+    // short text counts too.
+    const claimTextRun = (nodes, text, lenient) => {
+      if (!LETTER_RE.test(text) || (!lenient && !isMeaningfulLeafText(text))) return null;
+      if (!shouldTranslateText(text, targetLangId, getSourceLang(nodes[0].parentElement))) return null;
+      if (rejectedRunTexts.size > 0 && rejectedRunTexts.has(nodes.map((node) => node.textContent).filter((text) => /\S/.test(text)).join(''))) return null;
+      const run = wrapTextRun(nodes);
+      if (!run) return null;
+      if (tryClaimUnit(run, lenient)) return run;
+      unwrapTextRun(run);
+      return null;
+    };
+
+    // <li>Intro:<ul>…</ul>Tail</li>: the LI unit ends at the nested list, so the tail gets its own unit.
+    const claimLiTail = (li) => {
+      const children = Array.from(li.childNodes);
+      const listIdx = children.findIndex((node) => node.tagName === 'UL' || node.tagName === 'OL');
+      if (listIdx === -1) return;
+      let run = [];
+      let text = '';
+      const flush = () => {
+        const claimed = run.length > 0 && claimTextRun(run, text, true);
+        if (claimed) liTailRuns.add(claimed);
+        run = [];
+        text = '';
+      };
+      for (const node of children.slice(listIdx + 1)) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          if (!/\S/.test(node.nodeValue || '')) continue;
+          run.push(node);
+          text += node.nodeValue;
+          continue;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        const info = getLayoutInfo(node, styleCache);
+        const plainInline = info.role === 'INLINE' && !node.hasAttribute('data-kct-run') &&
+          !node.querySelector('[data-kct-has-trans], [data-kct-run]') && !node.querySelector(LIVE_CONTROL_SELECTOR);
+        if (!plainInline) {
+          flush();
+          continue;
+        }
+        run.push(node);
+        if (!info.atomicInline) text += node.textContent || '';
+      }
+      flush();
+    };
+
     const visitContainer = (el, shadowDepth) => {
       if (!el || el.nodeType !== Node.ELEMENT_NODE || !el.isConnected) return;
       if (visited.has(el)) return;
@@ -2040,6 +2291,7 @@
               visitContainer(child, shadowDepth);
             }
           }
+          claimLiTail(el);
         }
         return;
       }
@@ -2067,6 +2319,7 @@
             continue;
           }
           if (child.nodeType !== Node.ELEMENT_NODE) continue;
+          if (RUBY_READING_TAGS.has(child.tagName)) continue;
 
           if (child.tagName === 'SLOT' && child.assignedNodes && child.assignedNodes().length > 0) {
             items.push({ kind: 'BARRIER', node: child });
@@ -2259,6 +2512,7 @@
             for (const wo of item.sub.innerWalkableOuts) visitContainer(wo, shadowDepth);
           }
         }
+        if (isLi) claimLiTail(el);
         return;
       }
 
@@ -2291,14 +2545,19 @@
           } else if (!isSemantic && loneItem.sub.hasForbiddenControl) {
             visitContainer(loneItem.node, shadowDepth);
           } else {
-            tryClaimUnit(loneItem.node, false);
+            tryClaimUnit(loneItem.node, isSemantic && loneItem.node.hasAttribute('data-kct-run'));
             for (const nl of loneItem.sub.innerNestedLists) visitContainer(nl, shadowDepth);
             for (const wo of loneItem.sub.innerWalkableOuts) visitContainer(wo, shadowDepth);
           }
           return;
         }
 
-        // Run contains bare text nodes (or multiple unwrapped inline siblings): cannot wrap safely.
+        // Bare text (or several inline siblings) next to a control or block: wrap the run, unless it
+        // holds something a wrapper must not take over.
+        const wrappable = significant.every((it) => it.kind !== 'IFC_EL' || !(
+          it.sub.hasClaimedDescendant || it.sub.hasLiveControl || it.sub.innerNestedLists.length || it.sub.innerWalkableOuts.length
+        ));
+        if (wrappable && claimTextRun(significant.map((it) => it.node), runText, isSemantic)) return;
         stats.mixedSkipped += 1;
         for (const it of significant) {
           if (it.kind === 'IFC_EL') {
@@ -2359,7 +2618,7 @@
       : roots.filter((r) => r && r.nodeType === Node.ELEMENT_NODE && r.isConnected);
 
     for (const root of uniqueRoots) {
-      if (root.closest && root.closest(SKIP_ANCESTOR_SELECTOR)) continue;
+      if (root.closest && isInsideSkippedAncestor(root)) continue;
       if (scope !== 'all' && root.closest && isInsideExcludedChrome(root)) continue;
       const rootInfo = getLayoutInfo(root, styleCache);
       if (rootInfo.role === 'OUT' && !rootInfo.walkableOut) {
@@ -2375,7 +2634,7 @@
     if (results.length > 1) {
       const hostSet = new Set(results);
       finalUnits = results.filter((u) => {
-        let crossedNestedList = false;
+        let crossedNestedList = liTailRuns.size > 0 && liTailRuns.has(u.closest('[data-kct-run]'));
         for (let cur = u.parentElement; cur; cur = cur.parentElement) {
           // An LI host only renders its own text up to its nested <ul>/<ol>; units inside that
           // nested list are separate units, not nested ones.
@@ -2534,8 +2793,8 @@
     return combined;
   }
 
-  function collectUniversalCandidateElements(roots, scope, elementState) {
-    return collectTranslationUnits(roots, scope, elementState);
+  function collectUniversalCandidateElements(roots, scope, elementState, targetLangId = 'zh-TW') {
+    return collectTranslationUnits(roots, scope, elementState, targetLangId);
   }
 
   globalThis.KCTSiteAnalyzer = {
@@ -2560,6 +2819,15 @@
     shouldTranslateText,
     probeTypography,
     extractBlockContent,
+    readBlockText,
+    getSourceLang,
+    isInsideSkippedAncestor,
+    isInsideExcludedChrome,
+    resetHiddenSkipped,
+    hasRevealedContent,
+    unwrapTextRun,
+    rejectTextRun,
+    resetRejectedRuns,
     shouldSkipBlock,
     preparePdfOverlayLayers,
     restorePdfOverlayLayers,

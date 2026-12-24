@@ -14,8 +14,7 @@ function createCodeOverlaySandbox() {
     constructor(tagName = 'div') {
       this.tagName = tagName.toUpperCase();
       this.nodeType = 1;
-      this.children = [];
-      this.childNodes = this.children;
+      this.childNodes = [];
       this.parentNode = null;
       this.parentElement = null;
       this.attributes = new Map();
@@ -49,6 +48,7 @@ function createCodeOverlaySandbox() {
         contains(c) { return self._classSet.has(c); }
       };
     }
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
     setAttribute(k, v) {
       this.attributes.set(k, String(v));
       if (k === 'class') this.className = v;
@@ -68,7 +68,7 @@ function createCodeOverlaySandbox() {
         if (child.nodeType === 1 || this.nodeType === 1) {
           child.parentElement = this;
         }
-        this.children.push(child);
+        this.childNodes.push(child);
       }
       return child;
     }
@@ -84,8 +84,8 @@ function createCodeOverlaySandbox() {
     remove() {
       this.isConnected = false;
       if (this.parentNode) {
-        const idx = this.parentNode.children.indexOf(this);
-        if (idx !== -1) this.parentNode.children.splice(idx, 1);
+        const idx = this.parentNode.childNodes.indexOf(this);
+        if (idx !== -1) this.parentNode.childNodes.splice(idx, 1);
       }
     }
     closest(sel) {
@@ -96,20 +96,24 @@ function createCodeOverlaySandbox() {
       }
       return null;
     }
+    contains(node) {
+      for (let cur = node; cur; cur = cur.parentNode) if (cur === this) return true;
+      return false;
+    }
     matches(sel) { return matchesSimple(this, sel); }
     querySelector(sel) { return findAll(this, sel)[0] || null; }
     querySelectorAll(sel) { return findAll(this, sel); }
     getBoundingClientRect() { return { ...this._rect }; }
     get textContent() {
-      if (this.children.length === 0) return this._text;
-      return this.children.map((c) => c.textContent ?? c._text ?? '').join('');
+      if (this.childNodes.length === 0) return this._text;
+      return this.childNodes.map((c) => c.textContent ?? c._text ?? '').join('');
     }
     set textContent(v) {
-      this.children.length = 0;
+      this.childNodes.length = 0;
       const str = String(v ?? '');
       this._text = str;
       if (str) {
-        this.children.push({ nodeType: 3, textContent: str, nodeValue: str, parentNode: this, parentElement: this });
+        this.childNodes.push({ nodeType: 3, textContent: str, nodeValue: str, parentNode: this, parentElement: this });
       }
     }
     get className() { return Array.from(this._classSet).join(' '); }
@@ -207,11 +211,11 @@ function createCodeOverlaySandbox() {
     createTreeWalker(root, whatToShow = 0xffffffff) {
       const nodes = [];
       const walk = (n) => {
-        for (const c of n.children || []) {
+        for (const c of n.childNodes || []) {
           if (((whatToShow & 4) && c.nodeType === 3) || ((whatToShow & 1) && c.nodeType === 1)) {
             nodes.push(c);
           }
-          if (c.children) walk(c);
+          if (c.childNodes) walk(c);
         }
       };
       if (root) walk(root);
@@ -388,4 +392,63 @@ test('Monaco handles // single-line comments while ignoring URLs in strings, and
   assert.equal(preParsed.body, 'Compute risk parity weights');
   assert.equal(preParsed.hashes, '/*');
   assert.equal(preParsed.suffix, ' */');
+});
+
+// Lines are strings (one span) or arrays of [class, text] spans.
+function collectFromMonaco(lines, modeId) {
+  const { body, el, CodeOverlay } = createCodeOverlaySandbox();
+  const viewLines = lines.map((line, i) => (
+    el('div', { class: 'view-line', style: { top: `${i * 20}px`, height: '20px' } }, [
+      el('span', {}, (Array.isArray(line) ? line : [['mtk1', line]]).map(([cls, text]) => el('span', { class: cls, text: text.replace(/ /g, '\u00a0') })))
+    ])
+  ));
+  const editor = el('div', { class: 'monaco-editor' }, [el('div', { class: 'lines-content' }, [el('div', { class: 'view-lines' }, viewLines)])]);
+  body.append(el('div', modeId ? { 'data-mode-id': modeId } : {}, [editor]));
+  return Array.from(CodeOverlay.collectCodeComments(true, { enabled: true, targetLang: 'zh-TW' }, {}), (job) => job.commentInfo.body);
+}
+
+function collectFromCodeMirror(lines, language) {
+  const { body, el, CodeOverlay } = createCodeOverlaySandbox();
+  body.append(el('div', { class: 'cm-editor' }, [
+    el('div', { class: 'cm-content', ...(language ? { 'data-language': language } : {}) }, lines.map((spans) => (
+      el('div', { class: 'cm-line' }, spans.map((text) => el('span', { text })))
+    )))
+  ]));
+  return Array.from(CodeOverlay.collectCodeComments(true, { enabled: true, targetLang: 'zh-TW' }, {}), (job) => job.commentInfo.body);
+}
+
+test('code that merely looks like a comment is never collected, with or without a known language', () => {
+  const code = {
+    cpp: ['#include <stdio.h>', '#define MAX_BUFFER_SIZE 100'],
+    css: ['#header { margin: 0 auto; }', 'a { color: #ffffff; }', '#main-content .article-title {'],
+    typescript: ['class Counter { #count = 0;', '  increase() { this.#count += step size; }'],
+    python: ['pages = total // size + extra items'],
+    yaml: ['homepage: https://example.com/docs/start page'],
+    shell: ['rm -rf build/*', 'npm install', 'cp config.json build', 'echo Done building project']
+  };
+  for (const [modeId, lines] of Object.entries(code)) {
+    assert.deepEqual(collectFromMonaco(lines, modeId), [], modeId);
+    assert.deepEqual(collectFromMonaco(lines), [], `${modeId}, language unknown`);
+  }
+  assert.deepEqual(collectFromMonaco(['ls -la /*', 'npm install now', 'echo Done building project']), [], 'glob after a space');
+
+  assert.deepEqual(collectFromCodeMirror([['#header section'], ['color: ', '#ffffff']], 'css'), []);
+  assert.deepEqual(collectFromCodeMirror([['#ffffff'], ['#header-section']]), []);
+  assert.deepEqual(collectFromCodeMirror([['"""'], ['# Parameters of the function'], ['"""'], ['# Load the training data']], 'python'), ['Load the training data']);
+});
+
+test('real comments are still collected in every language', () => {
+  assert.deepEqual(collectFromMonaco(['mid = left + (right - left) // 2  # avoid integer overflow here'], 'python'), ['avoid integer overflow here']);
+  assert.deepEqual(collectFromMonaco(['mid = left + (right - left) // 2  # avoid integer overflow here']), ['avoid integer overflow here']);
+  assert.deepEqual(collectFromMonaco(['repo: https://example.com # main project repository'], 'yaml'), ['main project repository']);
+  assert.deepEqual(collectFromMonaco(['let total = 0; //running total of orders'], 'typescript'), ['running total of orders']);
+  assert.deepEqual(collectFromMonaco([[['mtk1', 'let total = 0; '], ['mtk7', '// running total of orders']]]), ['running total of orders']);
+  assert.deepEqual(collectFromMonaco(['a { /* brand colour of the site */ color: red }'], 'css'), ['brand colour of the site']);
+  // Block comment that ends below the visible lines: accepted when the editor colours it as one token.
+  assert.deepEqual(
+    collectFromMonaco([[['mtk7', '/* Explain the momentum factor']], [['mtk7', 'and how it is computed']]]),
+    ['Explain the momentum factor and how it is computed']
+  );
+  assert.deepEqual(collectFromCodeMirror([['# 訓練前先 load the training data set now please']]), ['訓練前先 load the training data set now please']);
+  assert.deepEqual(collectFromCodeMirror([['#Load the training data']], 'python'), ['Load the training data']);
 });
