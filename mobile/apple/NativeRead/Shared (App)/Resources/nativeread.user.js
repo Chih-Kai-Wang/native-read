@@ -8956,6 +8956,15 @@
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
       }
+      .nr-status:empty {
+        display: none;
+      }
+      @media (max-width: 420px) {
+        .nr-btn {
+          min-width: 38px;
+          padding: 0 8px;
+        }
+      }
       .nr-modal-backdrop {
         position: fixed;
         inset: 0;
@@ -9092,7 +9101,7 @@
 
     const statusSpan = document.createElement('span');
     statusSpan.className = 'nr-status';
-    statusSpan.textContent = '就緒';
+    statusSpan.textContent = '';
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
@@ -9222,12 +9231,12 @@
     modal.append(
       modalTitle,
       syncBox,
-      makeField('AI 服務商', providerSelect),
-      makeField('API 協定', protocolSelect),
-      makeField('API Base URL', baseUrlInput),
-      makeField('API Key 金鑰', apiKeyInput),
-      makeField('模型 ID', modelInput),
-      makeField('目標語言', langSelect),
+      makeField('服務商', providerSelect),
+      makeField('API 格式', protocolSelect),
+      makeField('API 網址', baseUrlInput),
+      makeField('API Key', apiKeyInput),
+      makeField('模型名稱', modelInput),
+      makeField('翻譯成', langSelect),
       modalActions
     );
     modalBackdrop.appendChild(modal);
@@ -9579,7 +9588,7 @@
     } else if (state.totalTranslated > 0) {
       uiRefs.statusSpan.textContent = `已譯 ${state.totalTranslated} 段`;
     } else {
-      uiRefs.statusSpan.textContent = '就緒';
+      uiRefs.statusSpan.textContent = '';
     }
   }
 

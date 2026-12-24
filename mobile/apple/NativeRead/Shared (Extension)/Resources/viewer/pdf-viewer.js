@@ -2250,7 +2250,7 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
       const statusHint = errStatus ? `（HTTP ${errStatus}）` : '';
       showError(
         '需要於原網頁開啟或驗證此 PDF',
-        `此網站需要登入或瀏覽器驗證${statusHint}。請按「前往原網頁」登入，看到 PDF 後回到這裡按「重試」；也可以自行下載後按「選擇檔案」。`,
+        `此網站需要登入或瀏覽器驗證${statusHint}。請按「前往原網頁開啟／登入」登入，看到 PDF 後回到這裡按「重試」；也可以自行下載後按「選擇檔案」。`,
         true,
         { canOpenSource: true }
       );
@@ -2271,7 +2271,7 @@ async function loadPdfFromUrl(rawUrl, { sourceTabId = null } = {}) {
     }
     showError(
       '無法從網址載入 PDF',
-      `${err?.message || '網路或存取限制'}。請按「重試」或「前往原網頁」，也可以下載後按「選擇檔案」。`,
+      `${err?.message || '網路或存取限制'}。請按「重試」或「前往原網頁開啟／登入」，也可以下載後按「選擇檔案」。`,
       true,
       { canOpenSource: true }
     );
