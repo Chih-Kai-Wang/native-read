@@ -1,20 +1,15 @@
 {
   "id": "./index.html",
-  "name": "NativeRead — 原版美感 AI 網頁與 PDF 翻譯",
+  "name": "NativeRead",
   "short_name": "NativeRead",
-  "description": "保留原版 Serif / Sans 排版美感的 AI 串流 PDF 白皮書與網頁翻譯器（支援手機與電腦）",
+  "description": "用你的母語重排 PDF 與網頁，保留原本的版面與字體風格。",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#0b1120",
-  "theme_color": "#0284c7",
+  "background_color": "#edf1f6",
+  "theme_color": "#ffffff",
   "icons": [
-    {
-      "src": "./icons/icon-16.png",
-      "sizes": "16x16",
-      "type": "image/png"
-    },
     {
       "src": "./icons/icon-48.png",
       "sizes": "48x48",
@@ -23,8 +18,23 @@
     {
       "src": "./icons/icon-128.png",
       "sizes": "128x128",
+      "type": "image/png"
+    },
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "maskable"
     }
   ],
   "share_target": {

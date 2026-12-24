@@ -5,94 +5,88 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>NativeRead</title>
+  <link rel="stylesheet" href="../shared/ui.css">
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <header class="header">
-    <div class="brand">
-      <img src="../icons/icon-48.png" alt="Logo" width="24" height="24">
-      <div class="brand-text">
-        <h1>NativeRead</h1>
-        <p id="model-badge" class="sub">載入中...</p>
-      </div>
-    </div>
+  <header class="top">
+    <img src="../icons/icon-48.png" alt="" width="22" height="22">
+    <h1>NativeRead</h1>
+    <button id="btn-open-pdf" class="text-btn" type="button" title="開啟本機或線上 PDF">PDF 閱讀器</button>
+    <button id="btn-open-options" class="icon-btn" type="button" aria-label="設定" title="設定">
+      <svg class="nr-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h7M14 6h3M3 14h3M10 14h7"/><circle cx="12" cy="6" r="2"/><circle cx="8" cy="14" r="2"/></svg>
+    </button>
   </header>
 
-  <div class="provider-bar" title="一鍵切換已設定的 AI 供應商（切換不遺失金鑰）">
-    <span class="provider-tag">AI</span>
-    <select id="provider-quick-select" class="provider-select" aria-label="快速切換 AI 供應商"></select>
-  </div>
+  <main>
+    <section class="page-panel" aria-label="目前頁面">
+      <div id="site-bar" class="site">
+        <span id="site-host" class="site-host">讀取網址中…</span>
+        <label id="site-auto-label" class="site-auto" title="之後開啟這個網站時自動翻譯">
+          <span>自動翻譯</span>
+          <input type="checkbox" id="toggle-site-auto" class="nr-switch">
+        </label>
+      </div>
 
-  <div id="site-bar" class="site-bar">
-    <div class="site-info">
-      <span id="site-dot" class="site-dot" aria-hidden="true"></span>
-      <span id="site-host" class="site-host" title="">讀取網址中...</span>
+      <button id="btn-translate-now" class="primary" type="button">
+        <span id="translate-label">翻譯此頁</span>
+        <kbd id="translate-shortcut" hidden></kbd>
+      </button>
+
+      <div class="page-foot">
+        <span id="status-text" class="status" role="status"></span>
+        <button id="btn-retranslate" class="text-btn" type="button">重新翻譯</button>
+        <button id="btn-clear-page" class="text-btn" type="button">還原原文</button>
+      </div>
+    </section>
+
+    <div id="api-alert" class="note note-warn hidden">
+      <span>還沒有設定 API Key</span>
+      <button id="btn-go-config" class="text-btn" type="button">前往設定</button>
     </div>
-    <label id="site-auto-label" class="site-auto-toggle" title="將此網站加入自動翻譯白名單">
-      <input type="checkbox" id="toggle-site-auto">
-      <span>自動翻譯此站</span>
-    </label>
-  </div>
+    <div id="error-banner" class="note note-error hidden" role="alert"></div>
+    <div id="update-banner" class="note hidden" role="status"></div>
 
-  <div id="api-alert" class="alert hidden">
-    <span>尚未設定 API Key，無法翻譯</span>
-    <button id="btn-go-config" class="link-btn" type="button">立即設定</button>
-  </div>
-
-  <div id="update-banner" class="update-banner hidden" role="status"></div>
-
-  <div id="error-banner" class="error-banner hidden" role="alert"></div>
-
-  <section class="actions">
-    <button id="btn-translate-now" class="btn primary" type="button">立即翻譯此頁面 (Alt+T)</button>
-    <div class="action-row">
-      <button id="btn-retranslate" class="btn secondary" type="button">強制重譯</button>
-      <button id="btn-clear-page" class="btn secondary" type="button">還原原文</button>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="row-label">目標語言</div>
-    <select id="lang-select" class="select-input" aria-label="目標語言"></select>
-    <input id="custom-lang-input" class="text-input hidden" type="text" placeholder="請輸入語言名稱，例如：Thai 或 粵語">
-
-    <div class="row-label">顯示模式</div>
-    <div class="segmented" id="mode-group" role="group" aria-label="顯示模式">
-      <button type="button" data-mode="replace">譯文</button>
-      <button type="button" data-mode="original">僅原文</button>
-      <button type="button" data-mode="bilingual">簡潔雙語</button>
-    </div>
-
-    <div class="row-label">翻譯範圍</div>
-    <div class="segmented scope-segmented" id="scope-group" role="group" aria-label="翻譯範圍">
-      <button type="button" data-scope="course">智慧主文</button>
-      <button type="button" data-scope="all">整頁文字</button>
+    <div id="mode-group" class="nr-modes" role="group" aria-label="顯示模式">
+      <button type="button" class="nr-mode" data-mode="replace">
+        <span class="nr-proof"><svg viewBox="0 0 72 30" preserveAspectRatio="none" aria-hidden="true"><path class="t" vector-effect="non-scaling-stroke" d="M2 3H70M2 11H66M2 19H70M2 27H40"/></svg></span>
+        <span>譯文</span>
+      </button>
+      <button type="button" class="nr-mode" data-mode="bilingual">
+        <span class="nr-proof"><svg viewBox="0 0 72 30" preserveAspectRatio="none" aria-hidden="true"><path class="o" vector-effect="non-scaling-stroke" d="M2 3H70M2 19H62"/><path class="t" vector-effect="non-scaling-stroke" d="M2 11H56M2 27H46"/></svg></span>
+        <span>雙語對照</span>
+      </button>
+      <button type="button" class="nr-mode" data-mode="original">
+        <span class="nr-proof"><svg viewBox="0 0 72 30" preserveAspectRatio="none" aria-hidden="true"><path class="o" vector-effect="non-scaling-stroke" d="M2 3H70M2 11H66M2 19H70M2 27H40"/></svg></span>
+        <span>原文</span>
+      </button>
     </div>
 
-    <div class="toggles">
-      <label class="check-row">
-        <input type="checkbox" id="toggle-code-comments">
-        <span>翻譯程式碼註解</span>
-      </label>
-      <label class="check-row">
-        <input type="checkbox" id="toggle-selection">
-        <span>劃詞翻譯</span>
-      </label>
-      <label class="check-row">
-        <input type="checkbox" id="toggle-ball">
-        <span>顯示懸浮控制列</span>
-      </label>
+    <div class="rows">
+      <div class="row">
+        <label for="lang-select">翻譯成</label>
+        <select id="lang-select" class="nr-select"></select>
+      </div>
+      <input id="custom-lang-input" class="custom-lang hidden" type="text" aria-label="自訂目標語言" placeholder="輸入語言名稱，例如 Thai 或粵語">
+      <div class="row">
+        <label for="provider-quick-select">翻譯模型</label>
+        <select id="provider-quick-select" class="nr-select"></select>
+      </div>
+      <div class="row">
+        <span id="scope-label">翻譯範圍</span>
+        <div id="scope-group" class="seg" role="group" aria-labelledby="scope-label">
+          <button type="button" data-scope="course">只翻主文</button>
+          <button type="button" data-scope="all">整個頁面</button>
+        </div>
+      </div>
     </div>
-  </section>
 
-  <footer class="footer">
-    <span id="status-text" class="status" title="">待命 · Alt+T 翻譯</span>
-    <div class="footer-links">
-      <button id="btn-open-pdf" class="link-btn link-btn-muted" type="button" title="開啟本機或線上 PDF 原版翻譯閱讀器">PDF 閱讀器</button>
-      <span class="footer-sep" aria-hidden="true">·</span>
-      <button id="btn-open-options" class="link-btn" type="button">設定 ↗</button>
+    <div class="chips" role="group" aria-label="附加功能">
+      <label class="chip"><input type="checkbox" id="toggle-code-comments"><span>程式碼註解</span></label>
+      <label class="chip"><input type="checkbox" id="toggle-selection"><span>選取翻譯</span></label>
+      <label class="chip"><input type="checkbox" id="toggle-ball"><span>懸浮控制列</span></label>
     </div>
-  </footer>
+  </main>
 
   <script src="../shared/config.js"></script>
   <script src="popup.js"></script>

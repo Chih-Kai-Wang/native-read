@@ -322,7 +322,7 @@ function setMode(nextMode) {
   for (const btn of buttons) {
     const active = btn.dataset.mode === nextMode;
     btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
 
   if (state.pdfDoc) {

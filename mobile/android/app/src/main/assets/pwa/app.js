@@ -2229,6 +2229,8 @@ function switchTab(tabId) {
   }
   for (const btn of dom.navButtons) {
     btn.classList.toggle('is-active', btn.dataset.tab === tabId);
+    if (btn.dataset.tab === tabId) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
   }
   closeComparePopover();
 }
@@ -2321,7 +2323,7 @@ function setPdfMode(nextMode) {
   for (const btn of dom.pdfModeSegmented.querySelectorAll('.nr-seg-btn')) {
     const active = btn.dataset.mode === nextMode;
     btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
 
   if (nextMode === 'overlay') {
@@ -3956,12 +3958,12 @@ function renderQuickSetupCard() {
     dom.quickSetupCard.hidden = ready;
     if (!ready && dom.quickSetupDesc) {
       dom.quickSetupDesc.textContent = isStandalonePwa()
-        ? '偵測到獨立主畫面 App 尚未設定金鑰（主畫面 App 與瀏覽器的本機儲存空間彼此獨立）。請先點瀏覽器內的「複製同步連結」，再點下方「從剪貼簿匯入」或貼上即可立即使用！'
-        : '請用手機相機掃描電腦端「手機同步」QR Code，或貼上同步連結／手動填寫 API 金鑰，即可開始翻譯 PDF 與網頁。';
+        ? '主畫面上的 NativeRead 和瀏覽器不共用資料。請先在瀏覽器裡按「複製同步連結」，再回來按「從剪貼簿匯入」。'
+        : '在電腦版 NativeRead 的「手機同步」產生 QR Code，用手機相機掃描；或把同步連結貼在這裡。';
     }
   }
   if (!ready) {
-    setGlobalStatus('warn', '未設定金鑰', '點擊前往設定或匯入同步連結');
+    setGlobalStatus('warn', '未設定', '點擊前往設定或匯入同步連結');
   } else if (dom.globalStatusBadge?.dataset.state === 'warn') {
     setGlobalStatus('idle', '就緒');
   }
@@ -3971,9 +3973,11 @@ function applyMobileBrowserHighlights() {
   const env = detectMobileBrowserEnv();
   if (dom.cardChromeGuide) {
     dom.cardChromeGuide.classList.toggle('is-recommended', env === 'android-chrome' || env === 'ios-chrome');
+    if (env === 'android-chrome' || env === 'ios-chrome') dom.cardChromeGuide.open = true;
   }
   if (dom.cardSafariGuide) {
     dom.cardSafariGuide.classList.toggle('is-recommended', env === 'ios-safari');
+    if (env === 'ios-safari') dom.cardSafariGuide.open = true;
   }
 }
 
@@ -4007,7 +4011,7 @@ function setupPwaInstallButton() {
     btn.hidden = true;
     if (statusEl) {
       statusEl.hidden = false;
-      statusEl.textContent = '✅ 已安裝 NativeRead 至手機主畫面！';
+      statusEl.textContent = '已安裝 NativeRead 至手機主畫面！';
     }
   });
 
@@ -4020,7 +4024,7 @@ function setupPwaInstallButton() {
         await navigator.install();
         if (statusEl) {
           statusEl.hidden = false;
-          statusEl.textContent = '✅ 已安裝或開啟 NativeRead 獨立應用程式。';
+          statusEl.textContent = '已安裝或開啟 NativeRead 獨立應用程式。';
         }
         btn.hidden = true;
       } else if (deferredInstallPrompt) {
@@ -4033,7 +4037,7 @@ function setupPwaInstallButton() {
           statusEl.hidden = false;
           statusEl.textContent =
             outcome === 'accepted'
-              ? '✅ 已安裝 NativeRead！之後在 Android Chrome 點「分享 → NativeRead」即可秒譯。'
+              ? '已安裝 NativeRead！之後在 Android Chrome 點「分享 → NativeRead」即可秒譯。'
               : '已取消安裝，您隨時可再點擊按鈕安裝。';
         }
         if (!deferredInstallPrompt) {
@@ -4142,7 +4146,7 @@ function renderSavedProvidersRow() {
   if (!list.length) {
     const empty = document.createElement('span');
     empty.className = 'nr-field-hint';
-    empty.textContent = '尚未儲存供應商（請在下方填入 API Key 後儲存）';
+    empty.textContent = '還沒有設定任何服務商';
     dom.savedProvidersRow.appendChild(empty);
     return;
   }
@@ -4254,7 +4258,7 @@ function switchActiveProviderFromUi(targetProviderId) {
   const label = PROVIDER_PRESETS[state.settings.providerId]?.label || state.settings.providerId;
   renderInstallSyncCard();
   renderQuickSetupCard();
-  showSyncBanner(`✓ 已切換供應商為 ${label}${state.settings.model ? ` (${state.settings.model})` : ''}`);
+  showSyncBanner(`已切換供應商為 ${label}${state.settings.model ? ` (${state.settings.model})` : ''}`);
 
   if (state.pdfDoc) {
     if (hadPdfError) {
@@ -4362,18 +4366,18 @@ function renderInstallSyncCard() {
   dom.installSyncStatusCard.dataset.ready = hasCreds ? 'true' : 'false';
   if (hasCreds) {
     const modelLabel = s.model || preset?.defaultModel || '已設定模型';
-    if (dom.installSyncStatusBadge) dom.installSyncStatusBadge.textContent = '✓ 已備妥電腦端設定';
+    if (dom.installSyncStatusBadge) dom.installSyncStatusBadge.textContent = '已設定';
     if (dom.installSyncStatusTitle) dom.installSyncStatusTitle.textContent = `${label} · ${modelLabel}`;
     if (dom.installSyncStatusDesc) {
       dom.installSyncStatusDesc.textContent =
-        '裝好 Userscript 或 Android 擴充包後，按下「我已裝好外掛，立即同步設定」或直接重新整理本頁，設定會自動套用；若在另一個瀏覽器使用，可點右側複製同步連結。';
+        '裝好外掛後按「同步到已安裝的外掛」。要用在另一個瀏覽器，請複製同步連結。';
     }
   } else {
-    if (dom.installSyncStatusBadge) dom.installSyncStatusBadge.textContent = '尚未偵測到設定';
-    if (dom.installSyncStatusTitle) dom.installSyncStatusTitle.textContent = '等待同步電腦端 API 金鑰與模型';
+    if (dom.installSyncStatusBadge) dom.installSyncStatusBadge.textContent = '尚未設定';
+    if (dom.installSyncStatusTitle) dom.installSyncStatusTitle.textContent = '還沒有翻譯設定';
     if (dom.installSyncStatusDesc) {
       dom.installSyncStatusDesc.textContent =
-        '請用目標手機瀏覽器掃描電腦端的同步 QR Code，或先到下方「模型設定」分頁貼上同步連結／填寫 API 金鑰。';
+        '先帶入翻譯設定，安裝後就能直接使用。';
     }
   }
   if (dom.btnInstallApplySync) {
@@ -4580,12 +4584,12 @@ function bindEvents() {
     if (inputEl) inputEl.value = '';
     if (statusEl) {
       statusEl.hidden = false;
-      statusEl.textContent = '✅ 已成功匯入電腦端設定並同步至本機。';
+      statusEl.textContent = '已成功匯入電腦端設定並同步至本機。';
     }
     refreshAllPwaSettingsViews();
     const pid = PROVIDER_PRESETS[state.settings.providerId] ? state.settings.providerId : 'custom';
     const label = PROVIDER_PRESETS[pid]?.label || pid;
-    showSyncBanner(`✅ 已匯入 ${label}${state.settings.model ? ` · ${state.settings.model}` : ''}，現在即可直接使用！`);
+    showSyncBanner(`已匯入 ${label}${state.settings.model ? ` · ${state.settings.model}` : ''}，現在即可直接使用！`);
 
     if (state.pdfDoc) {
       resumePdfAfterProviderSwitch();
@@ -4644,6 +4648,7 @@ function bindEvents() {
     dom.webArticleCard.dataset.webmode = btn.dataset.webmode;
     for (const b of dom.webModeSegmented.querySelectorAll('.nr-seg-btn')) {
       b.classList.toggle('is-active', b === btn);
+      b.setAttribute('aria-pressed', String(b === btn));
     }
   });
 
@@ -4653,6 +4658,7 @@ function bindEvents() {
     dom.webArticleCard.dataset.webfont = btn.dataset.webfont;
     for (const b of dom.webFontSegmented.querySelectorAll('.nr-seg-btn')) {
       b.classList.toggle('is-active', b === btn);
+      b.setAttribute('aria-pressed', String(b === btn));
     }
   });
 
@@ -4736,15 +4742,15 @@ function bindEvents() {
         statusEl.hidden = false;
         statusEl.textContent = '請先設定非 localhost 的有效供應商、API Key 與模型名稱，再複製同步連結。';
       } else {
-        showSyncBanner('⚠️ 請先在「模型設定」填寫 API Key 與模型名稱。');
+        showSyncBanner('請先在「設定」填寫 API Key 與模型名稱。');
       }
       return;
     }
     const ok = await copyFeedback(btn, url);
     if (ok) {
-      showSyncBanner('✅ 已複製同步連結！可在其他瀏覽器、iOS 主畫面 App 或外掛設定中一鍵貼上匯入。');
+      showSyncBanner('已複製同步連結！可在其他瀏覽器、iOS 主畫面 App 或外掛設定中一鍵貼上匯入。');
     } else {
-      showSyncBanner('⚠️ 瀏覽器阻擋剪貼簿寫入，請改至下方設定欄手動複製同步連結。');
+      showSyncBanner('瀏覽器阻擋剪貼簿寫入，請改至下方設定欄手動複製同步連結。');
     }
   };
 
@@ -4767,7 +4773,7 @@ function bindEvents() {
   dom.btnCopyShortcutPrefix?.addEventListener('click', async () => {
     const ok = await copyFeedback(dom.btnCopyShortcutPrefix, SHORTCUT_URL_PREFIX);
     if (ok) {
-      showSyncBanner('✅ 已複製 iOS 捷徑網址前綴，請貼到 iPhone「捷徑」App 的「URL」動作中。');
+      showSyncBanner('已複製 iOS 捷徑網址前綴，請貼到 iPhone「捷徑」App 的「URL」動作中。');
     }
   });
 
@@ -4914,7 +4920,7 @@ function bindEvents() {
     const collected = collectFormSettings();
     const validationErr = validateCandidateSettings(collected);
     if (validationErr) {
-      showSyncBanner(`⚠️ ${validationErr}`);
+      showSyncBanner(`${validationErr}`);
       return;
     }
     const prev = state.settings;
@@ -4929,7 +4935,7 @@ function bindEvents() {
     applyRootLanguageFonts(state.settings);
     renderInstallSyncCard();
     renderQuickSetupCard();
-    showSyncBanner('✅ 設定已儲存至本機！');
+    showSyncBanner('設定已儲存至本機！');
     if (state.pdfDoc && prev) {
       const langChanged =
         state.settings.targetLang !== prev.targetLang ||
@@ -4979,7 +4985,7 @@ function bindEvents() {
       );
       const ms = Math.round(performance.now() - t0);
       dom.settingsTestResult.dataset.status = 'ok';
-      dom.settingsTestResult.textContent = `✅ 連線成功 (${ms} ms)\n測試譯文：${translated}`;
+      dom.settingsTestResult.textContent = `連線成功 (${ms} ms)\n測試譯文：${translated}`;
     } catch (err) {
       const fmt = formatApiError(err, err?.httpStatus, err?.errorCode);
       dom.settingsTestResult.dataset.status = 'error';
@@ -4992,7 +4998,7 @@ function bindEvents() {
   dom.clearCacheBtn.addEventListener('click', async () => {
     await cacheClear();
     await updateCacheCountUI();
-    showSyncBanner('🧹 已清除所有 IndexedDB 翻譯快取');
+    showSyncBanner('已清除所有 IndexedDB 翻譯快取');
   });
 }
 
@@ -5022,11 +5028,11 @@ async function init() {
     const pid = PROVIDER_PRESETS[state.settings.providerId] ? state.settings.providerId : 'custom';
     const label = PROVIDER_PRESETS[pid]?.label || pid;
     showSyncBanner(
-      `✅ 已匯入電腦端設定（${label} · ${state.settings.model || '請確認模型'}），現在即可直接翻譯！若要安裝手機瀏覽器外掛請點下方「瀏覽器外掛」。`
+      `已匯入電腦端設定（${label} · ${state.settings.model || '請確認模型'}），可以開始翻譯了。`
     );
   } else if (postInstallSynced) {
     switchTab('install');
-    showSyncBanner('✅ 已重新載入並廣播電腦端設定！安裝好外掛後，前往任意外文網頁即可直接使用。');
+    showSyncBanner('已重新載入並廣播電腦端設定！安裝好外掛後，前往任意外文網頁即可直接使用。');
   }
 
   // Register PWA Service Worker

@@ -1,105 +1,97 @@
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="zh-TW">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>NativeRead PDF · 原版排版 AI 翻譯閱讀器</title>
+  <title>NativeRead PDF 閱讀器</title>
   <link rel="icon" type="image/png" href="../icons/icon-48.png">
+  <link rel="stylesheet" href="../shared/ui.css">
   <link rel="stylesheet" href="pdf-viewer.css">
 </head>
 <body>
   <header class="nr-toolbar" id="toolbar">
     <div class="nr-toolbar-left">
-      <div class="nr-brand">
-        <img class="nr-brand-icon" src="../icons/icon-48.png" alt="" width="24" height="24">
-        <span class="nr-brand-name">NativeRead</span>
-      </div>
-      <span class="nr-divider" aria-hidden="true"></span>
-      <span class="nr-doc-title" id="docTitle" title="尚未載入 PDF">尚未載入 PDF</span>
+      <img class="nr-brand-icon" src="../icons/icon-48.png" alt="NativeRead" width="24" height="24">
+      <span class="nr-doc-title" id="docTitle" title="PDF 閱讀器">PDF 閱讀器</span>
       <span class="nr-page-pill" id="pageIndicator" hidden>第 1 / 1 頁</span>
     </div>
 
-    <div class="nr-toolbar-center">
-      <div class="nr-segmented" id="modeSegmented" role="tablist" aria-label="閱讀模式">
-        <button type="button" class="nr-seg-btn is-active" data-mode="overlay" role="tab" aria-selected="true" title="原位覆蓋譯文（快捷鍵 1）">原位譯文</button>
-        <button type="button" class="nr-seg-btn" data-mode="split" role="tab" aria-selected="false" title="左原版右譯文雙欄對照（快捷鍵 2）">雙欄對照</button>
-        <button type="button" class="nr-seg-btn" data-mode="original" role="tab" aria-selected="false" title="純原版 PDF（快捷鍵 3）">原版</button>
-      </div>
-
-      <label class="nr-provider-wrap" id="providerSelectWrap" aria-label="快速切換 AI 供應商" hidden>
-        <select id="providerSelect" class="nr-select nr-select-provider" title="快速切換 AI 供應商"></select>
-      </label>
-
-      <label class="nr-lang-wrap" aria-label="目標翻譯語言">
-        <select id="langSelect" class="nr-select"></select>
-      </label>
-
-      <div class="nr-zoom-group" aria-label="縮放控制">
-        <button type="button" id="zoomOutBtn" class="nr-icon-btn" title="縮小 (−)" aria-label="縮小">−</button>
-        <button type="button" id="zoomResetBtn" class="nr-zoom-val" title="重設為 100% 適配寬度 (0)">100%</button>
-        <button type="button" id="zoomInBtn" class="nr-icon-btn" title="放大 (+)" aria-label="放大">+</button>
-      </div>
+    <div class="nr-segmented" id="modeSegmented" role="group" aria-label="顯示模式">
+      <button type="button" class="nr-seg-btn is-active" data-mode="overlay" aria-pressed="true" title="譯文取代原文（快捷鍵 1）">譯文</button>
+      <button type="button" class="nr-seg-btn" data-mode="split" aria-pressed="false" title="左邊原文，右邊譯文（快捷鍵 2）">並排對照</button>
+      <button type="button" class="nr-seg-btn" data-mode="original" aria-pressed="false" title="只看原文（快捷鍵 3）">原文</button>
     </div>
 
     <div class="nr-toolbar-right">
-      <div class="nr-status" id="statusBadge" data-state="idle" aria-live="polite">
+      <div class="nr-status" id="statusBadge" data-state="idle" role="status">
         <span class="nr-status-dot" aria-hidden="true"></span>
         <span class="nr-status-text" id="statusText">就緒</span>
         <button type="button" class="nr-status-action" id="statusActionBtn" hidden>前往設定</button>
       </div>
-
-      <button type="button" id="openFileBtn" class="nr-action-btn" title="開啟本機 PDF 檔案" aria-label="開啟本機 PDF 檔案">
-        開啟 PDF
-      </button>
+      <label class="nr-provider-wrap" id="providerSelectWrap" hidden>
+        <select id="providerSelect" class="nr-select" aria-label="翻譯模型" title="翻譯模型"></select>
+      </label>
+      <select id="langSelect" class="nr-select" aria-label="翻譯成" title="翻譯成"></select>
+      <div class="nr-zoom-group" role="group" aria-label="縮放">
+        <button type="button" id="zoomOutBtn" class="nr-icon-btn" title="縮小（−）" aria-label="縮小"><svg class="nr-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 10h10"/></svg></button>
+        <button type="button" id="zoomResetBtn" class="nr-zoom-val" title="符合頁寬（0）">100%</button>
+        <button type="button" id="zoomInBtn" class="nr-icon-btn" title="放大（+）" aria-label="放大"><svg class="nr-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 10h10M10 5v10"/></svg></button>
+      </div>
+      <button type="button" id="openFileBtn" class="nr-icon-btn" title="開啟 PDF 檔案" aria-label="開啟 PDF 檔案"><svg class="nr-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15.5v-11h5l1.6 2H17v9z"/></svg></button>
       <input type="file" id="fileInput" accept="application/pdf,.pdf" hidden>
-
-      <button type="button" id="settingsBtn" class="nr-icon-btn" title="開啟翻譯設定" aria-label="開啟翻譯設定">⚙</button>
+      <button type="button" id="settingsBtn" class="nr-icon-btn" title="設定" aria-label="設定"><svg class="nr-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h7M14 6h3M3 14h3M10 14h7"/><circle cx="12" cy="6" r="2"/><circle cx="8" cy="14" r="2"/></svg></button>
     </div>
   </header>
 
   <main class="nr-main" id="viewerMain" data-mode="overlay">
-    <!-- Empty / Dropzone State -->
-    <section class="nr-state-card nr-empty-state" id="emptyState">
-      <h1 class="nr-empty-title">PDF 沉浸翻譯閱讀器</h1>
-      <p class="nr-empty-desc">
-        拖放或載入線上 PDF 網址，自動保留原版排版進行翻譯。
-      </p>
-
-      <div class="nr-drop-hint-box" id="dropHintBox">
-        <div class="nr-drop-icon" aria-hidden="true">PDF</div>
-        <p class="nr-drop-primary">將 PDF 檔案拖曳至此，或點選下方按鈕開啟</p>
-        <button type="button" class="nr-primary-btn" id="emptyOpenBtn">選擇本機 PDF 檔案</button>
+    <!-- Empty state: a specimen page that answers the mode switch in the toolbar -->
+    <section class="nr-empty-state" id="emptyState">
+      <div class="nr-specimen" aria-hidden="true">
+        <div class="nr-specimen-col is-orig" lang="en">
+          <p class="h">On the Printing of Books</p>
+          <p>A page is read twice: first by the eye, which takes in its colour and proportion, and only then by the mind.</p>
+          <p>The printer serves the second reading by taking care of the first.</p>
+        </div>
+        <div class="nr-specimen-col is-trans" lang="zh-TW">
+          <p class="h">論書籍之印刷</p>
+          <p>一頁書會被讀兩次：先是眼睛，領會它的墨色與比例；然後才是心。</p>
+          <p>印刷者照料好第一次閱讀，便是成全了第二次。</p>
+        </div>
+        <svg class="nr-specimen-fig" viewBox="0 0 240 150" aria-hidden="true"><path d="M1 1h238v148H1zM120 1v148M1 149 239 1M239 149 1 1M1 149 120 1 239 149"/><path class="b" d="M26.7 16.7h80v100h-80zM133.3 16.7h80v100h-80z"/></svg>
       </div>
 
-      <form class="nr-url-form" id="urlForm" novalidate>
-        <input
-          type="url"
-          id="urlInput"
-          class="nr-url-input"
-          placeholder="或貼上公開 PDF 網址（例如 https://arxiv.org/pdf/...）"
-          autocomplete="off"
-          spellcheck="false"
-        >
-        <button type="submit" class="nr-secondary-btn" id="urlLoadBtn">載入網址</button>
-      </form>
+      <div class="nr-open">
+        <h1 class="nr-empty-title">開啟一份 PDF</h1>
+        <p class="nr-empty-desc">譯文會排回原本的位置，圖表與公式保持不動。</p>
+        <div class="nr-drop-hint-box" id="dropHintBox">
+          <button type="button" class="nr-primary-btn" id="emptyOpenBtn">選擇檔案</button>
+          <span>或把 PDF 拖進這個視窗</span>
+        </div>
+        <form class="nr-url-form" id="urlForm" novalidate>
+          <label for="urlInput">PDF 網址</label>
+          <div class="nr-url-row">
+            <input type="url" id="urlInput" class="nr-url-input" placeholder="https://arxiv.org/pdf/…" autocomplete="off" spellcheck="false">
+            <button type="submit" class="nr-secondary-btn" id="urlLoadBtn">開啟網址</button>
+          </div>
+        </form>
+      </div>
     </section>
 
     <!-- Loading State -->
     <section class="nr-state-card nr-loading-state" id="loadingState" hidden>
       <div class="nr-spinner" aria-hidden="true"></div>
-      <h2 class="nr-loading-title" id="loadingTitle">正在載入 PDF 文件...</h2>
+      <h2 class="nr-loading-title" id="loadingTitle">正在載入 PDF…</h2>
       <p class="nr-loading-sub" id="loadingSub"></p>
     </section>
 
     <!-- Error State -->
     <section class="nr-state-card nr-error-state" id="errorState" hidden>
-      <div class="nr-error-icon" aria-hidden="true">!</div>
-      <h2 class="nr-error-title" id="errorTitle">無法載入此 PDF 文件</h2>
+      <h2 class="nr-error-title" id="errorTitle">無法開啟這份 PDF</h2>
       <p class="nr-error-detail" id="errorDetail"></p>
       <div class="nr-error-actions">
-        <button type="button" class="nr-secondary-btn" id="retryUrlBtn" hidden>重試載入</button>
-        <button type="button" class="nr-secondary-btn" id="openSourceUrlBtn" hidden>前往原網頁開啟／登入</button>
-        <button type="button" class="nr-primary-btn" id="errorOpenFileBtn">開啟本機 PDF 檔案</button>
+        <button type="button" class="nr-secondary-btn" id="retryUrlBtn" hidden>重試</button>
+        <button type="button" class="nr-secondary-btn" id="openSourceUrlBtn" hidden>前往原網頁</button>
+        <button type="button" class="nr-primary-btn" id="errorOpenFileBtn">選擇檔案</button>
       </div>
     </section>
 
@@ -110,15 +102,14 @@
   <!-- Full-window Drag Overlay -->
   <div class="nr-drag-overlay" id="dragOverlay" hidden>
     <div class="nr-drag-box">
-      <div class="nr-drag-icon" aria-hidden="true">PDF</div>
-      <p class="nr-drag-title">放開滑鼠以開啟並翻譯 PDF</p>
+      <p class="nr-drag-title">放開以開啟 PDF</p>
     </div>
   </div>
 
   <!-- Original-English Compare Popover -->
   <div class="nr-compare-popover" id="comparePopover" role="dialog" aria-label="原文與譯文對照" hidden>
     <div class="nr-compare-header">
-      <span class="nr-compare-tag">原文對照</span>
+      <span class="nr-compare-tag">原文與譯文</span>
       <div class="nr-compare-tools">
         <button type="button" class="nr-compare-copy" id="copyOrigBtn" title="複製英文原文">複製原文</button>
         <button type="button" class="nr-compare-copy" id="copyTransBtn" title="複製譯文">複製譯文</button>
@@ -127,11 +118,9 @@
     </div>
     <div class="nr-compare-body">
       <div class="nr-compare-section">
-        <div class="nr-compare-label">Original</div>
         <p class="nr-compare-orig" id="compareOrigText"></p>
       </div>
       <div class="nr-compare-section">
-        <div class="nr-compare-label">譯文</div>
         <p class="nr-compare-trans" id="compareTransText"></p>
       </div>
     </div>

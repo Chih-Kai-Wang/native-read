@@ -241,6 +241,7 @@ function createDomSandbox({ pageUrl = 'https://example.com/article', storageInit
     defaultView: null,
     createDocumentFragment: () => new MockElement('#fragment'),
     createElement: (tag) => new MockElement(tag),
+    createElementNS: (_ns, tag) => new MockElement(tag),
     createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? '') }),
     querySelector: (s) => findAll(docEl, s)[0] || null,
     querySelectorAll: (s) => findAll(docEl, s),

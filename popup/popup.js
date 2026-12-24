@@ -39,7 +39,7 @@ async function loadShortcutLabel() {
 async function openOptionsPageSafe() {
   try {
     if (typeof chrome?.runtime?.openOptionsPage === 'function') {
-      await openOptionsPageSafe();
+      await chrome.runtime.openOptionsPage();
       return;
     }
   } catch (_) {}
@@ -51,9 +51,9 @@ async function openOptionsPageSafe() {
 }
 
 function idleStatusText() {
-  return shortcutLabel ? `待命 · ${shortcutLabel} 翻譯` : '待命 · 可於 chrome://extensions/shortcuts 設定快捷鍵';
+  return '尚未翻譯';
 }
-const PDF_READY_STATUS_TEXT = '偵測到 PDF 文件';
+const PDF_READY_STATUS_TEXT = '這是一份 PDF';
 const PDF_OPENED_STATUS_TEXT = '已開啟 PDF 閱讀器';
 const UNSUPPORTED_STATUS_TEXT = '此頁面不支援翻譯';
 
@@ -68,6 +68,8 @@ let saveQueue = Promise.resolve();
 let customTimer = null;
 let customLangDirty = false;
 let pendingCustomFlushCount = 0;
+// 「自訂語言」 was picked but has no name yet: nothing is saved until there is one.
+let awaitingCustomLang = false;
 
 function enqueueSave(taskFn) {
   const run = saveQueue.then(() => taskFn());
@@ -155,7 +157,7 @@ function renderErrorBanner(rawErrorMsg, settings, errorCode = '') {
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
     retryBtn.className = 'mini-action-btn primary-mini';
-    retryBtn.textContent = '重試未譯段落';
+    retryBtn.textContent = '重試';
     retryBtn.addEventListener('click', () => {
       clearErrorBanner();
       void sendCommandToActiveTab('TRANSLATE_NOW');
@@ -181,7 +183,7 @@ function renderErrorBanner(rawErrorMsg, settings, errorCode = '') {
     const manageBtn = document.createElement('button');
     manageBtn.type = 'button';
     manageBtn.className = 'mini-action-btn';
-    manageBtn.textContent = readyCount > 2 ? '其他供應商' : '設定供應商';
+    manageBtn.textContent = readyCount > 2 ? '其他服務商' : '設定服務商';
     manageBtn.addEventListener('click', () => {
       if (readyCount > 2) {
         const sel = document.getElementById('provider-quick-select');
@@ -226,7 +228,7 @@ function renderProviderQuickSelect(settings) {
   }
   const manageOpt = document.createElement('option');
   manageOpt.value = '__manage__';
-  manageOpt.textContent = '＋ 新增或管理供應商...';
+  manageOpt.textContent = '管理服務商…';
   sel.appendChild(manageOpt);
   sel.value = settings?.providerId || (items[0]?.providerId || 'gemini');
 }
@@ -262,7 +264,7 @@ async function switchProviderFromPopup(targetProviderId) {
   });
   if (!didSwitch || !next) return;
   clearErrorBanner();
-  setStatusText(`已切換至 ${shortProviderLabel(next.providerId)} (${next.model || '預設'})`);
+  setStatusText(`已改用 ${shortProviderLabel(next.providerId)}`);
   const hasReadyCreds = Boolean(next.apiKey) || Boolean(window.KCTConfig?.isLocalEndpoint?.(next.baseUrl));
   if (hadErrorBanner && activeTabInjectable && !activeTabIsPdf && hasReadyCreds) {
     setTimeout(() => {
@@ -278,6 +280,16 @@ function setActionButtonsDisabled(disabled) {
   }
 }
 
+function setPrimaryLabel(text, shortcut = '') {
+  const label = document.getElementById('translate-label');
+  const kbd = document.getElementById('translate-shortcut');
+  if (label) label.textContent = text;
+  if (kbd) {
+    kbd.textContent = shortcut;
+    kbd.hidden = !shortcut;
+  }
+}
+
 function updateActionButtonsForTab() {
   const primaryBtn = document.getElementById('btn-translate-now');
   const retranslateBtn = document.getElementById('btn-retranslate');
@@ -286,7 +298,7 @@ function updateActionButtonsForTab() {
   if (activeTabIsPdf) {
     if (primaryBtn) {
       primaryBtn.disabled = false;
-      primaryBtn.textContent = '開啟 PDF 原版翻譯';
+      setPrimaryLabel('翻譯這份 PDF');
     }
     if (retranslateBtn) retranslateBtn.disabled = true;
     if (clearBtn) clearBtn.disabled = true;
@@ -294,7 +306,7 @@ function updateActionButtonsForTab() {
   }
 
   if (primaryBtn) {
-    primaryBtn.textContent = shortcutLabel ? `立即翻譯此頁面 (${shortcutLabel})` : '立即翻譯此頁面';
+    setPrimaryLabel('翻譯此頁', shortcutLabel);
   }
   setActionButtonsDisabled(!activeTabInjectable);
 }
@@ -302,16 +314,14 @@ function updateActionButtonsForTab() {
 function renderSiteBar(settings) {
   const siteBar = document.getElementById('site-bar');
   const hostEl = document.getElementById('site-host');
-  const dotEl = document.getElementById('site-dot');
   const autoCheck = document.getElementById('toggle-site-auto');
   const autoLabel = document.getElementById('site-auto-label');
-  if (!siteBar || !hostEl || !dotEl || !autoCheck || !autoLabel) return;
+  if (!siteBar || !hostEl || !autoCheck || !autoLabel) return;
 
   if (activeTabIsPdf) {
     siteBar.classList.add('disabled');
     hostEl.textContent = activeHost ? `${activeHost} · PDF` : '本機 PDF 文件';
     hostEl.title = activeTab?.url || '';
-    dotEl.classList.add('active');
     autoCheck.checked = false;
     autoCheck.disabled = true;
     autoLabel.classList.remove('is-checked');
@@ -320,9 +330,8 @@ function renderSiteBar(settings) {
 
   if (!activeTabInjectable || !activeHost) {
     siteBar.classList.add('disabled');
-    hostEl.textContent = '系統內部頁面';
+    hostEl.textContent = '瀏覽器內建頁面';
     hostEl.title = activeTab?.url || '';
-    dotEl.classList.remove('active');
     autoCheck.checked = false;
     autoCheck.disabled = true;
     autoLabel.classList.remove('is-checked');
@@ -332,11 +341,16 @@ function renderSiteBar(settings) {
   siteBar.classList.remove('disabled');
   hostEl.textContent = activeHost;
   hostEl.title = activeHost;
-  autoCheck.disabled = false;
 
-  const whitelisted = isHostWhitelisted(activeHost, settings);
+  // "Translate every site" overrides the per-site list, so the switch only reflects it.
+  const allSites = settings?.autoTranslate === true;
+  autoCheck.disabled = allSites;
+  autoLabel.title = allSites
+    ? '已在設定中開啟「自動翻譯所有網站」'
+    : '之後開啟這個網站時自動翻譯';
+
+  const whitelisted = allSites || isHostWhitelisted(activeHost, settings);
   autoCheck.checked = Boolean(whitelisted);
-  dotEl.classList.toggle('active', Boolean(whitelisted));
   autoLabel.classList.toggle('is-checked', Boolean(whitelisted));
 }
 
@@ -349,7 +363,7 @@ function renderUI(settings) {
   if (ballEl) ballEl.checked = settings.showFloatingBall !== false;
 
   const langSel = document.getElementById('lang-select');
-  if (langSel) langSel.value = settings.targetLang || 'zh-TW';
+  if (langSel) langSel.value = awaitingCustomLang ? 'custom' : settings.targetLang || 'zh-TW';
   const customInput = document.getElementById('custom-lang-input');
   if (customInput) {
     if (!hasPendingCustomLangEdit(customInput)) {
@@ -416,10 +430,10 @@ async function queryActiveTabStatus() {
       setStatusText(`翻譯中 ${res.totalTranslated}/${res.totalDetected}`);
     } else if (!currentSettings?.enabled) {
       clearErrorBanner();
-      setStatusText('已暫停，點擊上方按鈕即可翻譯');
+      setStatusText('已暫停');
     } else if (res.totalTranslated > 0) {
       clearErrorBanner();
-      setStatusText(`已譯 ${res.totalTranslated} 項`);
+      setStatusText(`已翻譯 ${res.totalTranslated} 段`);
     } else {
       clearErrorBanner();
       setStatusText(idleStatusText());
@@ -484,9 +498,9 @@ async function sendCommandToActiveTab(action) {
 
   cancelActivePoll();
   if (action === 'CLEAR_PAGE') {
-    setStatusText('正在還原原文...');
+    setStatusText('正在還原…');
   } else {
-    setStatusText('正在啟動翻譯...');
+    setStatusText('正在開始…');
   }
 
   try {
@@ -517,7 +531,7 @@ async function sendCommandToActiveTab(action) {
       return;
     }
 
-    setStatusText('已啟動翻譯，掃描中...');
+    setStatusText('正在掃描頁面…');
 
     const pollToken = ++activePollToken;
     const pollStatus = async (attempt = 0) => {
@@ -539,11 +553,11 @@ async function sendCommandToActiveTab(action) {
             activePollTimer = setTimeout(() => { void pollStatus(attempt + 1); }, 850);
           }
         } else if (st.totalTranslated > 0) {
-          setStatusText(`已譯 ${st.totalTranslated} 項`);
+          setStatusText(`已翻譯 ${st.totalTranslated} 段`);
         } else if (st.totalDetected === 0 && currentSettings?.scope === 'course') {
-          setStatusText('無主文，可試「整頁文字」');
+          setStatusText('找不到主文，可改選「整個頁面」');
         } else {
-          setStatusText('目前頁面無新增可譯段落');
+          setStatusText('沒有需要翻譯的內容');
         }
       } catch (_) {}
     };
@@ -701,8 +715,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       : '';
     const pdfBtn = document.getElementById('btn-open-pdf');
     if (assocPdfUrl && pdfBtn) {
-      pdfBtn.textContent = '開啟此篇 PDF ↗';
-      pdfBtn.title = '直接開啟並翻譯此頁論文 PDF，無需下載';
+      pdfBtn.textContent = '翻譯這篇的 PDF';
+      pdfBtn.title = '開啟這篇論文的 PDF';
     }
     await queryActiveTabStatus();
   }
@@ -718,8 +732,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       await enqueueSave(async () => {
         const trimmed = customLangEl.value.trim();
-        if (trimmed !== (currentSettings?.customTargetLang || '')) {
-          const next = await saveSettings({ customTargetLang: trimmed });
+        const picked = langSel?.value === 'custom' && currentSettings?.targetLang !== 'custom';
+        if (trimmed && (picked || trimmed !== (currentSettings?.customTargetLang || ''))) {
+          awaitingCustomLang = false;
+          const next = await saveSettings({ customTargetLang: trimmed, ...(picked ? { targetLang: 'custom' } : {}) });
           settings = next;
           currentSettings = next;
         }
@@ -744,13 +760,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const nowWhitelisted = isHostWhitelisted(activeHost, next);
     if (nowWhitelisted) {
-      setStatusText(`已自動翻譯：${activeHost}`);
+      setStatusText('之後會自動翻譯此站');
       if (lastKnownTranslated === 0) {
         await flushCustomLang();
         await sendCommandToActiveTab('TRANSLATE_NOW');
       }
     } else {
-      setStatusText('已移出白名單');
+      setStatusText('已停止自動翻譯此站');
     }
   });
 
@@ -766,6 +782,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   langSel?.addEventListener('change', async (e) => {
     const targetLang = e.target.value;
+    awaitingCustomLang = targetLang === 'custom' && !customLangEl?.value.trim();
+    customLangEl?.classList.toggle('hidden', targetLang !== 'custom');
+    if (awaitingCustomLang) {
+      customLangEl?.focus();
+      setStatusText('請輸入語言名稱');
+      return;
+    }
     await enqueueSave(async () => {
       updateSavedSettings(await saveSettings({ targetLang }));
     });
@@ -848,11 +871,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     await openPdfViewerFromPopup(resolvedPdfUrl, { detectFromTab: !resolvedPdfUrl && activeTabInjectable });
   });
 
-  const openOptions = async () => {
-    await chrome.runtime.openOptionsPage();
-  };
-  document.getElementById('btn-open-options')?.addEventListener('click', openOptions);
-  document.getElementById('btn-go-config')?.addEventListener('click', openOptions);
+  document.getElementById('btn-open-options')?.addEventListener('click', openOptionsPageSafe);
+  document.getElementById('btn-go-config')?.addEventListener('click', openOptionsPageSafe);
 
   // Fire-and-forget: at most one GitHub Pages check per day, only while the popup is open
   checkForExtensionUpdate(settings).catch(() => {});

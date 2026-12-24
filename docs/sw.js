@@ -4,6 +4,7 @@ const NETWORK_FIRST_TIMEOUT_MS = 4000;
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
+  './ui.css',
   './app.css',
   './app.js',
   './pdf-layout.mjs',
@@ -13,6 +14,7 @@ const APP_SHELL_ASSETS = [
   './icons/icon-16.png',
   './icons/icon-48.png',
   './icons/icon-128.png',
+  './icons/icon-192.png',
   './vendor/pdfjs/pdf.min.mjs',
   './vendor/pdfjs/pdf.worker.min.mjs'
 ];

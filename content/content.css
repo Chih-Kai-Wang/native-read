@@ -2,9 +2,9 @@
 /* Note: Floating control pill & selection popover are encapsulated in Shadow DOM. */
 
 :root {
-  --kct-accent: #0284c7;
-  --kct-accent-soft: rgba(2, 132, 199, 0.08);
-  --kct-hairline: rgba(148, 163, 184, 0.45);
+  --kct-accent: #1f3fae;
+  --kct-accent-soft: rgba(31, 63, 174, 0.07);
+  --kct-hairline: rgba(110, 126, 170, 0.5);
   --kct-border: rgba(15, 23, 42, 0.12);
   --kct-text: #1e293b;
   --kct-bilingual-ink: #475569;
@@ -45,9 +45,9 @@ body[data-jp-theme-light="false"],
 html[data-theme="dark"],
 html.dark,
 body.theme-dark {
-  --kct-accent: #38bdf8;
-  --kct-accent-soft: rgba(56, 189, 248, 0.12);
-  --kct-hairline: rgba(148, 163, 184, 0.34);
+  --kct-accent: #adc1ff;
+  --kct-accent-soft: rgba(173, 193, 255, 0.14);
+  --kct-hairline: rgba(173, 193, 255, 0.36);
   --kct-border: rgba(255, 255, 255, 0.16);
   --kct-text: #f1f5f9;
   --kct-bilingual-ink: #cbd5e1;
@@ -308,23 +308,21 @@ html:not(.kct-comments-on) .kct-monaco-layer {
   color: var(--kct-accent);
   border: 1px solid var(--kct-border);
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
-  opacity: 0.85;
-  transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease;
 }
 
 .kct-output-btn:hover {
   opacity: 1;
-  background: var(--kct-accent);
-  color: #ffffff;
-  border-color: transparent;
+  background: var(--kct-accent-soft);
+  color: var(--kct-accent);
+  border-color: var(--kct-accent);
 }
 
 .kct-output-trans {
   font-family: var(--kct-font-sans);
   color: var(--kct-text);
   background: var(--kct-accent-soft);
-  border-left: 2px solid var(--kct-accent);
-  border-radius: 0 6px 6px 0;
+  border-radius: 6px;
   padding: 8px 12px;
   margin-top: 8px;
   font-size: 13px;
@@ -407,7 +405,7 @@ html.kct-active.kct-mode-bilingual [data-kct-pdf-layer="1"] > p[data-kct-pdf-blo
   opacity: 0.76 !important;
   margin-bottom: 6px !important;
   padding-bottom: 6px !important;
-  border-bottom: 1px dashed rgba(148, 163, 184, 0.45) !important;
+  border-bottom: 1px dashed rgba(110, 126, 170, 0.5) !important;
 }
 
 /* =========================================================

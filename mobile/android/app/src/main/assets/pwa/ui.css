@@ -1,0 +1,296 @@
+/*
+ * NativeRead design system: "two-ink printing".
+ * The original text is always set in ink, the translation always in cobalt.
+ * Light theme = porcelain with cobalt underglaze. Dark theme = deep blue glaze with porcelain ink.
+ * Single source for popup, options, viewer and the PWA (copied to docs/ui.css by scripts/build-mobile.js).
+ */
+:root {
+  color-scheme: light dark;
+
+  --nr-bg: #edf1f6;
+  --nr-bg-subtle: #e3e9f2;
+  --nr-surface: #ffffff;
+  --nr-surface-glass: rgba(255, 255, 255, 0.92);
+  --nr-text: #121a33;
+  --nr-text-secondary: #46526f;
+  --nr-muted: #5b6784;
+  --nr-border: rgba(18, 26, 51, 0.12);
+  --nr-border-strong: rgba(18, 26, 51, 0.24);
+  --nr-control-line: #7e8aa6;
+
+  --nr-accent: #1f3fae;
+  --nr-accent-soft: #e0e8f8;
+  --nr-fill: #1f3fae;
+  --nr-fill-hover: #17318c;
+  --nr-on-fill: #ffffff;
+
+  --nr-ok: #1d6a4d;
+  --nr-ok-soft: #dff0e8;
+  --nr-warn: #7d5100;
+  --nr-warn-soft: #fbeecb;
+  --nr-error: #a92f2b;
+  --nr-error-soft: #f9e4e1;
+
+  --nr-shadow-float: 0 12px 32px rgba(18, 26, 51, 0.18), 0 2px 6px rgba(18, 26, 51, 0.08);
+  --nr-shadow-page: 0 1px 2px rgba(18, 26, 51, 0.16), 0 8px 24px rgba(18, 26, 51, 0.08);
+
+  --nr-r-control: 8px;
+  --nr-r-panel: 14px;
+
+  --nr-font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei UI", "Microsoft JhengHei", system-ui, sans-serif;
+  --nr-font-display: "Iowan Old Style", "Charter", "Songti TC", "Noto Serif TC", "Source Han Serif TC", "Noto Serif CJK TC", serif;
+  --nr-font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --nr-bg: #0e1738;
+    --nr-bg-subtle: #131e45;
+    --nr-surface: #18244f;
+    --nr-surface-glass: rgba(20, 31, 70, 0.94);
+    --nr-text: #ecf0fa;
+    --nr-text-secondary: #bcc7e2;
+    --nr-muted: #9dabce;
+    --nr-border: rgba(200, 214, 250, 0.16);
+    --nr-border-strong: rgba(200, 214, 250, 0.32);
+    --nr-control-line: #7384b4;
+
+    --nr-accent: #adc1ff;
+    --nr-accent-soft: #263569;
+    --nr-fill: #dde6ff;
+    --nr-fill-hover: #ffffff;
+    --nr-on-fill: #101b45;
+
+    --nr-ok: #8bd6b2;
+    --nr-ok-soft: #1b3b4c;
+    --nr-warn: #f0cd7c;
+    --nr-warn-soft: #3b3a4a;
+    --nr-error: #ffb0a8;
+    --nr-error-soft: #45294f;
+
+    --nr-shadow-float: 0 16px 40px rgba(4, 8, 28, 0.6), 0 0 0 1px rgba(200, 214, 250, 0.08);
+    --nr-shadow-page: 0 1px 3px rgba(4, 8, 28, 0.5), 0 10px 28px rgba(4, 8, 28, 0.35);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--nr-bg);
+  color: var(--nr-text);
+  font-family: var(--nr-font-ui);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button,
+select,
+summary,
+label:has(> input[type="checkbox"]) {
+  cursor: pointer;
+}
+
+button:disabled,
+select:disabled,
+input:disabled {
+  cursor: not-allowed;
+}
+
+[hidden],
+.hidden {
+  display: none !important;
+}
+
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--nr-accent);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--nr-accent);
+  color: var(--nr-surface);
+}
+
+.nr-icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Native select with a drawn chevron that follows the theme */
+.nr-select {
+  appearance: none;
+  min-width: 0;
+  padding: 0 28px 0 10px;
+  border: 1px solid var(--nr-border-strong);
+  border-radius: var(--nr-r-control);
+  background-color: var(--nr-surface);
+  background-image: linear-gradient(45deg, transparent 50%, var(--nr-muted) 50%),
+    linear-gradient(135deg, var(--nr-muted) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 52%, calc(100% - 10px) 52%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  text-overflow: ellipsis;
+}
+
+.nr-select:hover:not(:disabled) {
+  border-color: var(--nr-accent);
+}
+
+.nr-select option,
+.nr-select optgroup {
+  background: var(--nr-surface);
+  color: var(--nr-text);
+}
+
+/* Switch: a real checkbox */
+.nr-switch {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 21px;
+  margin: 0;
+  border: 1.5px solid var(--nr-control-line);
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.nr-switch::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--nr-control-line);
+  transition: transform 0.16s ease, background-color 0.16s ease;
+}
+
+.nr-switch:checked {
+  border-color: var(--nr-fill);
+  background: var(--nr-fill);
+}
+
+.nr-switch:checked::before {
+  transform: translateX(15px);
+  background: var(--nr-on-fill);
+}
+
+.nr-switch:disabled {
+  opacity: 0.45;
+}
+
+/* Reading-mode picker: each option is a miniature proof of the page it produces */
+.nr-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.nr-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--nr-text-secondary);
+  text-align: center;
+}
+
+.nr-proof {
+  display: block;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--nr-border-strong);
+  border-radius: 6px;
+  background: var(--nr-surface);
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.nr-proof svg {
+  display: block;
+  width: 100%;
+  height: 30px;
+}
+
+.nr-proof .o {
+  stroke: var(--nr-text);
+  opacity: 0.55;
+}
+
+.nr-proof .t {
+  stroke: var(--nr-accent);
+}
+
+.nr-proof path {
+  fill: none;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+}
+
+.nr-mode:hover .nr-proof {
+  border-color: var(--nr-accent);
+}
+
+.nr-mode[aria-pressed="true"],
+.nr-mode:has(input:checked) {
+  color: var(--nr-accent);
+  font-weight: 600;
+}
+
+.nr-mode[aria-pressed="true"] .nr-proof,
+.nr-mode:has(input:checked) .nr-proof {
+  border-color: var(--nr-accent);
+  box-shadow: 0 0 0 1px var(--nr-accent);
+}
+
+.nr-mode:has(input:focus-visible) .nr-proof {
+  outline: 2px solid var(--nr-accent);
+  outline-offset: 3px;
+}
+
+.nr-mode input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
