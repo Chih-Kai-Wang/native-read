@@ -2,7 +2,7 @@
 
 **English** · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-**NativeRead (v2.9.2)** is a Manifest V3 browser extension, native iOS/macOS Safari Web Extension app, native Android APK, and mobile PWA that translates web pages, PDFs, code comments, and embedded infographics while preserving the original page typography and layout. It stays silent by default, runs on demand with your own LLM API key, and streams translations paragraph by paragraph without breaking reading rhythm.
+**NativeRead (v3.0.0)** is a Manifest V3 browser extension, native iOS/macOS Safari Web Extension app, native Android APK, and mobile PWA that translates web pages, PDFs, code comments, and embedded infographics while preserving the original page typography and layout. It stays silent by default, runs on demand with your own LLM API key, and streams translations paragraph by paragraph without breaking reading rhythm.
 
 ---
 
@@ -83,7 +83,7 @@ Configured in `shared/config.js` (`PROVIDER_PRESETS`) as a data-driven registry 
 - **Mobile PWA (`https://chih-kai-wang.github.io/native-read/`)**: Installable to the Home Screen on iOS Safari and Android Chrome. Includes a mobile PDF.js reader (overlay / split / original, with Google Drive link resolution, a 15 s full-download timeout, and an "open PDF in a new tab" fallback button), a Web URL & direct-paste article translator, streaming translation across supported providers including Claude, an offline App Shell (`docs/sw.js`), and local IndexedDB caching.
 - **Universal Userscript (`https://chih-kai-wang.github.io/native-read/nativeread.user.js`)**: Runs in iOS Safari (via *Stay* or *Userscripts*) and Android browsers (*Tampermonkey*, *Lemur*, *Kiwi*, *Firefox*). Injects a draggable Shadow DOM `NR` edge tab and falls back to `GM_xmlhttpRequest` when strict page CSPs block `fetch`.
 - **Android Extension ZIP (`https://chih-kai-wang.github.io/native-read/nativeread-android-extension.zip`)**: Full MV3 package for Chromium-based Android browsers (*Lemur*, *Kiwi*, *Quetta*, *Edge Android*) with touch selection translation (`touchend` / `selectionchange`).
-- **Local QR-Code `#nr_sync` Sync**: Generate a sync link and QR code in the desktop Options page; scanning it on mobile imports your provider, API key, model, and preferences into the PWA, Userscript, or Android extension and immediately wipes the URL fragment.
+- **Local QR-Code `#nr_sync` Sync**: Generate a sync link and QR code in the desktop Options page; scanning it on mobile imports your provider, API key, model, and preferences into the PWA, Userscript, or Android extension and immediately wipes the URL fragment. If a sync link would replace credentials that are already saved, NativeRead asks for confirmation and shows the target host first.
 
 ### Updates
 
@@ -207,6 +207,7 @@ NativeRead maintains two specialized PDF pipelines tailored to how PDFs are rend
 native-read/
 ├── manifest.json                 # MV3 manifest, version source of truth, permissions, Alt+T command
 ├── shared/
+│   ├── ui.css                    # Shared design tokens and base controls for every surface
 │   ├── config.js                 # Schema v5 settings, 32-provider registry (PROVIDER_PRESETS), thinking config, URL/PDF helpers
 │   ├── cache-db.js               # IndexedDB kct_cache_db_v2 20,000-entry LRU cache
 │   └── pdf-layout.mjs            # Pure PDF geometry, equation/LaTeX math guard, Computer Modern serif detection & anti-echo helpers
@@ -226,7 +227,8 @@ native-read/
 │   ├── apple/NativeRead/         # Xcode iOS & macOS App + Safari Web Extension (QR scanner, WKWebView, App Group sync)
 │   └── android/                  # Kotlin/Compose Android APK (Share intent, WebView bridge, offline PDF.js WebViewAssetLoader)
 ├── scripts/
-│   └── build-mobile.js           # Stamps version; generates Userscript, meta.js, version.json, Android ZIP, PDF.js/icons
+│   ├── build-mobile.js           # Stamps version; generates Userscript, meta.js, version.json, Android ZIP, PDF.js/icons
+│   └── userscript/runtime.js      # Userscript runtime appended by build-mobile.js
 ├── docs/                         # GitHub Pages mobile PWA (index.html, app.js, app.css, sw.js, generated providers.js & bundles)
 ├── tests/                        # Offline regression fixtures (including tests/fixtures/inline-structure/ for link/emphasis preservation)
 ├── LICENSE                       # MIT License

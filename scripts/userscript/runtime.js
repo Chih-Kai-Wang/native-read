@@ -1340,7 +1340,10 @@
             KCTCodeOverlay.renderCommentTranslation({ ...item, zh }, state.settings, state);
           } else {
             const outcome = KCTRenderer.applyBlockTranslation({ ...item, zh }, state.settings, state);
-            if (outcome === 'stale') return;
+            if (outcome === 'stale') {
+              state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
+              return;
+            }
           }
           state.totalTranslated += 1;
           updatePillStatus();
@@ -1417,17 +1420,25 @@
     window.addEventListener('popstate', () => setTimeout(handleUrlChange, 0));
   }
 
-  // The page rewrote a block while it was being translated: read it again, but not forever.
-  const sourceChangeCounts = new WeakMap();
-  state.onSourceChanged = (el) => {
-    const count = (sourceChangeCounts.get(el) || 0) + 1;
-    sourceChangeCounts.set(el, count);
-    if (count > 3) return;
-    state.elementState.delete(el);
-    setTimeout(() => {
-      if (state.isPageActive && !state.haltedByError) startPageTranslation();
-    }, 500 * count);
-  };
+  const sourceChanges = KCTRenderer.createSourceChangeTracker(state, () => {
+    if (state.isPageActive && !state.haltedByError) startPageTranslation();
+  });
+  state.onSourceChanged = sourceChanges.onStale;
+
+  // Page scripts rewrote blocks that are already translated: show the new text and translate it.
+  function refreshChangedHosts(mutations) {
+    const hosts = new Set();
+    for (const m of mutations) {
+      const node = m.target?.nodeType === 3 ? m.target.parentElement : m.target;
+      const host = node?.closest?.('[data-kct-has-trans]');
+      if (host && !node.closest('[data-kct-ui="trans"]')) hosts.add(host);
+    }
+    for (const host of hosts) {
+      if (!sourceChanges.refresh(host)) continue;
+      state.totalTranslated = Math.max(0, state.totalTranslated - 1);
+      state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
+    }
+  }
 
   // Sites that rewrite <html class> (theme switches, routers) would drop the display-mode classes.
   function keepDisplayModeClass() {
@@ -1502,13 +1513,15 @@
     if (!state.domMutationObserver && document.body) {
       let mutTimer = null;
       state.domMutationObserver = new MutationObserver((mutations) => {
-        if (!state.isPageActive || state.haltedByError) return;
+        if (!state.isPageActive) return;
+        refreshChangedHosts(mutations);
+        if (state.haltedByError) return;
         let hasNew = false;
         for (const m of mutations) {
           if (m.target?.closest?.('[data-kct-ui]')) continue;
           if (m.addedNodes && m.addedNodes.length > 0) {
             for (const n of m.addedNodes) {
-              if (n.nodeType === 1 && !n.matches?.('[data-kct-ui]')) {
+              if (n.nodeType === 1 && !n.matches?.('[data-kct-ui], [data-kct-run]')) {
                 hasNew = true;
                 break;
               }
@@ -1523,7 +1536,7 @@
           }, 320);
         }
       });
-      state.domMutationObserver.observe(document.body, { childList: true, subtree: true });
+      state.domMutationObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
 
     updatePillStatus();
@@ -1543,6 +1556,8 @@
   function beginTranslation() {
     if (state.settings.displayMode === 'original') setDisplayMode('replace');
     if (state.isPageActive) revertPageTranslation();
+    sourceChanges.reset();
+    KCTSiteAnalyzer.resetRejectedRuns();
     startPageTranslation();
   }
 

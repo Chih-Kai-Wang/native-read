@@ -880,14 +880,14 @@ test('text changed by the page is translated again, before and after rendering',
     answerFirst();
     await sleep(30);
     assert.equal(shown(), undefined, 'the translation of the old text is not applied');
-    await sleep(450);
+    await sleep(1500);
     assert.equal(shown(), '譯文:New text that replaced the old one meanwhile.');
 
     const textNode = p.querySelector('[data-kct-ui="orig"]').children[0];
     textNode.nodeValue = textNode.textContent = 'Third version of this very paragraph.';
     page.env.triggerRecords([{ type: 'characterData', target: textNode }]);
     assert.equal(shown(), undefined, 'the outdated translation is taken off at once');
-    await sleep(1300);
+    await sleep(1500);
     assert.equal(shown(), '譯文:Third version of this very paragraph.');
     page.env.triggerRecords([{ type: 'childList', target: p, addedNodes: [], removedNodes: [] }]);
     assert.ok(shown(), 'our own DOM changes do not count as a page change');

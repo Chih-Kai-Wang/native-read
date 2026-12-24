@@ -611,3 +611,159 @@ test('PDF pages in a hidden panel are never treated as near the viewport', () =>
   assert.equal(ctx.isPageNearViewport(page({ top: 0, bottom: 800, width: 300, height: 800 }, true)), false);
   assert.equal((APP_JS.match(/isPageNearViewport\(pageRec\)/g) || []).length, 4, 'definition plus all three callers');
 });
+
+test('the header language list uses short labels, the settings list keeps full ones', () => {
+  const makeSelect = () => ({
+    options: [], value: '',
+    replaceChildren() { this.options = []; },
+    appendChild(opt) { this.options.push(opt); }
+  });
+  const ctx = {
+    state: { settings: { targetLang: 'ja', customTargetLang: 'Polish' } },
+    dom: { globalLangSelect: makeSelect(), setTargetLang: makeSelect() },
+    document: { createElement: () => ({}) }
+  };
+  vm.runInNewContext(
+    `${extractAppCode(/const LATIN_FONTS = [\s\S]*?\nconst TARGET_LANGUAGES = \{[\s\S]*?\n\};/, 'TARGET_LANGUAGES')}
+    ${extractAppCode(/function populateLanguageDropdowns[\s\S]*?\n\}/, 'populateLanguageDropdowns')}
+    populateLanguageDropdowns();`,
+    ctx
+  );
+  const text = (select, id) => select.options.find((opt) => opt.value === id).textContent;
+  assert.equal(text(ctx.dom.globalLangSelect, 'zh-TW'), '繁中');
+  assert.equal(text(ctx.dom.globalLangSelect, 'custom'), '自訂');
+  assert.equal(text(ctx.dom.setTargetLang, 'zh-TW'), '繁體中文（台灣）');
+  assert.equal(text(ctx.dom.setTargetLang, 'custom'), '自訂 (Polish)');
+  assert.equal(ctx.dom.globalLangSelect.value, 'ja');
+  assert.equal(ctx.dom.setTargetLang.value, 'ja');
+});
+
+test('tapping the status in the error state shows the whole error in the notice', () => {
+  let onClick = null;
+  const calls = [];
+  const badge = { dataset: { state: 'error' }, addEventListener: (_type, fn) => { onClick = fn; } };
+  const ctx = {
+    dom: { globalStatusBadge: badge, globalStatusText: { textContent: '金鑰驗證失敗 (401)', title: 'API Key 無效 (401)：expired' } },
+    hasReadyProvider: () => true,
+    retryIncompleteTranslation: () => calls.push(['retry']),
+    switchTab: (id) => calls.push(['tab', id]),
+    showSyncBanner: (...args) => calls.push(['banner', ...args])
+  };
+  vm.runInNewContext(
+    extractAppCode(/dom\.globalStatusBadge\?\.addEventListener\('click'[\s\S]*?\n  \}\);/, 'status badge handler'),
+    ctx
+  );
+  onClick();
+  assert.deepEqual(calls.splice(0), [
+    ['tab', 'settings'],
+    ['banner', '金鑰驗證失敗 (401)\nAPI Key 無效 (401)：expired', 'error']
+  ]);
+  ctx.dom.globalStatusText.title = ctx.dom.globalStatusText.textContent = '擷取失敗';
+  onClick();
+  assert.deepEqual(calls.splice(0), [['tab', 'settings'], ['banner', '擷取失敗', 'error']]);
+  badge.dataset.state = 'warn';
+  onClick();
+  assert.deepEqual(calls.splice(0), [['retry']]);
+});
+
+test('model messages name the settings tab that exists', () => {
+  assert.equal(/⚙|模型與 API 設定/.test(APP_JS), false);
+  const ctx = {};
+  vm.runInNewContext(extractAppCode(/function formatApiError[\s\S]*?\n\}/, 'formatApiError'), ctx);
+  assert.equal(ctx.formatApiError({ message: 'x', errorCode: 'NO_MODEL' }).shortMsg, '未指定模型，請到設定選擇');
+});
+
+function createPdfOpenEnv(getDocument) {
+  const makeDoc = (name, getPage) => ({
+    name, numPages: 3, destroyed: false,
+    async destroy() { this.destroyed = true; },
+    getPage: getPage || (async () => ({ getViewport: () => ({ width: 600, height: 800 }) }))
+  });
+  const oldDoc = makeDoc('old');
+  const controller = new AbortController();
+  const el = () => ({ textContent: '', hidden: true, replaceChildren() {} });
+  const log = [];
+  const state = {
+    pdfDoc: oldDoc, numPages: 12, docLoadToken: 4, pdfOpenToken: 4, translationEpoch: 7,
+    activeAbortControllers: new Set([controller]),
+    pages: new Map([[1, {}]]), translations: new Map([['k', '譯']]), mathPlaceholdersByKey: new Map(),
+    skippedEchoKeys: new Set(), cachedKeys: new Set(), pdfPosition: { page: 9, ratio: 0.5 },
+    tabScroll: { pdf: 10 }, currentPage: 9, docTitle: 'Old', lastError: ''
+  };
+  const ctx = {
+    state, console, Uint8Array,
+    pdfjsLib: { getDocument: () => getDocument(makeDoc) },
+    window: { innerWidth: 390 },
+    dom: {
+      pdfPagesContainer: el(), pdfLoadingTitle: el(), pdfLoadingSub: el(), pdfZoomResetBtn: el(), pdfPageIndicator: el()
+    },
+    showPdfStage: (stage) => log.push(stage),
+    showPdfError: () => log.push(`error, back=${Boolean(state.pdfDoc)}`),
+    closeComparePopover() {}, buildPdfPageShells() {}, syncCurrentPageFromViewport() {},
+    updatePdfStatusBadge() {}, setupPdfObservers() {},
+    abortAllActiveRequests() { for (const c of state.activeAbortControllers) c.abort(); }
+  };
+  vm.runInNewContext(
+    extractAppCode(/function hasPdfMagicHeader[\s\S]*?async function openPdfFromArrayBuffer[\s\S]*?\n\}(?=\n)/, 'PDF open'),
+    ctx
+  );
+  const open = (text, title = 'New') => ctx.openPdfFromArrayBuffer(new TextEncoder().encode(text).buffer, { title });
+  const assertOldKept = () => {
+    assert.equal(state.pdfDoc, oldDoc);
+    assert.equal(oldDoc.destroyed, false);
+    assert.equal(controller.signal.aborted, false);
+    assert.equal(state.pages.size, 1);
+    assert.equal(state.translations.get('k'), '譯');
+    assert.equal(state.translationEpoch, 7);
+    assert.equal(state.docLoadToken, 4, 'page renders of the open document stay valid');
+    assert.deepEqual(state.pdfPosition, { page: 9, ratio: 0.5 });
+    assert.equal(state.docTitle, 'Old');
+    assert.deepEqual(log, ['loading', 'error, back=true']);
+  };
+  return { state, oldDoc, controller, log, open, assertOldKept };
+}
+
+test('a file that cannot be opened leaves the current PDF untouched', async () => {
+  const notPdf = createPdfOpenEnv(() => assert.fail('must not be parsed'));
+  await notPdf.open('zzz');
+  notPdf.assertOldKept();
+
+  const corrupt = createPdfOpenEnv(() => ({ promise: Promise.reject(new Error('Invalid PDF structure')) }));
+  await corrupt.open('%PDF-1.7 broken');
+  corrupt.assertOldKept();
+
+  let created;
+  const badPage = createPdfOpenEnv((makeDoc) => {
+    created = makeDoc('new', async () => { throw new Error('bad page'); });
+    return { promise: Promise.resolve(created) };
+  });
+  await badPage.open('%PDF-1.7');
+  badPage.assertOldKept();
+  assert.equal(created.destroyed, true);
+});
+
+test('a readable PDF replaces the current one, and the newest of two opens wins', async () => {
+  const resolvers = [];
+  const docs = [];
+  const env = createPdfOpenEnv((makeDoc) => {
+    docs.push(makeDoc(`new${docs.length}`));
+    return { promise: new Promise((resolve) => resolvers.push(resolve)) };
+  });
+  const first = env.open('%PDF-1.7', 'First');
+  const second = env.open('%PDF-1.7', 'Second');
+  resolvers[1](docs[1]);
+  await second;
+  resolvers[0](docs[0]);
+  await first;
+  assert.equal(env.state.pdfDoc, docs[1]);
+  assert.equal(env.state.docTitle, 'Second');
+  assert.equal(docs[0].destroyed, true);
+  assert.equal(docs[1].destroyed, false);
+  assert.equal(env.oldDoc.destroyed, true);
+  assert.equal(env.controller.signal.aborted, true);
+  assert.equal(env.state.translations.size, 0);
+  assert.equal(env.state.translationEpoch, 8);
+  assert.equal(env.state.docLoadToken, 5);
+  assert.equal(env.state.pdfPosition, null);
+  assert.deepEqual(env.log, ['loading', 'loading', 'pages']);
+});

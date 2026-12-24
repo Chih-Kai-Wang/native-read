@@ -364,7 +364,7 @@ function formatApiError(errOrMsg, httpStatus = 0, errorCode = '') {
   }
   if (code === 'NO_MODEL') {
     return {
-      shortMsg: '未指定模型',
+      shortMsg: '未指定模型，請到設定選擇',
       detailMsg: trimmed || '請先選擇或填寫模型名稱。',
       rawMsg: trimmed,
       retryable: false,
@@ -1797,7 +1797,7 @@ async function streamTranslateBatchWithCache(
     throw err;
   }
   if (!String(settings.model || '').trim()) {
-    const err = new Error('請先在「⚙ 模型與 API 設定」選擇模型（服務商已不再預設猜測的模型名稱）');
+    const err = new Error('還沒有選擇模型，請到「設定」選擇');
     err.errorCode = 'NO_MODEL';
     throw err;
   }
@@ -2251,7 +2251,8 @@ const state = {
   pdfMode: 'overlay',
   zoom: 1.0,
   baseFitScale: 1.0,
-  docLoadToken: 0,
+  pdfOpenToken: 0, // latest request to open a PDF
+  docLoadToken: 0, // document currently shown
   translationEpoch: 0,
 
   pdfDoc: null,
@@ -2347,7 +2348,8 @@ function populateLanguageDropdowns() {
     for (const [id, info] of Object.entries(TARGET_LANGUAGES)) {
       const opt = document.createElement('option');
       opt.value = id;
-      opt.textContent = id === 'custom' && state.settings.customTargetLang
+      if (selectEl === dom.globalLangSelect) opt.textContent = info.shortLabel; // leaves room for the status text
+      else opt.textContent = id === 'custom' && state.settings.customTargetLang
         ? `自訂 (${state.settings.customTargetLang})`
         : info.label;
       selectEl.appendChild(opt);
@@ -3153,39 +3155,15 @@ function hasPdfMagicHeader(uint8) {
 }
 
 async function openPdfFromArrayBuffer(arrayBuffer, { title, sourceUrl = '' }) {
-  const loadToken = ++state.docLoadToken;
-  state.translationEpoch += 1;
-  for (const c of state.activeAbortControllers) c.abort();
-  state.activeAbortControllers.clear();
+  const openToken = ++state.pdfOpenToken;
+  const docTitle = title || 'PDF Document';
   closeComparePopover();
-
-  if (state.pdfDoc) {
-    try {
-      await state.pdfDoc.destroy();
-    } catch (_) {}
-    state.pdfDoc = null;
-  }
-
-  state.pages.clear();
-  dom.pdfPagesContainer.replaceChildren();
-  state.translations.clear();
-  state.mathPlaceholdersByKey.clear();
-  state.skippedEchoKeys.clear();
-  state.cachedKeys.clear();
-  state.lastError = '';
-  state.lastErrorCode = '';
-  state.lastErrorDetail = '';
-  state.fallbackNotice = '';
-  state.currentPage = 1;
-  state.pdfPosition = null;
-  state.tabScroll.pdf = 0;
-  state.docTitle = title || 'PDF Document';
-  state.sourceUrl = sourceUrl;
 
   showPdfStage('loading');
   dom.pdfLoadingTitle.textContent = '正在解析 PDF 文件...';
-  dom.pdfLoadingSub.textContent = state.docTitle;
+  dom.pdfLoadingSub.textContent = docTitle;
 
+  let pdfDoc = null;
   try {
     const bytes = new Uint8Array(arrayBuffer);
     if (!hasPdfMagicHeader(bytes)) {
@@ -3204,20 +3182,38 @@ async function openPdfFromArrayBuffer(arrayBuffer, { title, sourceUrl = '' }) {
         submit(password);
       }
     };
-    const pdfDoc = await loadingTask.promise.catch((err) => {
+    pdfDoc = await loadingTask.promise.catch((err) => {
       if (passwordCancelled) throw Object.assign(new Error('需要密碼'), { name: 'PasswordException' });
       throw err;
     });
-    if (loadToken !== state.docLoadToken) {
+    const firstPage = await pdfDoc.getPage(1);
+    if (openToken !== state.pdfOpenToken) {
       pdfDoc.destroy().catch(() => {});
       return;
     }
 
+    // The new document is readable: only now drop the one that was open
+    const previousDoc = state.pdfDoc;
+    state.docLoadToken += 1;
+    state.translationEpoch += 1;
+    abortAllActiveRequests();
     state.pdfDoc = pdfDoc;
     state.numPages = pdfDoc.numPages;
+    previousDoc?.destroy().catch(() => {});
 
-    const firstPage = await pdfDoc.getPage(1);
-    if (loadToken !== state.docLoadToken) return;
+    state.translations.clear();
+    state.mathPlaceholdersByKey.clear();
+    state.skippedEchoKeys.clear();
+    state.cachedKeys.clear();
+    state.lastError = '';
+    state.lastErrorCode = '';
+    state.lastErrorDetail = '';
+    state.fallbackNotice = '';
+    state.currentPage = 1;
+    state.pdfPosition = null;
+    state.tabScroll.pdf = 0;
+    state.docTitle = docTitle;
+    state.sourceUrl = sourceUrl;
 
     const baseViewport = firstPage.getViewport({ scale: 1.0 });
     state.defaultPageWidth = baseViewport.width;
@@ -3236,7 +3232,8 @@ async function openPdfFromArrayBuffer(arrayBuffer, { title, sourceUrl = '' }) {
     updatePdfStatusBadge();
     setupPdfObservers();
   } catch (err) {
-    if (loadToken !== state.docLoadToken) return;
+    if (pdfDoc && pdfDoc !== state.pdfDoc) pdfDoc.destroy().catch(() => {});
+    if (openToken !== state.pdfOpenToken) return;
     const detail = err?.name === 'PasswordException'
       ? '這份 PDF 有密碼保護，需要正確的密碼才能開啟。'
       : '檔案可能已損毀、不完整，或不是有效的 PDF。';
@@ -4337,7 +4334,7 @@ function renderGlobalProviderSelect() {
 
   const manageOpt = document.createElement('option');
   manageOpt.value = '__manage__';
-  manageOpt.textContent = '⚙ 管理服務商與金鑰...';
+  manageOpt.textContent = '管理服務商…';
   dom.globalProviderSelect.appendChild(manageOpt);
 
   dom.globalProviderSelect.value = activeId;
@@ -4871,6 +4868,11 @@ function bindEvents() {
       retryIncompleteTranslation();
     } else if (st === 'warn' || st === 'error') {
       switchTab('settings');
+      if (st === 'error') {
+        // The header cuts the text off, and touch users cannot open the tooltip
+        const { textContent: text, title: detail } = dom.globalStatusText;
+        showSyncBanner(detail && detail !== text ? `${text}\n${detail}` : text, 'error');
+      }
     }
   });
 

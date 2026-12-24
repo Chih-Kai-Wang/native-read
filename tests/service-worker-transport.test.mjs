@@ -26,6 +26,8 @@ function loadServiceWorker({
   let onMessageListener = null;
   const onConnectListeners = [];
   const tabUpdatedListeners = new Set();
+  const lifecycleListeners = { onInstalled: [], onStartup: [] };
+  const badge = { text: '' };
   const cacheMap = new Map();
   const createdTabs = [];
   const dynamicTabs = { ...tabsById };
@@ -60,8 +62,8 @@ function loadServiceWorker({
       runtime: {
         id: 'native-read-test-ext',
         getURL: (p) => `chrome-extension://native-read-test-ext/${String(p || '').replace(/^\//, '')}`,
-        onInstalled: noopEvent(),
-        onStartup: noopEvent(),
+        onInstalled: { addListener(fn) { lifecycleListeners.onInstalled.push(fn); } },
+        onStartup: { addListener(fn) { lifecycleListeners.onStartup.push(fn); } },
         onConnect: { addListener(fn) { onConnectListeners.push(fn); } },
         onMessage: { addListener(fn) { onMessageListener = fn; } },
         ...(openOptionsImpl ? { openOptionsPage: openOptionsImpl } : {}),
@@ -89,6 +91,10 @@ function loadServiceWorker({
           for (const fn of onConnectListeners) fn(serverPort);
           return clientPort;
         }
+      },
+      action: {
+        async setBadgeBackgroundColor() {},
+        async setBadgeText({ text }) { badge.text = text; }
       },
       extension: {
         isAllowedFileSchemeAccess(cb) { if (typeof cb === 'function') cb(fileSchemeAllowed); }
@@ -168,6 +174,7 @@ function loadServiceWorker({
         if (e?.key && e?.zh) cacheMap.set(e.key, e.zh);
       }
     },
+    async migrateFromLegacyStorage() {},
     async stats() {
       return { entries: cacheMap.size, bytes: cacheMap.size * 32 };
     },
@@ -183,6 +190,8 @@ function loadServiceWorker({
     store,
     createdTabs,
     cacheMap,
+    badge,
+    fireLifecycle(name) { for (const fn of lifecycleListeners[name]) fn({}); },
     async updateTab(tabId, url) {
       for (const fn of [...tabUpdatedListeners]) await fn(tabId, { url, status: 'complete' }, { id: tabId, url });
     },
@@ -945,6 +954,51 @@ test('PWA sync keeps providers that are saved only in the extension', async () =
   assert.equal(saved.syncedAt, 2000);
 });
 
+test('older synced settings never replace a keyless connection in use', async () => {
+  const stale = { providerId: 'gemini', ...profile('gemini', 'gem-key-1'), syncedAt: 1000 };
+  const connections = {
+    localhost: ['ollama', {}],
+    'LAN Ollama': ['ollama', { baseUrl: 'http://192.168.1.5:11434/v1' }],
+    'keyless custom server': ['custom', { baseUrl: 'https://llm.example/v1' }]
+  };
+  for (const [name, [id, extra]] of Object.entries(connections)) {
+    for (const keys of [{ [id]: '', gemini: 'gem-key-1' }, { [id]: '' }]) {
+      const settings = savedSettings(id, keys, { ...extra, syncedAt: 2000 });
+      Object.assign(settings.kct_settings_v1.providerProfiles[id], extra);
+      let incoming = stale;
+      const env = loadServiceWorker({
+        initialSettings: settings,
+        executeScriptImpl: () => [{ result: JSON.stringify(incoming) }],
+        sendNativeMessageImpl: async () => ({ ok: true, payload: incoming })
+      });
+      assert.equal(await env.context.tryImportFromTrustedPwaTab(7, PWA_URL), false, name);
+      assert.equal(await env.context.trySyncFromNativeHost(), false, name);
+      assert.equal(env.store.kct_settings_v1.providerId, id, name);
+      assert.equal(env.store.kct_settings_v1.syncedAt, 2000, name);
+      assert.equal(env.store.nr_pending_sync_v1, undefined, name);
+
+      incoming = { ...stale, syncedAt: 3000 };
+      assert.equal(await env.context.trySyncFromNativeHost(), true, `${name}: newer settings still sync`);
+    }
+  }
+
+  const fresh = loadServiceWorker({ executeScriptImpl: () => [{ result: JSON.stringify(stale) }] });
+  assert.equal(await fresh.context.tryImportFromTrustedPwaTab(7, PWA_URL), true, 'a fresh install still imports');
+  assert.equal(fresh.store.kct_settings_v1.providerId, 'gemini');
+});
+
+test('the badge for a waiting sync comes back after a restart or an update', async () => {
+  const waiting = { nr_pending_sync_v1: { patch: { providerId: 'openai' }, host: 'x.example', at: 1 } };
+  for (const event of ['onStartup', 'onInstalled']) {
+    for (const [pending, expected] of [[waiting, '!'], [{}, '']]) {
+      const env = loadServiceWorker({ initialSettings: { ...savedSettings('gemini', { gemini: 'gem-key-1' }), ...pending } });
+      env.fireLifecycle(event);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(env.badge.text, expected, event);
+    }
+  }
+});
+
 // ------------------------------------------------------------
 // Requests, streaming and errors
 // ------------------------------------------------------------
@@ -1108,6 +1162,21 @@ test('<think> reasoning never reaches the user or replaces the final translation
   // Text that is about the tag keeps it
   assert.equal((await single('<think> is a tag', '<think> 是一個標籤')).zh, '<think> 是一個標籤');
   assert.equal((await single('The </think> tag', '標籤 </think> 的用法')).zh, '標籤 </think> 的用法');
+});
+
+test('an image whose text mentions </think> is still translated', async () => {
+  const blocks = '{"blocks":[{"box":[100,100,300,900],"zh":"以 </think> 標籤結尾"}]}';
+  const png = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, ...Array(16).fill(0)]).toString('base64')}`;
+  for (const content of [blocks, `\n${blocks}`, `\`\`\`json\n${blocks}\n\`\`\``, `<think>{"blocks":[]}</think>${blocks}`, `Reasoning…</think>${blocks.replace('</think> ', '')}`]) {
+    const env = loadServiceWorker({
+      initialSettings: savedSettings('custom', { custom: 'k-000001' }),
+      fetchImpl: async () => chatResponse(content)
+    });
+    const res = plain(await env.sendMessage({ type: 'TRANSLATE_IMAGE', dataUrl: png }));
+    assert.equal(res.ok, true, `${content}: ${res.error}`);
+    assert.equal(res.blocks.length, 1, content);
+    assert.match(JSON.stringify(res.blocks), /標籤結尾/);
+  }
 });
 
 test('keyless servers on the local network work from every entry point', async () => {

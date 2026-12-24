@@ -177,9 +177,10 @@ function isParagraphSettled(para) {
   return state.translations.has(para.key) || state.skippedEchoKeys.has(para.key);
 }
 
-// Paragraphs the model never returned on a page whose requests have all finished
+// Paragraphs still missing on a page whose requests have all finished or failed
 function countUnfinishedParagraphs(pageRec) {
-  if (pageRec.translationInFlight || pageRec.translatedEpoch !== state.translationEpoch) return 0;
+  const ended = pageRec.translatedEpoch === state.translationEpoch || pageRec.failedEpoch === state.translationEpoch;
+  if (pageRec.translationInFlight || !ended) return 0;
   return pageRec.translatableParagraphs.filter((para) => !isParagraphSettled(para)).length;
 }
 
@@ -300,9 +301,9 @@ function computeTargetDisplayWidth(mode = state.mode) {
     return Math.max(280, Math.floor((containerW - 22) * 0.5));
   }
   if (vw <= 768) {
-    return Math.max(260, vw - 20);
+    return Math.max(260, vw - 24); // .nr-main and .nr-page-canvas-col side padding
   }
-  const avail = vw - (mode === 'split' ? 40 : 48);
+  const avail = vw - 48;
   return Math.min(860, Math.max(280, avail));
 }
 
@@ -426,6 +427,21 @@ function scheduleSyncCurrentPage() {
   });
 }
 
+// Text rendered while it could not be measured (another mode, or another stage on screen) is fitted here
+function refitPendingOverlays() {
+  if (state.mode !== 'overlay' || dom.pagesContainer.hidden) return;
+  for (const pageRec of state.pages.values()) {
+    if (!pageRec.needsOverlayRefit || !pageRec.viewport) continue;
+    pageRec.needsOverlayRefit = false;
+    for (const para of pageRec.translatableParagraphs || []) {
+      const el = pageRec.overlayById.get(para.id);
+      if (!el) continue;
+      const box = computeOverlayBox(para, pageRec.viewport);
+      fitOverlayTypography(el, para, box.maxHeight, box.width);
+    }
+  }
+}
+
 function setMode(nextMode) {
   if (!['overlay', 'split', 'original'].includes(nextMode)) return;
   const anchor = state.pdfDoc ? captureReadingAnchor() : null;
@@ -463,16 +479,7 @@ function setMode(nextMode) {
   // Re-fit any overlays that were rendered while overlay layer was display:none (in split/original mode)
   if (nextMode === 'overlay') {
     requestAnimationFrame(() => {
-      for (const pageRec of state.pages.values()) {
-        if (!pageRec.needsOverlayRefit || !pageRec.viewport) continue;
-        pageRec.needsOverlayRefit = false;
-        for (const para of pageRec.translatableParagraphs || []) {
-          const el = pageRec.overlayById.get(para.id);
-          if (!el) continue;
-          const box = computeOverlayBox(para, pageRec.viewport);
-          fitOverlayTypography(el, para, box.maxHeight, box.width);
-        }
-      }
+      refitPendingOverlays();
       syncCurrentPageFromViewport();
     });
   } else {
@@ -684,7 +691,7 @@ function renderParagraphOverlay(pageRec, para, zh) {
   el.classList.toggle('is-dark-bg', Boolean(colors.isDarkBg));
   el.classList.toggle('is-compact-label', Boolean(para.isCompactLabel));
 
-  if (state.mode !== 'overlay') {
+  if (state.mode !== 'overlay' || dom.pagesContainer.hidden) {
     pageRec.needsOverlayRefit = true;
   } else {
     fitOverlayTypography(el, para, box.maxHeight, box.width);
@@ -1095,6 +1102,7 @@ async function translatePageParagraphs(pageRec, epoch) {
   const runSeq = (pageRec.translationRunSeq || 0) + 1;
   pageRec.translationRunSeq = runSeq;
   pageRec.translationInFlight = true;
+  pageRec.failedEpoch = -1;
   state.lastError = '';
   state.lastErrorCode = '';
   state.lastErrorRetryable = false;
@@ -1224,8 +1232,9 @@ async function translatePageParagraphs(pageRec, epoch) {
 
     // Also set when the model left paragraphs out: they show as unfinished and are only
     // requested again from the retry button, never by scrolling or zooming.
-    if (allSucceeded && epoch === state.translationEpoch) {
-      pageRec.translatedEpoch = epoch;
+    if (epoch === state.translationEpoch) {
+      if (allSucceeded) pageRec.translatedEpoch = epoch;
+      else pageRec.failedEpoch = epoch;
     }
   } finally {
     if (pageRec.translationRunSeq === runSeq) {
@@ -1559,6 +1568,7 @@ function buildPageShells(numPages, defaultWidth, defaultHeight) {
       overlayById: new Map(),
       splitElById: new Map(),
       translatedEpoch: -1,
+      failedEpoch: -1,
       translationInFlight: false,
       isVisible: false
     });
@@ -1785,6 +1795,7 @@ function showError(title, detail, canRetryUrl, { canOpenSource = false } = {}) {
 function returnToDocument() {
   if (!state.pdfDoc) return;
   showStage('pages');
+  refitPendingOverlays();
   updatePageIndicator(state.currentPage);
   restoreReadingAnchor(state.readingAnchor);
   updateStatusBadge();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NativeRead — 原版美感 AI 網頁翻譯 (Mobile & Desktop)
 // @namespace    https://chih-kai-wang.github.io/native-read/
-// @version      2.9.2
+// @version      3.0.0
 // @description  保留原網站 Serif / Sans 排版氣質的 AI 串流網頁與程式碼註解翻譯器（支援 iOS Safari Stay / Userscripts 與 Android Tampermonkey / 狐猴 / Kiwi）
 // @author       Chih-Kai Wang
 // @homepageURL  https://github.com/Chih-Kai-Wang/native-read
@@ -2751,7 +2751,8 @@
   const RUBY_READING_TAGS = new Set(['RT', 'RP', 'RTC']);
   const KEEPS_NEWLINES_RE = /^(?:pre|pre-wrap|pre-line|break-spaces)$/;
 
-  function extractBlockContentUncached(el, targetLangId = 'zh-TW') {
+  // `nodes`: read only these children of `el` (a text run that has no wrapper yet).
+  function extractBlockContentUncached(el, targetLangId = 'zh-TW', nodes = null) {
     const sourceLang = getSourceLang(el);
     const newlineParents = new Map(); // parent element -> its line breaks are visible
     const keepsNewlines = (parent) => {
@@ -2921,8 +2922,8 @@
     }
 
     const parts = [];
-    const isLi = el.tagName === 'LI';
-    for (const child of el.childNodes) {
+    const isLi = !nodes && el.tagName === 'LI';
+    for (const child of nodes || el.childNodes) {
       walk(child, isLi, parts);
       // The renderer replaces an LI only up to its nested list; text after it is a unit of its own.
       if (nestedListEl) break;
@@ -3804,13 +3805,14 @@
 
   // Text that shares its parent with a control or a block (<label><input> I agree…</label>) has no
   // element of its own. Give it a plain inline wrapper so it can be translated in place.
-  function wrapTextRun(nodes) {
+  function wrapTextRun(nodes, key) {
     const first = nodes[0];
     const last = nodes[nodes.length - 1];
     const parent = first.parentNode;
     if (!parent || nodes.some((node) => node.parentNode !== parent)) return null;
     const run = document.createElement('span');
     run.setAttribute('data-kct-run', '1');
+    runKeys.set(run, key);
     const after = last.nextSibling;
     // Fill it before inserting it, so mutation observers only see the wrapper itself.
     for (let node = first; node && node !== after;) {
@@ -3824,15 +3826,50 @@
 
   // Runs that keep failing are put back for good, so a scan does not wrap them again and again.
   const rejectedRunTexts = new Set();
+  // wrapper -> text of the nodes it was made for. The wrapper may also hold nodes the segmenter
+  // skipped (comments, badges), so its own content would not match on the next scan.
+  const runKeys = new WeakMap();
 
   function rejectTextRun(run) {
-    // Joined like claimTextRun does: without whitespace-only nodes.
-    rejectedRunTexts.add(Array.from(run.childNodes, (node) => node.textContent).filter((text) => /\S/.test(text)).join(''));
+    rejectedRunTexts.add(runKeys.get(run));
     unwrapTextRun(run);
+  }
+
+  // Site CSS only affects this place, so the same text elsewhere can still be translated.
+  let displacedRunTexts = new WeakMap(); // parent -> Set of run texts
+
+  function rejectDisplacedRun(run) {
+    const parent = run.parentElement;
+    if (!displacedRunTexts.has(parent)) displacedRunTexts.set(parent, new Set());
+    displacedRunTexts.get(parent).add(runKeys.get(run));
+    unwrapTextRun(run);
+  }
+
+  // Site rules such as `.checkbox span { position: absolute; width: 18px }` also hit our wrappers and
+  // would squeeze or move the text. Returns 'ok', 'displaced', or 'measure' when only the laid-out
+  // size can tell (see isRunTooSmall).
+  function classifyRunCss(run) {
+    const cs = getComputedStyle(run);
+    if (cs.float && cs.float !== 'none') return 'displaced';
+    if (cs.position && cs.position !== 'static') {
+      const unmoved = ['top', 'right', 'bottom', 'left'].every((side) => !parseFloat(cs[side]));
+      if (cs.position !== 'relative' || !unmoved) return 'displaced';
+    }
+    if (cs.display === 'inline') return 'ok';
+    if (cs.display === 'inline-block') return 'measure';
+    // Flex and grid containers turn every inline child into a block; only a too small box is a problem.
+    let container = run.parentElement;
+    while (container?.parentElement && getComputedStyle(container).display === 'contents') container = container.parentElement;
+    return cs.display === 'block' && /flex|grid|box/.test(getComputedStyle(container).display) ? 'measure' : 'displaced';
+  }
+
+  function isRunTooSmall(run) {
+    return run.scrollWidth > run.clientWidth + 1 || run.scrollHeight > run.clientHeight * 1.5;
   }
 
   function resetRejectedRuns() {
     rejectedRunTexts.clear();
+    displacedRunTexts = new WeakMap();
   }
 
   function unwrapTextRun(run) {
@@ -3857,6 +3894,7 @@
     const visited = new Set();
     const claimedSet = new Set();
     const results = [];
+    const runsToMeasure = []; // measured together at the end: one layout instead of one per run
     const liTailRuns = new Set();
 
     const tryClaimUnit = (candidateEl, isSemantic) => {
@@ -4023,11 +4061,23 @@
     const claimTextRun = (nodes, text, lenient) => {
       if (!LETTER_RE.test(text) || (!lenient && !isMeaningfulLeafText(text))) return null;
       if (!shouldTranslateText(text, targetLangId, getSourceLang(nodes[0].parentElement))) return null;
-      if (rejectedRunTexts.size > 0 && rejectedRunTexts.has(nodes.map((node) => node.textContent).filter((text) => /\S/.test(text)).join(''))) return null;
-      const run = wrapTextRun(nodes);
+      const key = nodes.map((node) => node.textContent).filter((part) => /\S/.test(part)).join('');
+      if (rejectedRunTexts.has(key) || displacedRunTexts.get(nodes[0].parentElement)?.has(key)) return null;
+      // Decide on the extracted text too before touching the page: moving nodes drops focus and selection.
+      const parent = nodes[0].parentElement;
+      if (!lenient && !isLenientStructuredHost(parent) && !isMeaningfulLeafText(extractBlockContentUncached(parent, targetLangId, nodes).text)) return null;
+      const run = wrapTextRun(nodes, key);
       if (!run) return null;
-      if (tryClaimUnit(run, lenient)) return run;
-      unwrapTextRun(run);
+      const css = classifyRunCss(run);
+      if (css === 'displaced') {
+        rejectDisplacedRun(run);
+        return null;
+      }
+      if (tryClaimUnit(run, lenient)) {
+        if (css === 'measure') runsToMeasure.push(run);
+        return run;
+      }
+      rejectTextRun(run); // unwrapping looks like new page content, so a retry would loop forever
       return null;
     };
 
@@ -4464,6 +4514,12 @@
         }
         return true;
       });
+    }
+
+    const squeezed = new Set(runsToMeasure.filter((run) => run.isConnected && isRunTooSmall(run)));
+    if (squeezed.size > 0) {
+      finalUnits = finalUnits.filter((u) => !squeezed.has(u));
+      for (const run of squeezed) rejectDisplacedRun(run);
     }
 
     const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -6591,7 +6647,7 @@
     }
   }
 
-  const sourceTextByHost = new WeakMap(); // translated host -> its original text when it was rendered
+  const sourceTextByHost = new WeakMap(); // translated host -> { text, at }: its original text when it was rendered
 
   // Original text of a host, whether or not it is wrapped. An LI ends at its nested list.
   function readSourceText(host) {
@@ -6617,7 +6673,105 @@
   }
 
   function isTranslationOutdated(host) {
-    return sourceTextByHost.has(host) && sourceTextByHost.get(host) !== readSourceText(host);
+    return sourceTextByHost.has(host) && sourceTextByHost.get(host).text !== readSourceText(host);
+  }
+
+  const QUIET_MS = 1000;
+  const MAX_QUIET_MS = 60000;
+  const FREE_CHANGES = 5; // from here on the quiet time doubles with every change
+  const STABLE_MS = 3000;
+  const NEW_CONTENT_QUIET_MS = 4000; // longest wait for a translated block that got other words (flashcards)
+
+  // Handles blocks the page rewrites while or after they are translated. The new text is requested once
+  // it has been quiet; text that keeps changing (clocks, counters) has to stay quiet longer and longer.
+  const CONTAINER_CHILD_RE = /^(?:P|DIV|SECTION|ARTICLE|MAIN|HEADER|FOOTER|ASIDE|FIGURE|BLOCKQUOTE|PRE|TABLE|UL|OL|DL|H[1-6])$/;
+
+  function createSourceChangeTracker(state, rescan) {
+    let records = new WeakMap(); // el -> { count, maxQuiet, requested, frozen }
+    let rescanTimer = null;
+    // Many blocks may settle at the same time: one scan picks all of them up.
+    const queueRescan = () => {
+      if (rescanTimer) return;
+      rescanTimer = setTimeout(() => {
+        rescanTimer = null;
+        rescan();
+      }, 50);
+    };
+    const recordOf = (el) => {
+      if (!records.has(el)) records.set(el, { count: 0, maxQuiet: MAX_QUIET_MS });
+      return records.get(el);
+    };
+    const quietMs = ({ count, maxQuiet }) => Math.min(maxQuiet, QUIET_MS * 2 ** Math.max(0, count - FREE_CHANGES));
+
+    // The page swapped a single text for a structure (skeleton -> article). Its parts are now units of
+    // their own, and one that never settles must not hold back the rest.
+    function becameContainer(el) {
+      return el.tagName !== 'LI' && Array.from(el.children).some((child) => CONTAINER_CHILD_RE.test(child.tagName));
+    }
+
+    function waitUntilQuiet(el) {
+      const { elementState } = state;
+      const splits = recordOf(el).splits || 0;
+      if (splits < FREE_CHANGES && becameContainer(el)) {
+        recordOf(el).splits = splits + 1;
+        elementState.delete(el);
+        queueRescan();
+        return;
+      }
+      elementState.set(el, 'changed'); // keeps every other scan away from it
+      let text = readSourceText(el);
+      let since = Date.now();
+      const check = () => {
+        if (state.elementState !== elementState || elementState.get(el) !== 'changed') return;
+        if (!el.isConnected) {
+          elementState.delete(el);
+          return;
+        }
+        const record = recordOf(el);
+        const quiet = quietMs(record);
+        const current = readSourceText(el);
+        if (current !== text) {
+          text = current;
+          since = Date.now();
+        }
+        if (text === record.frozen || Date.now() - since < quiet - 20) {
+          setTimeout(check, Math.min(QUIET_MS, quiet / 4));
+          return;
+        }
+        record.requested = text;
+        elementState.delete(el);
+        queueRescan();
+      };
+      setTimeout(check, QUIET_MS / 4);
+    }
+
+    // The translation that came back no longer fits the text.
+    function onStale(el) {
+      const record = recordOf(el);
+      record.count += 1;
+      record.maxQuiet = MAX_QUIET_MS;
+      // The page did not change it since we asked, so asking again would never end.
+      if (record.requested === readSourceText(el)) record.frozen = record.requested;
+      waitUntilQuiet(el);
+    }
+
+    // Takes an outdated translation off. Returns true when it did.
+    function refresh(host) {
+      if (!host.isConnected || !isTranslationOutdated(host)) return false;
+      const { text, at } = sourceTextByHost.get(host);
+      restoreBlock(host);
+      const record = recordOf(host);
+      const withoutNumbers = (value) => value.replace(/\d+/g, '0');
+      const isNewContent = withoutNumbers(text) !== withoutNumbers(readSourceText(host));
+      record.count = isNewContent && Date.now() - at >= STABLE_MS ? 0 : record.count + 1;
+      record.maxQuiet = isNewContent ? NEW_CONTENT_QUIET_MS : MAX_QUIET_MS;
+      record.frozen = undefined;
+      record.requested = undefined;
+      waitUntilQuiet(host);
+      return true;
+    }
+
+    return { onStale, refresh, reset() { records = new WeakMap(); } };
   }
 
   const RTL_LETTER_RE = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/g;
@@ -6744,7 +6898,7 @@
     }
 
     el.setAttribute('data-kct-has-trans', '1');
-    sourceTextByHost.set(el, readSourceText(el));
+    sourceTextByHost.set(el, { text: readSourceText(el), at: Date.now() });
     restoreCloneTypography(placeholders);
     if (el.getAttribute('data-kct-pdf-block') === '1') {
       if (el.getAttribute('data-kct-pdf-toc') === '1') appendPdfTocTail(el);
@@ -7054,6 +7208,7 @@
     applyDisplayModeClass,
     syncPageDarkClass,
     isTranslationOutdated,
+    createSourceChangeTracker,
     restoreBlock,
     clearImageVisionOverlay,
     applyBlockTranslation,
@@ -8408,7 +8563,10 @@
             KCTCodeOverlay.renderCommentTranslation({ ...item, zh }, state.settings, state);
           } else {
             const outcome = KCTRenderer.applyBlockTranslation({ ...item, zh }, state.settings, state);
-            if (outcome === 'stale') return;
+            if (outcome === 'stale') {
+              state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
+              return;
+            }
           }
           state.totalTranslated += 1;
           updatePillStatus();
@@ -8485,17 +8643,25 @@
     window.addEventListener('popstate', () => setTimeout(handleUrlChange, 0));
   }
 
-  // The page rewrote a block while it was being translated: read it again, but not forever.
-  const sourceChangeCounts = new WeakMap();
-  state.onSourceChanged = (el) => {
-    const count = (sourceChangeCounts.get(el) || 0) + 1;
-    sourceChangeCounts.set(el, count);
-    if (count > 3) return;
-    state.elementState.delete(el);
-    setTimeout(() => {
-      if (state.isPageActive && !state.haltedByError) startPageTranslation();
-    }, 500 * count);
-  };
+  const sourceChanges = KCTRenderer.createSourceChangeTracker(state, () => {
+    if (state.isPageActive && !state.haltedByError) startPageTranslation();
+  });
+  state.onSourceChanged = sourceChanges.onStale;
+
+  // Page scripts rewrote blocks that are already translated: show the new text and translate it.
+  function refreshChangedHosts(mutations) {
+    const hosts = new Set();
+    for (const m of mutations) {
+      const node = m.target?.nodeType === 3 ? m.target.parentElement : m.target;
+      const host = node?.closest?.('[data-kct-has-trans]');
+      if (host && !node.closest('[data-kct-ui="trans"]')) hosts.add(host);
+    }
+    for (const host of hosts) {
+      if (!sourceChanges.refresh(host)) continue;
+      state.totalTranslated = Math.max(0, state.totalTranslated - 1);
+      state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
+    }
+  }
 
   // Sites that rewrite <html class> (theme switches, routers) would drop the display-mode classes.
   function keepDisplayModeClass() {
@@ -8570,13 +8736,15 @@
     if (!state.domMutationObserver && document.body) {
       let mutTimer = null;
       state.domMutationObserver = new MutationObserver((mutations) => {
-        if (!state.isPageActive || state.haltedByError) return;
+        if (!state.isPageActive) return;
+        refreshChangedHosts(mutations);
+        if (state.haltedByError) return;
         let hasNew = false;
         for (const m of mutations) {
           if (m.target?.closest?.('[data-kct-ui]')) continue;
           if (m.addedNodes && m.addedNodes.length > 0) {
             for (const n of m.addedNodes) {
-              if (n.nodeType === 1 && !n.matches?.('[data-kct-ui]')) {
+              if (n.nodeType === 1 && !n.matches?.('[data-kct-ui], [data-kct-run]')) {
                 hasNew = true;
                 break;
               }
@@ -8591,7 +8759,7 @@
           }, 320);
         }
       });
-      state.domMutationObserver.observe(document.body, { childList: true, subtree: true });
+      state.domMutationObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
 
     updatePillStatus();
@@ -8611,6 +8779,8 @@
   function beginTranslation() {
     if (state.settings.displayMode === 'original') setDisplayMode('replace');
     if (state.isPageActive) revertPageTranslation();
+    sourceChanges.reset();
+    KCTSiteAnalyzer.resetRejectedRuns();
     startPageTranslation();
   }
 

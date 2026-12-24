@@ -2,7 +2,7 @@
 
 [English](README.md) · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · **日本語** · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-**NativeRead (v2.9.2)** は、元のページのタイポグラフィとレイアウトを保持したまま、Webページ、PDF、コードコメント、埋め込みインフォグラフィックを翻訳する Manifest V3 ブラウザ拡張機能・ネイティブ iOS/macOS Safari 拡張機能アプリ・Android ネイティブ APK・モバイル PWA です。デフォルトではサイレント（非稼働）で、自身の LLM API キーを使ってオンデマンドで動作し、読書のリズムを崩さずに段落単位でストリーミング翻訳を行います。
+**NativeRead (v3.0.0)** は、元のページのタイポグラフィとレイアウトを保持したまま、Webページ、PDF、コードコメント、埋め込みインフォグラフィックを翻訳する Manifest V3 ブラウザ拡張機能・ネイティブ iOS/macOS Safari 拡張機能アプリ・Android ネイティブ APK・モバイル PWA です。デフォルトではサイレント（非稼働）で、自身の LLM API キーを使ってオンデマンドで動作し、読書のリズムを崩さずに段落単位でストリーミング翻訳を行います。
 
 ---
 
@@ -83,7 +83,7 @@ Chromium 119+（Chrome、Edge、Brave、または互換ブラウザ）が必要�
 - **モバイル PWA（`https://chih-kai-wang.github.io/native-read/`）**：iOS Safari および Android Chrome でホーム画面に追加可能。モバイル向け PDF.js リーダー（overlay / split / original、Google ドライブのリンク解決、15 秒の全ダウンロードタイムアウト、「新しいタブで PDF を開く」フォールバックボタン付き）、Web URL＆直接貼り付け記事翻訳、Claude を含む対応プロバイダーでのストリーミング翻訳、オフライン App Shell（`docs/sw.js`）、ローカル IndexedDB キャッシュを備えています。
 - **ユニバーサル Userscript（`https://chih-kai-wang.github.io/native-read/nativeread.user.js`）**：iOS Safari（*Stay* または *Userscripts* 経由）および Android ブラウザ（*Tampermonkey*、*Lemur*、*Kiwi*、*Firefox*）で動作します。ドラッグ可能な Shadow DOM の `NR` エッジタブを注入し、厳格なページの CSP が `fetch` をブロックする場合は `GM_xmlhttpRequest` にフォールバックします。
 - **Android 拡張機能 ZIP（`https://chih-kai-wang.github.io/native-read/nativeread-android-extension.zip`）**：Chromium ベースの Android ブラウザ（*Lemur*、*Kiwi*、*Quetta*、*Edge Android*）向けの完全な MV3 パッケージで、タッチ選択翻訳（`touchend` / `selectionchange`）に対応しています。
-- **ローカル QR コード `#nr_sync` 同期**：デスクトップの Options ページで同期リンクと QR コードを生成し、モバイルでスキャンするとプロバイダー、API キー、モデル、各種設定が PWA、Userscript、または Android 拡張機能にインポートされ、URL フラグメントは即座に消去されます。
+- **ローカル QR コード `#nr_sync` 同期**：デスクトップの Options ページで同期リンクと QR コードを生成し、モバイルでスキャンするとプロバイダー、API キー、モデル、各種設定が PWA、Userscript、または Android 拡張機能にインポートされ、URL フラグメントは即座に消去されます。同期リンクが保存済みの認証情報を置き換える場合は、接続先ホストを表示して確認を求めます。
 
 ### アップデート
 
@@ -207,6 +207,7 @@ NativeRead は、ブラウザでの PDF レンダリング方式に合わせて 
 native-read/
 ├── manifest.json                 # MV3 マニフェスト、バージョンの単一情報源、権限、Alt+T コマンド
 ├── shared/
+│   ├── ui.css                    # 全画面で共有するデザイントークンと基本コントロール
 │   ├── config.js                 # Schema v5 設定、32 プロバイダーレジストリ（PROVIDER_PRESETS）、思考設定、URL/PDF ヘルパー
 │   ├── cache-db.js               # IndexedDB kct_cache_db_v2 20,000 エントリ LRU キャッシュ
 │   └── pdf-layout.mjs            # 純粋な PDF 幾何レイアウト、数式・LaTeX 保護、Computer Modern セリフ検出およびエコー防止モジュール
@@ -223,7 +224,8 @@ native-read/
 ├── options/                      # 設定ページ、プロバイダー/モデル設定、用語集、ローカル QR 同期、キャッシュ管理
 ├── icons/                        # 拡張機能アイコン (16 / 48 / 128 px)
 ├── scripts/
-│   └── build-mobile.js           # バージョン刻印、Userscript / meta.js / version.json / Android ZIP / PDF.js・アイコン生成
+│   ├── build-mobile.js           # バージョン刻印、Userscript / meta.js / version.json / Android ZIP / PDF.js・アイコン生成
+│   └── userscript/runtime.js      # build-mobile.js が結合する Userscript ランタイム
 ├── docs/                         # GitHub Pages モバイル PWA（index.html、app.js、app.css、sw.js、生成された providers.js およびバンドル）
 ├── tests/                        # オフライン回帰テストフィクスチャ（リンク/強調保持用の tests/fixtures/inline-structure/ を含む）
 ├── LICENSE                       # MIT ライセンス

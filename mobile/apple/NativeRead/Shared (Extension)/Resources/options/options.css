@@ -140,7 +140,7 @@ body {
 .specimen-trans:lang(zh-CN) { font-family: "Songti SC", "Noto Serif SC", serif; }
 .specimen-trans:lang(ja) { font-family: "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", serif; }
 .specimen-trans:lang(ko) { font-family: AppleMyungjo, "Noto Serif KR", Batang, serif; }
-.specimen-trans:is(:lang(es), :lang(fr), :lang(de)) { font-family: "Iowan Old Style", Charter, Georgia, serif; }
+.specimen-trans:is(:lang(es), :lang(fr), :lang(de), :lang(vi), :lang(pt)) { font-family: "Iowan Old Style", Charter, Georgia, serif; }
 
 .specimen[data-typo="system"] .specimen-trans {
   font-family: var(--nr-font-ui);

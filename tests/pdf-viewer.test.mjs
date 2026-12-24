@@ -8,6 +8,7 @@ import * as pdfLayout from '../shared/pdf-layout.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VIEWER_SRC = fs.readFileSync(path.join(REPO_ROOT, 'viewer/pdf-viewer.js'), 'utf8');
+const VIEWER_CSS = fs.readFileSync(path.join(REPO_ROOT, 'viewer/pdf-viewer.css'), 'utf8');
 const VIEWER_HTML = fs.readFileSync(path.join(REPO_ROOT, 'viewer/pdf-viewer.html'), 'utf8');
 
 const PAGE_GAP = 24;
@@ -17,7 +18,7 @@ const flush = async (rounds = 40) => {
 
 // Runs the real viewer script against a small fake DOM whose page rows have a simple vertical layout.
 async function createViewer({ search = '', port = null, fetchImpl = null, save = null } = {}) {
-  const page = { scrollY: 0, active: null, cardHeights: new Map() };
+  const page = { scrollY: 0, active: null, tallText: 0, cardHeights: new Map() };
 
   class El {
     constructor(tagName, id = '') {
@@ -40,8 +41,12 @@ async function createViewer({ search = '', port = null, fetchImpl = null, save =
         contains: (c) => classes.has(c),
         toggle: (c, on = !classes.has(c)) => { if (on) classes.add(c); else classes.delete(c); return on; }
       };
-      this.scrollHeight = 10;
       this.scrollWidth = 10;
+    }
+    // Overlay text is taller than its box until the font is reduced, and measures 0 while the pages are hidden
+    get scrollHeight() {
+      if (!this.classes.has('nr-pdf-para') || !page.tallText) return 10;
+      return byId.get('pagesContainer').hidden ? 0 : parseFloat(this.style.fontSize) * page.tallText;
     }
     get className() { return Array.from(this.classes).join(' '); }
     set className(v) { this.classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => this.classes.add(c)); }
@@ -123,7 +128,7 @@ async function createViewer({ search = '', port = null, fetchImpl = null, save =
   const windowEvents = new El('#window');
   const storageListeners = [];
   const requests = [];
-  const batchHandlers = { drop: null };
+  const batchHandlers = { drop: null, fail: null, gate: null };
   const base = {
     targetLang: 'zh-TW', providerId: 'a', baseUrl: 'https://a.test', apiKey: 'test-a', model: 'm1', protocol: 'openai', streamTranslation: false
   };
@@ -156,6 +161,8 @@ async function createViewer({ search = '', port = null, fetchImpl = null, save =
         sendMessage: async (msg) => {
           if (msg.type !== 'TRANSLATE_BATCH') return {};
           requests.push(msg.items.map((it) => it.text));
+          await batchHandlers.gate;
+          if (msg.items.some((it) => batchHandlers.fail?.test(it.text))) return { ok: false, error: 'HTTP 503', errorCode: 'SERVER' };
           const results = {};
           for (const it of msg.items) {
             if (!batchHandlers.drop?.test(it.text)) results[it.key] = { zh: `這是第${it.text.match(/\d+/)?.[0] || ''}段的譯文內容` };
@@ -256,16 +263,16 @@ const PDF_BYTES = new TextEncoder().encode('%PDF-1.4 test body');
 const pdfFile = (name) => ({ name, type: 'application/pdf', arrayBuffer: async () => PDF_BYTES.slice().buffer });
 const sentences = (n) => Array.from({ length: n }, (_, i) => `The committee reviewed proposal number ${i + 1} and agreed with it.`);
 
-function fakeDocument({ pages = 1, paragraphs = sentences(3), commonObjs = [], ops = null, beforeText = null } = {}) {
+function fakeDocument({ pages = 1, paragraphs = sentences(3), commonObjs = [], ops = null, beforeText = null, pageText = null } = {}) {
   return {
     numPages: pages,
     destroy: async () => {},
     getMetadata: async () => ({ info: {} }),
-    getPage: async () => ({
+    getPage: async (n) => ({
       commonObjs,
       getViewport: ({ scale }) => ({ width: 612 * scale, height: 792 * scale }),
       render: () => ({ promise: Promise.resolve(), cancel() {} }),
-      getTextContent: async () => { await beforeText?.(); return { paragraphs }; },
+      getTextContent: async () => { await beforeText?.(); return { paragraphs: pageText ? pageText(n) : paragraphs }; },
       getOperatorList: async () => ops || { fnArray: [], argsArray: [] }
     })
   };
@@ -505,6 +512,95 @@ test('paragraphs the model leaves out are reported and only resent by the retry 
   await flush();
   assert.deepEqual(v.requests.slice(sent).map((r) => r.length), [1]);
   assert.match(v.byId('statusText').textContent, /已譯 3 段/);
+});
+
+test('a failed page stays reported after another page succeeds, and retry covers it off screen', async () => {
+  const v = await createViewer();
+  v.batchHandlers.fail = /page 2 /;
+  v.pdf.getDocument = opens(fakeDocument({
+    pages: 3,
+    pageText: (n) => sentences(3).map((t) => t.replace('The committee', `On page ${n} the committee`))
+  }));
+  await v.open();
+  await v.show(1);
+  await v.show(2);
+  assert.equal(v.byId('statusBadge').dataset.state, 'error');
+  await v.show(3);
+  assert.equal(v.byId('statusBadge').dataset.state, 'incomplete');
+  assert.match(v.byId('statusText').textContent, /3 段未完成/);
+  assert.equal(v.byId('statusActionBtn').hidden, false);
+  assert.equal(v.byId('statusActionBtn').dataset.action, 'retry');
+
+  v.batchHandlers.fail = null;
+  v.state.pages.get(2).isVisible = false;
+  v.requests.length = 0;
+  v.byId('statusActionBtn').click();
+  await flush();
+  assert.equal(v.requests.length, 1);
+  assert.ok(v.requests[0].every((t) => t.includes('page 2 ')));
+  assert.equal(v.byId('statusBadge').dataset.state, 'done');
+  assert.match(v.byId('statusText').textContent, /已譯 9 段/);
+});
+
+test('translations that arrive behind the password card are fitted when the reader returns', async () => {
+  const fontSizes = (v) => Array.from(v.state.pages.get(1).overlayById.values(), (el) => el.style.fontSize);
+  const normal = await openViewerWith();
+  normal.page.tallText = 3;
+  await normal.show(1);
+  const expected = fontSizes(normal);
+  assert.equal(expected.length, 3);
+  assert.ok(parseFloat(expected[0]) < 12 * 0.94, 'the model text needs a smaller font');
+
+  for (const switchMode of [false, true]) {
+    const v = await openViewerWith();
+    v.page.tallText = 3;
+    let release;
+    v.batchHandlers.gate = new Promise((r) => { release = r; });
+    await v.show(1);
+    v.pdf.getDocument = () => {
+      const task = { onPassword: null, promise: new Promise(() => {}), destroy: async () => {} };
+      setImmediate(() => task.onPassword(() => {}, 1));
+      return task;
+    };
+    v.open('locked.pdf');
+    await flush();
+    assert.equal(v.stage(), 'passwordState');
+    release();
+    await flush();
+    if (switchMode) {
+      v.setMode('split');
+      v.setMode('overlay');
+      await flush();
+    }
+    v.byId('passwordCancelBtn').click();
+    await flush();
+    assert.equal(v.stage(), 'pagesContainer');
+    assert.deepEqual(fontSizes(v), expected);
+  }
+});
+
+test('a page at 100% fits the window at every narrow width', async () => {
+  // Side padding of .nr-main in force at this width, plus 2px each side inside .nr-page-canvas-col
+  const sidePadding = (w) => {
+    const base = Number(VIEWER_CSS.match(/^\.nr-main \{[^}]*?padding: \S+ (\d+)px/m)[1]);
+    let side = base;
+    for (const [, max, body] of VIEWER_CSS.matchAll(/@media \(max-width: (\d+)px\) \{([\s\S]*?)\n\}/g)) {
+      const rule = body.match(/\n  \.nr-main \{\s*(?:padding: \S+ |padding-inline: )(\d+)px/);
+      if (rule && w <= Number(max)) side = Number(rule[1]);
+    }
+    return side;
+  };
+  for (const width of [360, 390, 640, 641, 700, 768, 769, 820, 900]) {
+    for (const mode of ['overlay', 'split']) {
+      const v = await createViewer();
+      v.win.innerWidth = width;
+      v.setMode(mode);
+      v.pdf.getDocument = opens(fakeDocument());
+      await v.open();
+      const sheet = parseFloat(v.state.pages.get(1).sheetEl.style.width);
+      assert.ok(sheet <= width - 2 * sidePadding(width) - 4, `${mode} ${width}px: page is ${sheet}px wide`);
+    }
+  }
 });
 
 test('switching provider translates each visible page once and is undone when saving fails', async () => {

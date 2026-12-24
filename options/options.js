@@ -38,7 +38,9 @@ const SPECIMEN_TRANSLATIONS = {
   ko: '좋은 타이포그래피는 사라지고, 글쓴이의 목소리만 남는다.',
   es: 'La buena tipografía desaparece y queda la voz de quien escribe.',
   fr: "La bonne typographie s'efface et laisse la voix de l'auteur.",
-  de: 'Gute Typografie verschwindet, und es bleibt die Stimme des Autors.'
+  de: 'Gute Typografie verschwindet, und es bleibt die Stimme des Autors.',
+  vi: 'Kiểu chữ đẹp sẽ ẩn mình, chỉ còn lại tiếng nói của người viết.',
+  pt: 'A boa tipografia desaparece, e fica a voz de quem escreve.'
 };
 
 function getDisplayModeValue() {
@@ -57,9 +59,10 @@ function renderSpecimen() {
   const trans = document.getElementById('specimen-trans');
   if (!box || !trans) return;
   const lang = document.getElementById('lang-select')?.value || 'zh-TW';
-  const sampleLang = SPECIMEN_TRANSLATIONS[lang] ? lang : 'zh-TW';
-  trans.textContent = SPECIMEN_TRANSLATIONS[sampleLang];
-  trans.lang = sampleLang;
+  const sample = SPECIMEN_TRANSLATIONS[lang];
+  const customName = document.getElementById('custom-lang-input')?.value.trim();
+  trans.textContent = sample || (customName ? `譯文會以 ${customName} 顯示。` : '譯文會以你指定的語言顯示。');
+  trans.lang = sample ? lang : 'zh-TW';
   box.dataset.mode = getDisplayModeValue();
   box.dataset.typo = document.getElementById('typography-match')?.value || 'native';
 }
@@ -302,12 +305,17 @@ const PROVIDER_KEYS = [
   'providerId', 'protocol', 'baseUrl', 'apiKey', 'model', 'thinkingEffort', 'providerProfiles', 'fallbackProviderId'
 ];
 
+// Everything a phone-sync link carries.
+const SYNC_KEYS = [...PROVIDER_KEYS, 'targetLang', 'customTargetLang', 'typographyMatch'];
+
 // What the form looked like when it last matched storage.
 let baseline = null;
 
 function changedKeys(form = readFormValues()) {
   if (!baseline) return [];
-  return [...SIMPLE_KEYS, ...PROVIDER_KEYS].filter((k) => JSON.stringify(form[k]) !== JSON.stringify(baseline[k]));
+  // Profiles are rebuilt while editing, so their key order means nothing.
+  const comparable = (v, key) => JSON.stringify(key === 'providerProfiles' ? Object.entries(v || {}).sort(([a], [b]) => (a < b ? -1 : 1)) : v);
+  return [...SIMPLE_KEYS, ...PROVIDER_KEYS].filter((k) => comparable(form[k], k) !== comparable(baseline[k], k));
 }
 
 // The provider part was just written to storage; other unsaved edits stay unsaved.
@@ -427,6 +435,39 @@ function getPersistedViewState(form) {
   };
 }
 
+function validateProviderForm(form, { requireCredentials = false, requireModel = false } = {}) {
+  if (!form.baseUrl) {
+    return '請到「連線細節與備援」填寫有效的 API 網址';
+  }
+  try {
+    const parsed = new URL(form.baseUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return 'API 網址必須以 http:// 或 https:// 開頭';
+    }
+  } catch (_) {
+    return '請到「連線細節與備援」填寫有效的 API 網址';
+  }
+  if (/YOUR-RESOURCE/i.test(form.baseUrl)) {
+    return '請把 API 網址裡的 YOUR-RESOURCE 換成你的 Azure 資源名稱';
+  }
+  if (typeof validateApiKey === 'function') {
+    const keyCheck = validateApiKey(form.apiKey);
+    if (!keyCheck.ok) {
+      return keyCheck.error;
+    }
+  }
+  if (requireCredentials && !form.apiKey && !allowsEmptyApiKey(form.providerId, form.baseUrl)) {
+    return '請先填寫 API Key';
+  }
+  if (requireModel && !form.model) {
+    return '請先選擇或輸入模型名稱';
+  }
+  return '';
+}
+
+// Set once the page is ready: hides a QR code that no longer matches the form.
+let invalidateMobileSync = () => {};
+
 function renderSavedProviders() {
   const container = document.getElementById('saved-providers-list');
   if (!container) return;
@@ -486,11 +527,23 @@ function renderSavedProviders() {
         }
         return;
       }
+      // Edits to the provider being left are saved along with the switch, so they must be valid.
+      const form = readFormValues();
+      const leavingEdited = form.providerId === persistedActiveProviderId &&
+        changedKeys(form).some((k) => PROVIDER_KEYS.includes(k));
+      const formError = leavingEdited ? validateProviderForm(form) : '';
+      if (formError) {
+        showSaveStatus(`${formError}，或先捨棄變更`, true, 6000);
+        return;
+      }
       const seq = ++chipSwitchSeq;
       stashCurrentProviderToDraft();
       try {
         const fresh = await getSettings();
         if (seq !== chipSwitchSeq) return;
+        if (leavingEdited) {
+          for (const key of ['protocol', 'baseUrl', 'apiKey', 'model', 'thinkingEffort']) fresh[key] = form[key];
+        }
         const mergedProfiles = normalizeProviderProfiles({
           ...(fresh.providerProfiles || {}),
           ...draftProfiles
@@ -521,6 +574,7 @@ function renderSavedProviders() {
         renderFallbackSelect(selectedFallbackProviderId);
         renderSavedProviders();
         rebaseProvider();
+        invalidateMobileSync();
         showSaveStatus(`已改用 ${item.label}`);
       } catch (err) {
         showSaveStatus(`切換失敗：${err?.message || '儲存失敗'}`, true, 4000);
@@ -846,6 +900,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   applyLoadedSettingsToForm(settings);
   renderSpecimen();
   initSectionNav();
+  document.getElementById('custom-lang-input').addEventListener('input', renderSpecimen);
   for (const el of [langSelect, document.getElementById('typography-match'), document.getElementById('mode-options')]) {
     el?.addEventListener('change', renderSpecimen);
   }
@@ -857,7 +912,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const syncUrlInput = document.getElementById('mobile-sync-url');
   const syncQrCanvas = document.getElementById('mobile-sync-qr');
 
-  const invalidateMobileSync = () => {
+  invalidateMobileSync = () => {
     lastSyncUrl = '';
     if (syncUrlInput) syncUrlInput.value = '';
     if (btnCopySync) btnCopySync.disabled = true;
@@ -915,10 +970,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Another window (popup, viewer, page) saved something: take its values for every setting
   // that has no unsaved edit here, and keep the edits.
   const settingsKey = SETTINGS_KEY || 'kct_settings_v1';
-  chrome.storage.onChanged.addListener((changes, areaName) => {
-    const next = areaName === 'local' ? changes[settingsKey]?.newValue : null;
-    if (!next || typeof next !== 'object') return;
-    const dirty = changedKeys();
+  const mergeFromStorage = (next, { imported = false } = {}) => {
+    // An import the user just accepted wins for what it carries; other edits stay.
+    const dirty = changedKeys().filter((k) => !(imported && SYNC_KEYS.includes(k)));
     const providerDirty = dirty.some((k) => PROVIDER_KEYS.includes(k));
 
     applyHosts(next);
@@ -941,6 +995,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     baseline = nextBaseline;
     refreshSaveBar();
+  };
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    const { oldValue, newValue } = (areaName === 'local' && changes[settingsKey]) || {};
+    if (!newValue || typeof newValue !== 'object') return;
+    if (SYNC_KEYS.some((k) => JSON.stringify(oldValue?.[k]) !== JSON.stringify(newValue[k]))) invalidateMobileSync();
+    mergeFromStorage(newValue);
   });
   document.getElementById('stream-translation')?.addEventListener('change', updateEndpointPreview);
 
@@ -965,36 +1025,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     const el = document.getElementById('glossary-input');
     if (el) el.value = DEFAULT_GLOSSARY;
   });
-
-  function validateProviderForm(form, { requireCredentials = false, requireModel = false } = {}) {
-    if (!form.baseUrl) {
-      return '請到「連線細節與備援」填寫有效的 API 網址';
-    }
-    try {
-      const parsed = new URL(form.baseUrl);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return 'API 網址必須以 http:// 或 https:// 開頭';
-      }
-    } catch (_) {
-      return '請到「連線細節與備援」填寫有效的 API 網址';
-    }
-    if (/YOUR-RESOURCE/i.test(form.baseUrl)) {
-      return '請把 API 網址裡的 YOUR-RESOURCE 換成你的 Azure 資源名稱';
-    }
-    if (typeof validateApiKey === 'function') {
-      const keyCheck = validateApiKey(form.apiKey);
-      if (!keyCheck.ok) {
-        return keyCheck.error;
-      }
-    }
-    if (requireCredentials && !form.apiKey && !allowsEmptyApiKey(form.providerId, form.baseUrl)) {
-      return '請先填寫 API Key';
-    }
-    if (requireModel && !form.model) {
-      return '請先選擇或輸入模型名稱';
-    }
-    return '';
-  }
 
   function validateLanguage(form) {
     return form.targetLang === 'custom' && !form.customTargetLang ? '請輸入自訂語言名稱' : '';
@@ -1277,7 +1307,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           }
           return;
         }
-        applyLoadedSettingsToForm(res.settings);
+        mergeFromStorage(res.settings, { imported: true });
         invalidateMobileSync();
         importSyncInput.value = '';
         await ensureHostPermissions([res.settings.baseUrl]);
@@ -1301,15 +1331,25 @@ document.addEventListener('DOMContentLoaded', async () => {
   const renderPendingSync = async () => {
     const res = await chrome.runtime.sendMessage({ type: 'GET_PENDING_SYNC' }).catch(() => null);
     const pending = res?.ok ? res.pending : null;
+    const appeared = pending && pendingBox.hidden;
     pendingBox.hidden = !pending;
     if (!pending) return;
     const label = PROVIDER_PRESETS[pending.providerId]?.label || pending.providerId;
     byId('pending-sync-detail').textContent =
       `新設定會改用 ${label}${pending.model ? `（${pending.model}）` : ''}，之後翻譯的內容會傳到 ${pending.host}。如果不是你自己掃描或開啟的連結，請不要套用。`;
+    if (appeared) showPendingBox();
   };
+  const showPendingBox = () => {
+    pendingBox.scrollIntoView({ block: 'start' });
+    byId('pending-sync-title').focus({ preventScroll: true });
+  };
+  // 「查看」 in the popup only brings this tab forward when it is already open.
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message?.type === 'SHOW_PENDING_SYNC' && !pendingBox.hidden) showPendingBox();
+  });
   byId('btn-pending-apply').addEventListener('click', async () => {
     const res = await chrome.runtime.sendMessage({ type: 'CONFIRM_PENDING_SYNC' }).catch(() => null);
-    if (res?.ok) applyLoadedSettingsToForm(await getSettings());
+    if (res?.ok) mergeFromStorage(await getSettings(), { imported: true });
     showSaveStatus(res?.ok ? '已套用同步設定' : (res?.error || '套用失敗，請重新開啟同步連結'), !res?.ok, 4000);
     await renderPendingSync();
   });

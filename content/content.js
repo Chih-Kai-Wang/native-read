@@ -32,7 +32,6 @@
 
   const MAX_CONCURRENT_BATCHES = 3;
   const MAX_AUTO_FAILURES = 2;
-  const MAX_SOURCE_CHANGES = 5;
   const DISPLAY_MODE_CLASSES = ['kct-mode-replace', 'kct-mode-bilingual', 'kct-mode-original'];
 
   // Shared mutable runtime state passed to renderer & notebook adapter
@@ -66,7 +65,10 @@
   let activeRequests = 0;
 
   const failureCounts = new Map(); // item key -> failed attempts; automatic scans give up at MAX_AUTO_FAILURES
-  let sourceChanges = new WeakMap(); // el -> how often the page rewrote it while we were translating it
+  const sourceChanges = Renderer.createSourceChangeTracker(state, () => {
+    if (pageActive) scheduleScan(0);
+  });
+  state.onSourceChanged = sourceChanges.onStale;
   const imageSourceKeys = new WeakMap(); // translated <img> -> source it was translated from
 
   const subframeStats = new Map(); // frameId -> { totalDetected, totalTranslated, isBusy, lastErrorMsg }
@@ -800,7 +802,7 @@
   function resetRetryLimits() {
     failureCounts.clear();
     SiteAnalyzer.resetRejectedRuns();
-    sourceChanges = new WeakMap();
+    sourceChanges.reset();
   }
 
   function scheduleScan(delay = 300) {
@@ -817,22 +819,6 @@
       scanAndTranslate(false);
     }, wait);
   }
-
-  // The page rewrote a block while (or after) we translated it. Translate the new text, waiting longer
-  // each time, and leave text that never settles (clocks, counters) in the original.
-  function rescanChangedSource(el) {
-    const count = sourceChanges.get(el) || 0;
-    sourceChanges.set(el, count + 1);
-    const elementState = state.elementState;
-    elementState.set(el, 'changed');
-    if (count >= MAX_SOURCE_CHANGES) return;
-    setTimeout(() => {
-      if (state.elementState !== elementState || elementState.get(el) !== 'changed') return;
-      elementState.delete(el);
-      if (pageActive) scheduleScan(0);
-    }, count === 0 ? 300 : 500 * 2 ** count);
-  }
-  state.onSourceChanged = rescanChangedSource;
 
   function resetAndClearPage(deactivate = false) {
     state.haltedByError = false;
@@ -2065,11 +2051,9 @@
   // Page scripts rewrote a block that is already translated: restore it and translate the new text.
   function refreshChangedHosts(hosts) {
     for (const host of hosts) {
-      if (!host.isConnected || !Renderer.isTranslationOutdated(host)) continue;
-      Renderer.restoreBlock(host);
+      if (!sourceChanges.refresh(host)) continue;
       state.totalTranslated = Math.max(0, state.totalTranslated - 1);
       state.totalDetected = Math.max(state.totalTranslated, state.totalDetected - 1);
-      rescanChangedSource(host);
     }
   }
 

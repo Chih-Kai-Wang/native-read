@@ -42,7 +42,10 @@ body {
 .nr-sync-banner-text {
   flex: 1;
   min-width: 0;
+  max-height: 40vh;
+  overflow-y: auto;
   overflow-wrap: anywhere;
+  white-space: pre-line;
 }
 
 .nr-sync-banner-close {
@@ -158,6 +161,7 @@ body {
   z-index: 95;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px;
   margin: 0 -16px 20px;
@@ -168,6 +172,7 @@ body {
 
 .nr-segmented {
   display: inline-flex;
+  flex: none;
   height: 38px;
   overflow: hidden;
   border: 1px solid var(--nr-border-strong);
@@ -254,6 +259,30 @@ body {
 
   .nr-zoom-pct {
     min-width: 36px;
+  }
+}
+
+@media (max-width: 400px) {
+  .nr-app-header {
+    gap: 6px;
+    padding-inline: 12px;
+  }
+
+  .nr-brand-title {
+    font-size: 16px;
+  }
+
+  .nr-subtoolbar {
+    column-gap: 4px;
+    padding-inline: 12px;
+  }
+
+  .nr-seg-btn {
+    padding: 0 7px;
+  }
+
+  .nr-zoom-pct {
+    min-width: 30px;
   }
 }
 
@@ -558,12 +587,12 @@ body {
 .nr-page-canvas-col {
   width: 100%;
   display: flex;
-  justify-content: center;
   overflow-x: auto;
 }
 
 .nr-page-sheet {
   position: relative;
+  margin-inline: auto; /* centres, and keeps the left edge reachable when zoomed */
   background: #ffffff;
   border-radius: 2px;
   box-shadow: var(--nr-shadow-page);

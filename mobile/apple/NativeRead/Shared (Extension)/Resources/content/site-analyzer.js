@@ -935,7 +935,8 @@
   const RUBY_READING_TAGS = new Set(['RT', 'RP', 'RTC']);
   const KEEPS_NEWLINES_RE = /^(?:pre|pre-wrap|pre-line|break-spaces)$/;
 
-  function extractBlockContentUncached(el, targetLangId = 'zh-TW') {
+  // `nodes`: read only these children of `el` (a text run that has no wrapper yet).
+  function extractBlockContentUncached(el, targetLangId = 'zh-TW', nodes = null) {
     const sourceLang = getSourceLang(el);
     const newlineParents = new Map(); // parent element -> its line breaks are visible
     const keepsNewlines = (parent) => {
@@ -1105,8 +1106,8 @@
     }
 
     const parts = [];
-    const isLi = el.tagName === 'LI';
-    for (const child of el.childNodes) {
+    const isLi = !nodes && el.tagName === 'LI';
+    for (const child of nodes || el.childNodes) {
       walk(child, isLi, parts);
       // The renderer replaces an LI only up to its nested list; text after it is a unit of its own.
       if (nestedListEl) break;
@@ -1988,13 +1989,14 @@
 
   // Text that shares its parent with a control or a block (<label><input> I agree…</label>) has no
   // element of its own. Give it a plain inline wrapper so it can be translated in place.
-  function wrapTextRun(nodes) {
+  function wrapTextRun(nodes, key) {
     const first = nodes[0];
     const last = nodes[nodes.length - 1];
     const parent = first.parentNode;
     if (!parent || nodes.some((node) => node.parentNode !== parent)) return null;
     const run = document.createElement('span');
     run.setAttribute('data-kct-run', '1');
+    runKeys.set(run, key);
     const after = last.nextSibling;
     // Fill it before inserting it, so mutation observers only see the wrapper itself.
     for (let node = first; node && node !== after;) {
@@ -2008,15 +2010,50 @@
 
   // Runs that keep failing are put back for good, so a scan does not wrap them again and again.
   const rejectedRunTexts = new Set();
+  // wrapper -> text of the nodes it was made for. The wrapper may also hold nodes the segmenter
+  // skipped (comments, badges), so its own content would not match on the next scan.
+  const runKeys = new WeakMap();
 
   function rejectTextRun(run) {
-    // Joined like claimTextRun does: without whitespace-only nodes.
-    rejectedRunTexts.add(Array.from(run.childNodes, (node) => node.textContent).filter((text) => /\S/.test(text)).join(''));
+    rejectedRunTexts.add(runKeys.get(run));
     unwrapTextRun(run);
+  }
+
+  // Site CSS only affects this place, so the same text elsewhere can still be translated.
+  let displacedRunTexts = new WeakMap(); // parent -> Set of run texts
+
+  function rejectDisplacedRun(run) {
+    const parent = run.parentElement;
+    if (!displacedRunTexts.has(parent)) displacedRunTexts.set(parent, new Set());
+    displacedRunTexts.get(parent).add(runKeys.get(run));
+    unwrapTextRun(run);
+  }
+
+  // Site rules such as `.checkbox span { position: absolute; width: 18px }` also hit our wrappers and
+  // would squeeze or move the text. Returns 'ok', 'displaced', or 'measure' when only the laid-out
+  // size can tell (see isRunTooSmall).
+  function classifyRunCss(run) {
+    const cs = getComputedStyle(run);
+    if (cs.float && cs.float !== 'none') return 'displaced';
+    if (cs.position && cs.position !== 'static') {
+      const unmoved = ['top', 'right', 'bottom', 'left'].every((side) => !parseFloat(cs[side]));
+      if (cs.position !== 'relative' || !unmoved) return 'displaced';
+    }
+    if (cs.display === 'inline') return 'ok';
+    if (cs.display === 'inline-block') return 'measure';
+    // Flex and grid containers turn every inline child into a block; only a too small box is a problem.
+    let container = run.parentElement;
+    while (container?.parentElement && getComputedStyle(container).display === 'contents') container = container.parentElement;
+    return cs.display === 'block' && /flex|grid|box/.test(getComputedStyle(container).display) ? 'measure' : 'displaced';
+  }
+
+  function isRunTooSmall(run) {
+    return run.scrollWidth > run.clientWidth + 1 || run.scrollHeight > run.clientHeight * 1.5;
   }
 
   function resetRejectedRuns() {
     rejectedRunTexts.clear();
+    displacedRunTexts = new WeakMap();
   }
 
   function unwrapTextRun(run) {
@@ -2041,6 +2078,7 @@
     const visited = new Set();
     const claimedSet = new Set();
     const results = [];
+    const runsToMeasure = []; // measured together at the end: one layout instead of one per run
     const liTailRuns = new Set();
 
     const tryClaimUnit = (candidateEl, isSemantic) => {
@@ -2207,11 +2245,23 @@
     const claimTextRun = (nodes, text, lenient) => {
       if (!LETTER_RE.test(text) || (!lenient && !isMeaningfulLeafText(text))) return null;
       if (!shouldTranslateText(text, targetLangId, getSourceLang(nodes[0].parentElement))) return null;
-      if (rejectedRunTexts.size > 0 && rejectedRunTexts.has(nodes.map((node) => node.textContent).filter((text) => /\S/.test(text)).join(''))) return null;
-      const run = wrapTextRun(nodes);
+      const key = nodes.map((node) => node.textContent).filter((part) => /\S/.test(part)).join('');
+      if (rejectedRunTexts.has(key) || displacedRunTexts.get(nodes[0].parentElement)?.has(key)) return null;
+      // Decide on the extracted text too before touching the page: moving nodes drops focus and selection.
+      const parent = nodes[0].parentElement;
+      if (!lenient && !isLenientStructuredHost(parent) && !isMeaningfulLeafText(extractBlockContentUncached(parent, targetLangId, nodes).text)) return null;
+      const run = wrapTextRun(nodes, key);
       if (!run) return null;
-      if (tryClaimUnit(run, lenient)) return run;
-      unwrapTextRun(run);
+      const css = classifyRunCss(run);
+      if (css === 'displaced') {
+        rejectDisplacedRun(run);
+        return null;
+      }
+      if (tryClaimUnit(run, lenient)) {
+        if (css === 'measure') runsToMeasure.push(run);
+        return run;
+      }
+      rejectTextRun(run); // unwrapping looks like new page content, so a retry would loop forever
       return null;
     };
 
@@ -2648,6 +2698,12 @@
         }
         return true;
       });
+    }
+
+    const squeezed = new Set(runsToMeasure.filter((run) => run.isConnected && isRunTooSmall(run)));
+    if (squeezed.size > 0) {
+      finalUnits = finalUnits.filter((u) => !squeezed.has(u));
+      for (const run of squeezed) rejectDisplacedRun(run);
     }
 
     const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();

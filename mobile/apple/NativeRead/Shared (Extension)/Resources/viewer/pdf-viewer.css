@@ -8,7 +8,7 @@
   top: 0;
   z-index: 100;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(150px, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
   gap: 16px;
   min-height: var(--nr-toolbar-h);
@@ -91,7 +91,11 @@
 
 .nr-provider-wrap {
   display: flex;
-  min-width: 0;
+  min-width: 88px;
+}
+
+.nr-provider-wrap .nr-select {
+  width: 100%;
 }
 
 .nr-zoom-group {
@@ -138,8 +142,8 @@
   align-items: center;
   gap: 7px;
   min-width: 0;
-  flex: 0 0 auto;
-  max-width: 240px;
+  flex: none; /* the menus give way first */
+  max-width: 200px;
   color: var(--nr-text-secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -179,13 +183,6 @@
 
 .nr-status[data-state="incomplete"] .nr-status-dot {
   background: var(--nr-warn);
-}
-
-/* The count is the message, so it is never cut to an ellipsis when there is room for it */
-@media (min-width: 641px) {
-  .nr-status[data-state="incomplete"] {
-    flex: none;
-  }
 }
 
 .nr-status-text {
@@ -864,6 +861,21 @@
 }
 
 @media (max-width: 900px) {
+  /* The status and controls get a full row; the mode buttons move up beside the title */
+  .nr-toolbar-right {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+
+  .nr-segmented {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
+  .nr-status {
+    margin-right: auto;
+  }
+
   .nr-main[data-mode="split"] .nr-page-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;
@@ -888,24 +900,60 @@
   }
 }
 
+@media (max-width: 768px) {
+  .nr-main {
+    padding-inline: 10px;
+  }
+}
+
+/* Three rows: title and status, then menus and buttons, then mode and zoom */
 @media (max-width: 640px) {
   :root {
     --nr-toolbar-h: 136px;
   }
 
   .nr-toolbar {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+
+  .nr-toolbar::before,
+  .nr-toolbar::after {
+    flex: 0 0 100%;
+    content: "";
+  }
+
+  .nr-toolbar::before { order: 1; }
+  .nr-toolbar::after { order: 3; }
+
+  .nr-toolbar-left {
+    flex: 1 1 124px;
+    min-height: 34px;
   }
 
   .nr-toolbar-right {
-    grid-row: 2;
-    justify-content: space-between;
-    gap: 4px;
+    display: contents;
+  }
+
+  .nr-provider-wrap,
+  .nr-toolbar-right > .nr-select,
+  .nr-toolbar-right > .nr-icon-btn {
+    order: 2;
+  }
+
+  .nr-provider-wrap,
+  .nr-toolbar-right > .nr-select {
+    flex: 1 1 0;
+  }
+
+  .nr-segmented,
+  .nr-zoom-group {
+    order: 4;
   }
 
   .nr-segmented {
-    grid-row: 3;
-    width: 100%;
+    flex: 1 1 0;
   }
 
   .nr-seg-btn {
@@ -914,12 +962,13 @@
   }
 
   .nr-toolbar .nr-select {
-    max-width: 104px;
-    padding: 0 22px 0 8px;
+    max-width: none;
   }
 
   .nr-status {
-    max-width: 96px;
+    flex: 0 1 auto;
+    max-width: 190px;
+    margin-right: 0;
   }
 
   .nr-zoom-group .nr-icon-btn {

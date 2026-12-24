@@ -2,7 +2,7 @@
 
 [English](README.md) · **繁體中文** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-**NativeRead（v2.9.2）** 是一款整合 Manifest V3 瀏覽器擴充功能、iOS/macOS 原生 App ＋ Safari 延伸功能、Android 原生 APK 與行動版 PWA 的翻譯工具，可翻譯網頁、PDF、程式碼註解與嵌入式資訊圖表，同時完整保留原始頁面字體與排版。它預設保持靜默，僅在使用者主動觸發時透過自備的 LLM API 金鑰運作，並逐段串流輸出譯文，不中斷閱讀節奏。
+**NativeRead（v3.0.0）** 是一款整合 Manifest V3 瀏覽器擴充功能、iOS/macOS 原生 App ＋ Safari 延伸功能、Android 原生 APK 與行動版 PWA 的翻譯工具，可翻譯網頁、PDF、程式碼註解與嵌入式資訊圖表，同時完整保留原始頁面字體與排版。它預設保持靜默，僅在使用者主動觸發時透過自備的 LLM API 金鑰運作，並逐段串流輸出譯文，不中斷閱讀節奏。
 
 ---
 
@@ -29,14 +29,14 @@
    ```
 2. 開啟 `chrome://extensions/`（或 `edge://extensions/`）並啟用 **開發人員模式（Developer mode）**。
 3. 點擊 **載入未封裝項目（Load unpacked）**，選擇複製下來的 `native-read` 目錄。
-4. 點擊工具列上的 **NativeRead** 圖示 → **設定（Options）**，選擇模型供應商、填入 API 金鑰，點擊 **取得模型清單** 選擇模型，再點擊 **測試連線（Test Connection）** 並儲存。
+4. 點擊工具列上的 **NativeRead** 圖示 → **設定（Options）**，選擇模型服務商、填入 API 金鑰，點擊 **取得模型清單** 選擇模型，再點擊 **測試連線（Test Connection）** 並儲存。
 5. 在任意網頁或 PDF 分頁按下 **`Alt+T`**（macOS 為 **⌥ Option+T**；彈出視窗會顯示瀏覽器實際設定的快捷鍵，可於 `chrome://extensions/shortcuts` 修改）、點擊彈出視窗按鈕或透過右鍵選單即可啟動翻譯。點擊彈出視窗或浮動膠囊上的 `☆` / `★`，可將目前網域加入或移出自動翻譯白名單。
 
-### 支援的模型供應商
+### 支援的模型服務商
 
-設定於 `shared/config.js`（`PROVIDER_PRESETS`），採資料驅動架構收錄四個分組共 32 個預設供應商（設定頁與 PWA 依 `group` 欄位以 `<optgroup>` 分組顯示，PWA 端由 `scripts/build-mobile.js` 自動產生 `docs/providers.js`）。使用者可即時查詢供應商的可用模型清單，本地端點（`localhost`、`127.0.0.1`、`0.0.0.0`）無須填寫 API 金鑰，其他 OpenAI 相容服務亦可透過 `custom` 使用。
+設定於 `shared/config.js`（`PROVIDER_PRESETS`），採資料驅動架構收錄四個分組共 32 個預設服務商（設定頁與 PWA 依 `group` 欄位以 `<optgroup>` 分組顯示，PWA 端由 `scripts/build-mobile.js` 自動產生 `docs/providers.js`）。使用者可即時查詢服務商的可用模型清單，本地端點（`localhost`、`127.0.0.1`、`0.0.0.0`）無須填寫 API 金鑰，其他 OpenAI 相容服務亦可透過 `custom` 使用。
 
-| 分組 | 供應商 ID | 協定 | Base URL |
+| 分組 | 服務商 ID | 協定 | Base URL |
 | --- | --- | --- | --- |
 | 原生介面 | `gemini` | Gemini Native | `https://generativelanguage.googleapis.com/v1beta` |
 | 原生介面 | `anthropic` | Anthropic Messages | `https://api.anthropic.com/v1` |
@@ -71,19 +71,19 @@
 | 本機 / 自訂 | `lmstudio` | OpenAI | `http://localhost:1234/v1` |
 | 本機 / 自訂 | `custom` | OpenAI | `http://localhost:11434/v1` |
 
-- **模型選擇與即時清單**：擴充功能預設供應商為 `gemini`，且僅 `gemini`（`gemini-3.5-flash-lite`）、`anthropic`（`claude-opus-5-5`）與 `openrouter`（`google/gemini-2.5-flash`）保留預設模型，其餘預設皆留空供使用者點擊**取得模型清單**即時選取（`LIST_MODELS` 查詢 Gemini `GET /v1beta/models` 支援 `generateContent` 者、Anthropic `GET /v1/models` 以 `after_id` 分頁，或 OpenAI 相容 `GET {baseUrl}/models`）；若目前模型不在清單中會顯示提醒、未填模型時會直接提示選擇模型，遇到 400/404/410/422 模型不存在或已停用錯誤時會提示重新查詢清單，且絕不改寫既有使用者設定。
+- **模型選擇與即時清單**：擴充功能預設服務商為 `gemini`，且僅 `gemini`（`gemini-3.5-flash-lite`）、`anthropic`（`claude-opus-5-5`）與 `openrouter`（`google/gemini-2.5-flash`）保留預設模型，其餘預設皆留空供使用者點擊**取得模型清單**即時選取（`LIST_MODELS` 查詢 Gemini `GET /v1beta/models` 支援 `generateContent` 者、Anthropic `GET /v1/models` 以 `after_id` 分頁，或 OpenAI 相容 `GET {baseUrl}/models`）；若目前模型不在清單中會顯示提醒、未填模型時會直接提示選擇模型，遇到 400/404/410/422 模型不存在或已停用錯誤時會提示重新查詢清單，且絕不改寫既有使用者設定。
 - **Anthropic Claude（`anthropic`）**：透過原生 Messages API 支援擴充功能、Userscript 與 PWA（SSE 串流、批次／單段翻譯、測試連線，以及使用 base64 圖片區塊的按需圖片翻譯），並提供 `claude-sonnet-5-5` 與 `claude-haiku-5-5` 作為建議模型；同時檢查 `stop_reason`，遇到模型拒答時會顯示明確錯誤。
 - **Azure OpenAI（`azure`）**：支援 `*.openai.azure.com`、`*.services.ai.azure.com` 與 `*.cognitiveservices.azure.com` 端點；模型欄位請填入部署名稱（deployment name，不支援即時模型清單查詢），API 金鑰會自動透過 `api-key` 標頭傳送。
-- **驗證說明**：除 `azure` 範本網址與本機 `ollama`／`lmstudio`／`custom` 端點外，所有雲端預設供應商的 Base URL 均已通過線上端點探測，而 Anthropic Claude 與 Azure OpenAI 支援已完成離線測試樣本（fixture）驗證（涵蓋端點、標頭、請求本文與回應／串流解析），但尚未針對線上正式 API 進行實測。
+- **驗證說明**：除 `azure` 範本網址與本機 `ollama`／`lmstudio`／`custom` 端點外，所有雲端預設服務商的 Base URL 均已通過線上端點探測，而 Anthropic Claude 與 Azure OpenAI 支援已完成離線測試樣本（fixture）驗證（涵蓋端點、標頭、請求本文與回應／串流解析），但尚未針對線上正式 API 進行實測。
 - **目標語言**：`zh-TW`（預設）、`zh-CN`、`ja`、`ko`、`es`、`fr`、`de`、`vi`、`pt`，並支援自訂語言提示詞。
 - **思考強度（`thinkingEffort`）**：提供 `fastest`（預設）、`balanced` 與 `deep` 三檔。系統會自動將 Gemini 3.x/4.x 對應至 `thinkingLevel`（`MINIMAL` / `LOW` / `MEDIUM`）、Gemini 2.5 Flash 對應至 `thinkingBudget`（`0` / `512` / `2048`）、OpenAI `o1`/`o3`/`o4` 對應至 `reasoning_effort: "low"`、DashScope `qwen3` 於 `fastest` 模式設定 `enable_thinking: false` 並濾除回應中的 `thought` 片段，並將支援此參數的 Anthropic Claude 模型對應至 `output_config.effort`（`low` / `medium` / `high`），且不傳送 `temperature`、`top_p`、`top_k` 或 thinking 設定。
 
 ### 行動裝置與跨平台支援
 
-- **行動版 PWA（`https://chih-kai-wang.github.io/native-read/`）**：可在 iOS Safari 與 Android Chrome 加入主畫面安裝。內建行動版 PDF.js 閱讀器（覆蓋／雙欄／原文模式，支援 Google Drive 連結解析、15 秒完整下載逾時與「在新分頁開啟 PDF」備援按鈕）、網頁 URL 與直接貼上文章翻譯器、涵蓋 Claude 等供應商的串流翻譯、離線 App Shell（`docs/sw.js`）與本地 IndexedDB 快取。
+- **行動版 PWA（`https://chih-kai-wang.github.io/native-read/`）**：可在 iOS Safari 與 Android Chrome 加入主畫面安裝。內建行動版 PDF.js 閱讀器（覆蓋／雙欄／原文模式，支援 Google Drive 連結解析、15 秒完整下載逾時與「在新分頁開啟 PDF」備援按鈕）、網頁 URL 與直接貼上文章翻譯器、涵蓋 Claude 等服務商的串流翻譯、離線 App Shell（`docs/sw.js`）與本地 IndexedDB 快取。
 - **通用 Userscript（`https://chih-kai-wang.github.io/native-read/nativeread.user.js`）**：可於 iOS Safari（透過 *Stay* 或 *Userscripts*）與 Android 瀏覽器（*Tampermonkey*、*Lemur*、*Kiwi*、*Firefox*）執行。頁面側邊注入可拖曳的 Shadow DOM `NR` 標籤，當頁面嚴格 CSP 阻擋 `fetch` 時自動降級使用 `GM_xmlhttpRequest`。
 - **Android 擴充功能 ZIP（`https://chih-kai-wang.github.io/native-read/nativeread-android-extension.zip`）**：適用於 Chromium 核心 Android 瀏覽器（*Lemur*、*Kiwi*、*Quetta*、*Edge Android*）的完整 MV3 套件，支援觸控選取翻譯（`touchend` / `selectionchange`）。
-- **本地 QR Code `#nr_sync` 同步**：於桌面版設定頁產生同步連結與 QR Code；手機掃描後即可將供應商、API 金鑰、模型與偏好設定匯入 PWA、Userscript 或 Android 擴充功能，並立即清除網址片段（fragment）。
+- **本地 QR Code `#nr_sync` 同步**：於桌面版設定頁產生同步連結與 QR Code；手機掃描後即可將服務商、API 金鑰、模型與偏好設定匯入 PWA、Userscript 或 Android 擴充功能，並立即清除網址片段（fragment）。若同步連結會取代已儲存的金鑰或端點，NativeRead 會先顯示目標主機並請你確認。
 
 ### 版本更新方式
 
@@ -207,7 +207,8 @@ NativeRead 針對瀏覽器中不同的 PDF 呈現方式，維護兩套專屬管�
 native-read/
 ├── manifest.json                 # MV3 manifest、版本號單一來源、權限與 Alt+T 快捷鍵
 ├── shared/
-│   ├── config.js                 # Schema v5 設定、32 家供應商登錄表（PROVIDER_PRESETS）、思考參數、URL/PDF 工具
+│   ├── ui.css                    # 所有介面共用的設計變數與基礎元件
+│   ├── config.js                 # Schema v5 設定、32 家服務商登錄表（PROVIDER_PRESETS）、思考參數、URL/PDF 工具
 │   ├── cache-db.js               # IndexedDB kct_cache_db_v2（20,000 筆 LRU 快取）
 │   └── pdf-layout.mjs            # 純 PDF 幾何排版、公式／LaTeX 數學保護、Computer Modern 襯線偵測與防回音模組
 ├── background/
@@ -220,13 +221,14 @@ native-read/
 │   └── content.css               # 替換／原文／雙語模式、字體堆疊、Drive PDF 與圖片覆蓋樣式
 ├── viewer/                       # 內建 PDF.js 閱讀器（pdf-viewer.html / .css / .js）
 ├── popup/                        # 擴充功能彈出視窗、白名單切換、更新通知、PDF 閱讀器啟動鈕
-├── options/                      # 設定頁、供應商／模型設定、術語表、本地 QR 同步、快取管理
+├── options/                      # 設定頁、服務商／模型設定、術語表、本地 QR 同步、快取管理
 ├── icons/                        # 擴充功能圖示（16 / 48 / 128 px）
 ├── mobile/
 │   ├── apple/NativeRead/         # Xcode iOS / macOS 原生 App ＋ Safari 延伸功能（內建相機 QR 同步與 App Group 共享）
 │   └── android/                  # Kotlin / Compose Android APK（系統分享直譯、原網頁注入橋接與離線 PDF 閱讀器）
 ├── scripts/
-│   └── build-mobile.js           # 同步版本號；產出 Userscript、meta.js、version.json、Android ZIP 與 PDF.js／圖示
+│   ├── build-mobile.js           # 同步版本號；產出 Userscript、meta.js、version.json、Android ZIP 與 PDF.js／圖示
+│   └── userscript/runtime.js      # 由 build-mobile.js 併入的 Userscript 執行期程式
 ├── docs/                         # GitHub Pages 行動版 PWA（index.html、app.js、app.css、sw.js、自動產生的 providers.js 與建置產物）
 ├── tests/                        # 離線回歸測試樣本（含檢查連結與強調語法保留的 tests/fixtures/inline-structure/）
 ├── LICENSE                       # MIT 授權條款
@@ -242,7 +244,7 @@ native-read/
 | **本地儲存** | 擴充功能設定與 API 金鑰僅存於 `chrome.storage.local`（`kct_settings_v1`）；PWA 設定存於 `localStorage`；Userscript 存於 `GM_getValue`/`GM_setValue`（降級使用 `localStorage`）。翻譯快取存於本地 IndexedDB（`kct_cache_db_v2`），隨時可清除。 |
 | **網路端點** | 擴充功能與 Userscript 流量皆直連您設定的 LLM 端點——包含您所選用的 `api.anthropic.com` 或 Azure OpenAI 主機——API 金鑰嚴格置於 HTTP 標頭中（`x-goog-api-key`、`Authorization: Bearer`；Anthropic 使用 `x-api-key` + `anthropic-version: 2026-10-21` + `anthropic-dangerous-direct-browser-access: true`；Azure 使用 `api-key`），並從錯誤訊息中遮罩移除（`redactApiKey`）。遠端 PDF 與按需翻譯的圖片由 Service Worker 直接向來源網址擷取。 |
 | **版本更新檢查** | 僅在開啟擴充功能彈出視窗且啟用 `checkForUpdates`（預設開啟）時，每 24 小時最多向 `https://chih-kai-wang.github.io/native-read/version.json` 發送一次請求（結果快取於 `chrome.storage.local` 鍵值 `nr_update_check_v1`，5 秒逾時、`credentials: 'omit'`、無須額外權限、無背景計時器）。回傳 JSON 經嚴格驗證且絕不作為跳轉網址；更新連結固定指向 GitHub README。於設定頁取消勾選 `checkForUpdates` 即可完全停用。 |
-| **模型清單查詢** | 在設定頁點擊**取得模型清單**時，會發送 `LIST_MODELS`（僅限擴充功能自身，`isExtensionSender`）直接查詢已設定的供應商（`GET /v1beta/models`、`GET /v1/models` 或 `GET {baseUrl}/models`；逾時 10 秒，不含 Azure），並僅將回傳的模型 ID（絕不儲存 API 金鑰，最多快取 20 個端點）快取於 `chrome.storage.local` 的 `nr_model_list_v1`。 |
+| **模型清單查詢** | 在設定頁點擊**取得模型清單**時，會發送 `LIST_MODELS`（僅限擴充功能自身，`isExtensionSender`）直接查詢已設定的服務商（`GET /v1beta/models`、`GET /v1/models` 或 `GET {baseUrl}/models`；逾時 10 秒，不含 Azure），並僅將回傳的模型 ID（絕不儲存 API 金鑰，最多快取 20 個端點）快取於 `chrome.storage.local` 的 `nr_model_list_v1`。 |
 | **`#nr_sync` 片段處理** | 同步資料僅置於網址 `#` 片段（絕不使用 `?query`），瀏覽器不會將其隨 HTTP 請求送出。`background/service-worker.js` 僅接受來自擴充功能來源或 `https://chih-kai-wang.github.io/native-read` 的 `#nr_sync`，若未同時提供明確的 `apiKey` 則拒絕變更端點（`baseUrl` / `protocol` / `providerId`），驗證 `http:`/`https:` 協定，並立即以 `history.replaceState` 清除片段。 |
 | **零 `innerHTML` DOM 安全** | 所有譯文、彈出氣泡與覆蓋層皆透過 `document.createTextNode` 與 `.textContent` 寫入。原子佔位符（`[[C#]]`、`[[M#]]`、`[[L#]]`）僅還原既有 DOM 節點的複製體，成對標記（`[[A#]]`、`[[S#]]`）僅重建既有元素的淺層複製體（`cloneNode(false)`），且 `validateTranslatedTokens` 結構防護會在不符時保留原文，確保永不遺失連結。 |
 | **MV3 CSP 與 PDF.js 加固** | `viewer/pdf-viewer.js` 與 `docs/app.js` 均使用本地打包的 PDF.js 並設定 `isEvalSupported: false`。高權限 Service Worker 操作（`ENSURE_AND_COMMAND`、`TEST_CONNECTION`、`LIST_MODELS`、`OPEN_PDF_VIEWER`、`GET_SW_DEBUG`、`CLEAR_CACHE`）皆強制檢查 `isExtensionSender(sender)`。 |

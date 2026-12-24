@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nativeread-pwa-v2.9.2';
+const CACHE_NAME = 'nativeread-pwa-v3.0.0';
 const NETWORK_FIRST_TIMEOUT_MS = 4000;
 
 const APP_SHELL_ASSETS = [

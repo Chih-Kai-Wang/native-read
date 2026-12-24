@@ -326,6 +326,7 @@ body {
 
 /* Something that needs action comes first; the update notice can wait for the next visit. */
 .note-warn:not(.hidden) ~ #update-banner,
-.note-error:not(.hidden) ~ #update-banner {
+.note-error:not(.hidden) ~ #update-banner,
+.page-panel:has(~ .note-error:not(.hidden)) ~ .note-warn {
   display: none;
 }

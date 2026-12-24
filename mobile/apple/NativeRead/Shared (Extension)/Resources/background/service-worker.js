@@ -2713,6 +2713,7 @@ function setupContextMenus() {
 chrome.runtime.onInstalled.addListener(() => {
   setupContextMenus();
   CacheDB.migrateFromLegacyStorage().catch(() => {});
+  restorePendingSyncBadge().catch(() => {});
   trySyncFromOpenTrustedPwaTabs().catch(() => {});
   trySyncFromNativeHost().catch(() => {});
 });
@@ -2720,6 +2721,7 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onStartup.addListener(() => {
   setupContextMenus();
   CacheDB.migrateFromLegacyStorage().catch(() => {});
+  restorePendingSyncBadge().catch(() => {});
   trySyncFromNativeHost().catch(() => {});
 });
 
@@ -3128,6 +3130,11 @@ async function readPendingSync() {
   return pending?.patch && typeof pending.patch === 'object' ? pending : null;
 }
 
+// Chrome forgets the badge when the browser restarts or the extension reloads.
+async function restorePendingSyncBadge() {
+  if (await readPendingSync()) await showPendingSyncBadge(true);
+}
+
 async function confirmPendingSync() {
   const pending = await readPendingSync();
   if (!pending) return { ok: false, error: '沒有等待確認的同步設定，請重新開啟同步連結' };
@@ -3197,6 +3204,13 @@ async function tryImportNrSyncRawInput(rawInput) {
   }
 }
 
+// Keyless servers (Ollama, LM Studio, custom) count too: older synced settings must not replace them.
+function hasUsableConnection(settings) {
+  if (sanitizeApiKey(settings.apiKey)) return true;
+  const baseUrl = String(settings.baseUrl || '').trim();
+  return Boolean(baseUrl && String(settings.model || '').trim()) && allowsEmptyApiKey(settings.providerId, baseUrl);
+}
+
 async function tryImportFromTrustedPwaTab(tabId, tabUrl) {
   if (typeof tabId !== 'number' || !isTrustedPwaUrl(tabUrl)) return false;
   try {
@@ -3218,10 +3232,9 @@ async function tryImportFromTrustedPwaTab(tabId, tabUrl) {
     if (!cleanKey || isLocalEndpoint(parsed.baseUrl)) return false;
 
     const current = await getSettings();
-    const currentHasKey = Boolean(sanitizeApiKey(current.apiKey));
     const incomingTs = Number(parsed.syncedAt || 0);
     const currentTs = Number(current.syncedAt || 0);
-    if (currentHasKey && incomingTs <= currentTs) {
+    if (hasUsableConnection(current) && incomingTs <= currentTs) {
       return false;
     }
 
@@ -3331,12 +3344,9 @@ async function trySyncFromNativeHost() {
     }
 
     const current = await getSettings();
-    const currentHasCreds =
-      Boolean(sanitizeApiKey(current.apiKey)) ||
-      (isLocalEndpoint(current.baseUrl) && Boolean(String(current.model || '').trim()));
     const incomingTs = Number(parsed.syncedAt || 0);
     const currentTs = Number(current.syncedAt || 0);
-    if (currentHasCreds && incomingTs <= currentTs) {
+    if (hasUsableConnection(current) && incomingTs <= currentTs) {
       return false;
     }
 
@@ -5268,7 +5278,9 @@ async function callVisionImageLLM(settings, systemPrompt, userPrompt, mimeType, 
       } else if (settings.protocol === 'anthropic') {
         outText = String(extractAnthropicText(data) || '').trim();
       } else {
-        outText = stripLeadingThinking(data?.choices?.[0]?.message?.content).trim();
+        // An answer that starts as JSON has no reasoning in front; a </think> in it is text from the image.
+        const content = String(data?.choices?.[0]?.message?.content || '').trim();
+        outText = /^(?:[{[]|```)/.test(content) ? content : stripLeadingThinking(content).trim();
       }
 
       if (!outText) {

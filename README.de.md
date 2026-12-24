@@ -2,7 +2,7 @@
 
 [English](README.md) · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · **Deutsch**
 
-**NativeRead (v2.9.2)** ist eine Manifest-V3-Browser-Erweiterung, native iOS/macOS-App mit Safari-Erweiterung, natives Android-APK und mobile PWA, die Webseiten, PDFs, Codekommentare und eingebettete Infografiken unter Beibehaltung der ursprünglichen Typografie und des Seitenlayouts übersetzt. Sie bleibt standardmäßig inaktiv, läuft bei Bedarf mit Ihrem eigenen LLM-API-Schlüssel und streamt Übersetzungen Absatz für Absatz, ohne den Lesefluss zu unterbrechen.
+**NativeRead (v3.0.0)** ist eine Manifest-V3-Browser-Erweiterung, native iOS/macOS-App mit Safari-Erweiterung, natives Android-APK und mobile PWA, die Webseiten, PDFs, Codekommentare und eingebettete Infografiken unter Beibehaltung der ursprünglichen Typografie und des Seitenlayouts übersetzt. Sie bleibt standardmäßig inaktiv, läuft bei Bedarf mit Ihrem eigenen LLM-API-Schlüssel und streamt Übersetzungen Absatz für Absatz, ohne den Lesefluss zu unterbrechen.
 
 ---
 
@@ -83,7 +83,7 @@ Konfiguriert in `shared/config.js` (`PROVIDER_PRESETS`) als datengesteuertes Ver
 - **Mobile PWA (`https://chih-kai-wang.github.io/native-read/`)**: Installierbar auf dem Home-Bildschirm unter iOS Safari und Android Chrome. Enthält einen mobilen PDF.js-Reader (Overlay / Split / Original, mit Auflösung von Google-Drive-Links, einem 15 s-Timeout für vollständige Downloads und einem Fallback-Button „PDF in neuem Tab öffnen“), einen Web-URL- & Direkt-Einfüge-Artikelübersetzer, Streaming-Übersetzung über unterstützte Anbieter einschließlich Claude, eine Offline-App-Shell (`docs/sw.js`) und lokales IndexedDB-Caching.
 - **Universelles Userscript (`https://chih-kai-wang.github.io/native-read/nativeread.user.js`)**: Läuft in iOS Safari (über *Stay* oder *Userscripts*) und Android-Browsern (*Tampermonkey*, *Lemur*, *Kiwi*, *Firefox*). Injiziert einen verschiebbaren Shadow-DOM-`NR`-Rand-Tab und fällt auf `GM_xmlhttpRequest` zurück, wenn strenge Seiten-CSPs `fetch` blockieren.
 - **Android-Erweiterungs-ZIP (`https://chih-kai-wang.github.io/native-read/nativeread-android-extension.zip`)**: Vollständiges MV3-Paket für Chromium-basierte Android-Browser (*Lemur*, *Kiwi*, *Quetta*, *Edge Android*) mit Touch-Auswahl-Übersetzung (`touchend` / `selectionchange`).
-- **Lokaler QR-Code-`#nr_sync`-Abgleich**: Erzeugen Sie einen Sync-Link und QR-Code auf der Desktop-Optionsseite; durch Scannen auf dem Mobilgerät werden Anbieter, API-Schlüssel, Modell und Einstellungen in die PWA, das Userscript oder die Android-Erweiterung importiert und das URL-Fragment sofort gelöscht.
+- **Lokaler QR-Code-`#nr_sync`-Abgleich**: Erzeugen Sie einen Sync-Link und QR-Code auf der Desktop-Optionsseite; durch Scannen auf dem Mobilgerät werden Anbieter, API-Schlüssel, Modell und Einstellungen in die PWA, das Userscript oder die Android-Erweiterung importiert und das URL-Fragment sofort gelöscht. Würde ein Sync-Link bereits gespeicherte Zugangsdaten ersetzen, zeigt NativeRead zuerst den Zielhost an und fragt nach.
 
 ### Updates
 
@@ -207,6 +207,7 @@ NativeRead unterhält zwei spezialisierte PDF-Pipelines, zugeschnitten auf die j
 native-read/
 ├── manifest.json                 # MV3-Manifest, Versions-Single-Source-of-Truth, Berechtigungen, Alt+T-Befehl
 ├── shared/
+│   ├── ui.css                    # Gemeinsame Design-Tokens und Basis-Bedienelemente aller Oberflächen
 │   ├── config.js                 # Schema-v5-Einstellungen, 32-Anbieter-Verzeichnis (PROVIDER_PRESETS), Thinking-Konfiguration, URL-/PDF-Helfer
 │   ├── cache-db.js               # IndexedDB kct_cache_db_v2 LRU-Cache für 20.000 Einträge
 │   └── pdf-layout.mjs            # Reine PDF-Geometrie-Engine, Formel-/LaTeX-Schutz, Computer-Modern-Serif-Erkennung & Anti-Echo-Wächter
@@ -223,7 +224,8 @@ native-read/
 ├── options/                      # Einstellungsseite, Anbieter-/Modellkonfig, Glossar, lokaler QR-Sync, Cache-Steuerung
 ├── icons/                        # Erweiterungs-Icons (16 / 48 / 128 px)
 ├── scripts/
-│   └── build-mobile.js           # Stempelt Version; erzeugt Userscript, meta.js, version.json, Android-ZIP, PDF.js/Icons
+│   ├── build-mobile.js           # Stempelt Version; erzeugt Userscript, meta.js, version.json, Android-ZIP, PDF.js/Icons
+│   └── userscript/runtime.js      # Userscript-Laufzeit, die build-mobile.js einbindet
 ├── docs/                         # GitHub-Pages-Mobil-PWA (index.html, app.js, app.css, sw.js, generierte providers.js & Bundles)
 ├── tests/                        # Offline-Regressions-Fixtures (inkl. tests/fixtures/inline-structure/ für Link-/Hervorhebungserhalt)
 ├── LICENSE                       # MIT-Lizenz

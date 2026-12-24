@@ -473,7 +473,16 @@ async function openPdfViewerFromPopup(pdfUrl = '', { detectFromTab = false } = {
   }
 }
 
+// 「自訂語言」 without a name would silently translate into the previous language.
+function blockedByUnnamedLanguage(action) {
+  if (!awaitingCustomLang || action === 'CLEAR_PAGE') return false;
+  document.getElementById('custom-lang-input')?.focus();
+  setStatusText('請輸入語言名稱');
+  return true;
+}
+
 async function sendCommandToActiveTab(action) {
+  if (blockedByUnnamedLanguage(action)) return;
   const tab = await getActiveTab();
   activeTab = tab;
   activeTabIsPdf = Boolean(tab && isPdfUrl(tab.url));
@@ -854,6 +863,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('btn-translate-now')?.addEventListener('click', async () => {
     await flushCustomLang();
+    if (blockedByUnnamedLanguage('TRANSLATE_NOW')) return;
     if (activeTabIsPdf && activeTab?.url) {
       await openPdfViewerFromPopup(activeTab.url);
       return;
@@ -881,7 +891,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('btn-open-options')?.addEventListener('click', openOptionsPageSafe);
   document.getElementById('btn-go-config')?.addEventListener('click', openOptionsPageSafe);
-  document.getElementById('btn-review-sync')?.addEventListener('click', openOptionsPageSafe);
+  document.getElementById('btn-review-sync')?.addEventListener('click', async () => {
+    await openOptionsPageSafe();
+    void chrome.runtime.sendMessage({ type: 'SHOW_PENDING_SYNC' }).catch(() => {});
+  });
   void chrome.runtime.sendMessage({ type: 'GET_PENDING_SYNC' })
     .then((res) => document.getElementById('pending-sync-note')?.classList.toggle('hidden', !res?.pending))
     .catch(() => {});

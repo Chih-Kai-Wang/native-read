@@ -972,7 +972,7 @@
     }
   }
 
-  const sourceTextByHost = new WeakMap(); // translated host -> its original text when it was rendered
+  const sourceTextByHost = new WeakMap(); // translated host -> { text, at }: its original text when it was rendered
 
   // Original text of a host, whether or not it is wrapped. An LI ends at its nested list.
   function readSourceText(host) {
@@ -998,7 +998,105 @@
   }
 
   function isTranslationOutdated(host) {
-    return sourceTextByHost.has(host) && sourceTextByHost.get(host) !== readSourceText(host);
+    return sourceTextByHost.has(host) && sourceTextByHost.get(host).text !== readSourceText(host);
+  }
+
+  const QUIET_MS = 1000;
+  const MAX_QUIET_MS = 60000;
+  const FREE_CHANGES = 5; // from here on the quiet time doubles with every change
+  const STABLE_MS = 3000;
+  const NEW_CONTENT_QUIET_MS = 4000; // longest wait for a translated block that got other words (flashcards)
+
+  // Handles blocks the page rewrites while or after they are translated. The new text is requested once
+  // it has been quiet; text that keeps changing (clocks, counters) has to stay quiet longer and longer.
+  const CONTAINER_CHILD_RE = /^(?:P|DIV|SECTION|ARTICLE|MAIN|HEADER|FOOTER|ASIDE|FIGURE|BLOCKQUOTE|PRE|TABLE|UL|OL|DL|H[1-6])$/;
+
+  function createSourceChangeTracker(state, rescan) {
+    let records = new WeakMap(); // el -> { count, maxQuiet, requested, frozen }
+    let rescanTimer = null;
+    // Many blocks may settle at the same time: one scan picks all of them up.
+    const queueRescan = () => {
+      if (rescanTimer) return;
+      rescanTimer = setTimeout(() => {
+        rescanTimer = null;
+        rescan();
+      }, 50);
+    };
+    const recordOf = (el) => {
+      if (!records.has(el)) records.set(el, { count: 0, maxQuiet: MAX_QUIET_MS });
+      return records.get(el);
+    };
+    const quietMs = ({ count, maxQuiet }) => Math.min(maxQuiet, QUIET_MS * 2 ** Math.max(0, count - FREE_CHANGES));
+
+    // The page swapped a single text for a structure (skeleton -> article). Its parts are now units of
+    // their own, and one that never settles must not hold back the rest.
+    function becameContainer(el) {
+      return el.tagName !== 'LI' && Array.from(el.children).some((child) => CONTAINER_CHILD_RE.test(child.tagName));
+    }
+
+    function waitUntilQuiet(el) {
+      const { elementState } = state;
+      const splits = recordOf(el).splits || 0;
+      if (splits < FREE_CHANGES && becameContainer(el)) {
+        recordOf(el).splits = splits + 1;
+        elementState.delete(el);
+        queueRescan();
+        return;
+      }
+      elementState.set(el, 'changed'); // keeps every other scan away from it
+      let text = readSourceText(el);
+      let since = Date.now();
+      const check = () => {
+        if (state.elementState !== elementState || elementState.get(el) !== 'changed') return;
+        if (!el.isConnected) {
+          elementState.delete(el);
+          return;
+        }
+        const record = recordOf(el);
+        const quiet = quietMs(record);
+        const current = readSourceText(el);
+        if (current !== text) {
+          text = current;
+          since = Date.now();
+        }
+        if (text === record.frozen || Date.now() - since < quiet - 20) {
+          setTimeout(check, Math.min(QUIET_MS, quiet / 4));
+          return;
+        }
+        record.requested = text;
+        elementState.delete(el);
+        queueRescan();
+      };
+      setTimeout(check, QUIET_MS / 4);
+    }
+
+    // The translation that came back no longer fits the text.
+    function onStale(el) {
+      const record = recordOf(el);
+      record.count += 1;
+      record.maxQuiet = MAX_QUIET_MS;
+      // The page did not change it since we asked, so asking again would never end.
+      if (record.requested === readSourceText(el)) record.frozen = record.requested;
+      waitUntilQuiet(el);
+    }
+
+    // Takes an outdated translation off. Returns true when it did.
+    function refresh(host) {
+      if (!host.isConnected || !isTranslationOutdated(host)) return false;
+      const { text, at } = sourceTextByHost.get(host);
+      restoreBlock(host);
+      const record = recordOf(host);
+      const withoutNumbers = (value) => value.replace(/\d+/g, '0');
+      const isNewContent = withoutNumbers(text) !== withoutNumbers(readSourceText(host));
+      record.count = isNewContent && Date.now() - at >= STABLE_MS ? 0 : record.count + 1;
+      record.maxQuiet = isNewContent ? NEW_CONTENT_QUIET_MS : MAX_QUIET_MS;
+      record.frozen = undefined;
+      record.requested = undefined;
+      waitUntilQuiet(host);
+      return true;
+    }
+
+    return { onStale, refresh, reset() { records = new WeakMap(); } };
   }
 
   const RTL_LETTER_RE = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/g;
@@ -1125,7 +1223,7 @@
     }
 
     el.setAttribute('data-kct-has-trans', '1');
-    sourceTextByHost.set(el, readSourceText(el));
+    sourceTextByHost.set(el, { text: readSourceText(el), at: Date.now() });
     restoreCloneTypography(placeholders);
     if (el.getAttribute('data-kct-pdf-block') === '1') {
       if (el.getAttribute('data-kct-pdf-toc') === '1') appendPdfTocTail(el);
@@ -1435,6 +1533,7 @@
     applyDisplayModeClass,
     syncPageDarkClass,
     isTranslationOutdated,
+    createSourceChangeTracker,
     restoreBlock,
     clearImageVisionOverlay,
     applyBlockTranslation,
